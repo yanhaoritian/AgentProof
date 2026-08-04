@@ -1,0 +1,66 @@
+{% set capabilities = capabilities|default([], true) %}
+{% set coverage_gaps = coverage_gaps|default([], true) %}
+
+<section id="coverage-panel" class="editor-panel coverage-panel" aria-labelledby="coverage-title">
+  <header class="editor-panel__header">
+    <div>
+      <h2 id="coverage-title">能力覆盖</h2>
+      {% if covered_capability_count is defined and capability_count is defined %}
+        <p><strong>{{ covered_capability_count|e }} / {{ capability_count|e }}</strong> 个能力点已有候选用例</p>
+      {% else %}
+        <p>覆盖数据由当前用例映射实时计算。</p>
+      {% endif %}
+    </div>
+  </header>
+
+  {% if capabilities %}
+    <ul class="coverage-list">
+      {% for capability in capabilities %}
+        {% set covered_count = capability.covered_case_count|default(0) %}
+        {% set target_count = capability.target_case_count|default(0) %}
+        {% set meter_max = target_count if target_count > 0 else 1 %}
+        <li>
+          <a href="{{ capability.filter_url|default('#case-filters', true)|e }}"
+             {% if capability.filter_url|default('', true) %}
+               hx-get="{{ capability.filter_url|e }}"
+               hx-target="#case-list-panel"
+               hx-push-url="true"
+             {% endif %}>
+            <span class="coverage-list__label">
+              <strong>{{ capability.name|default(capability.stable_id, true)|e }}</strong>
+              <code>{{ capability.stable_id|default('', true)|e }}</code>
+            </span>
+            {% if target_count > 0 %}
+              <span class="coverage-list__count">{{ covered_count|e }} / {{ target_count|e }} 条</span>
+              <meter min="0" max="{{ meter_max|e }}" value="{{ covered_count|e }}">
+                {{ covered_count|e }} / {{ target_count|e }}
+              </meter>
+            {% else %}
+              <span class="coverage-list__count">{{ covered_count|e }} 条 · 未设置目标数</span>
+            {% endif %}
+          </a>
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <div class="empty-state compact">
+      <p>尚无已确认能力点，不能计算覆盖。</p>
+    </div>
+  {% endif %}
+
+  <section class="gap-box" aria-labelledby="coverage-gap-title">
+    <h3 id="coverage-gap-title">待补齐缺口</h3>
+    {% if coverage_gaps %}
+      <ul class="plain-list">
+        {% for gap in coverage_gaps %}
+          <li>
+            <strong>{{ gap.label|default(gap.capability_id, true)|e }}</strong>
+            {% if gap.reason|default('', true) %}<span>{{ gap.reason|e }}</span>{% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p class="muted">服务端尚未返回缺口，或当前没有已识别缺口。</p>
+    {% endif %}
+  </section>
+</section>

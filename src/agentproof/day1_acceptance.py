@@ -8,7 +8,8 @@ from sqlalchemy import select
 from agentproof.api.schemas.runs import GatePolicyInput, RunCreate, RunLimits
 from agentproof.application.approve_golden_set import approve_golden_set
 from agentproof.application.create_run import create_run
-from agentproof.domain.enums import GoldenSetState
+from agentproof.domain.enums import GoldenSetState, TestCaseReviewState
+from agentproof.domain.state_machines import transition_case_review
 from agentproof.infrastructure.audit import append_audit
 from agentproof.infrastructure.db.models import GoldenSetVersion, Project, TestCase
 from agentproof.infrastructure.db.session import SessionLocal
@@ -30,7 +31,9 @@ def main() -> None:
             ):
                 if case.review_status != "REVIEWED":
                     before = case.review_status
-                    case.review_status = "REVIEWED"
+                    case.review_status = transition_case_review(
+                        before, TestCaseReviewState.REVIEWED
+                    ).value
                     append_audit(
                         session,
                         workspace_id=project.workspace_id,
@@ -76,4 +79,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

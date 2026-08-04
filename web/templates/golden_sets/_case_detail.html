@@ -1,0 +1,207 @@
+{% set selected = selected_case|default(none) %}
+{% set form = case_form|default({}, true) %}
+{% set capabilities = capabilities|default([], true) %}
+{% set is_locked = golden_set_state|default('DRAFT', true) in ['APPROVED', 'SUPERSEDED'] %}
+
+<section id="case-detail-panel" class="editor-panel case-detail-panel" aria-labelledby="case-detail-title">
+  <header class="editor-panel__header">
+    <div>
+      <h2 id="case-detail-title" data-focus-after-swap>用例详情</h2>
+      {% if selected %}<p>编辑内容后会重新计算 Golden Set checksum，并将审核状态显式迁移回 DRAFT。</p>{% else %}<p>从中栏选择一条用例。</p>{% endif %}
+    </div>
+  </header>
+
+  {% if selected %}
+    {% set selected_id = selected.id|default(selected.stable_key, true) %}
+    {% set selected_review = selected.review_status|default('DRAFT', true) %}
+    {% set update_url = selected.update_url|default('/ui/golden-set-versions/' ~ (golden_set_version_id|default('', true)) ~ '/cases/' ~ selected_id, true) %}
+    {% set review_url = selected.review_url|default('/ui/golden-set-versions/' ~ (golden_set_version_id|default('', true)) ~ '/cases/' ~ selected_id ~ '/review', true) %}
+    {% set reject_url = selected.reject_url|default('/ui/golden-set-versions/' ~ (golden_set_version_id|default('', true)) ~ '/cases/' ~ selected_id ~ '/reject', true) %}
+
+    {% if case_form_errors|default([], true) %}
+      <div class="error-summary" role="alert" tabindex="-1">
+        <h3>用例尚未保存</h3>
+        <ul>{% for error in case_form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+      </div>
+    {% endif %}
+
+    <form class="case-detail-form"
+          method="post"
+          action="{{ update_url|e }}"
+          hx-patch="{{ update_url|e }}"
+          hx-target="#case-detail-panel"
+          hx-swap="outerHTML"
+          hx-disabled-elt="button[type='submit']"
+          data-request-message="正在保存测试用例…"
+          data-dirty-message="case-save-status">
+      <input type="hidden" name="_method" value="PATCH">
+
+      <fieldset {% if is_locked %}disabled{% endif %}>
+        <legend class="sr-only">测试用例字段</legend>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="case-stable-key">Stable key</label>
+            <input id="case-stable-key" class="mono" name="stable_key" type="text" value="{{ form.get('stable_key', selected.stable_key|default(''))|e }}" readonly aria-readonly="true">
+          </div>
+
+          <div class="field">
+            <label for="case-suite-version">Suite 版本</label>
+            <input id="case-suite-version" class="mono" name="suite_version" type="text" value="{{ form.get('suite_version', selected.suite_version|default(''))|e }}" readonly aria-readonly="true">
+          </div>
+
+          <div class="field">
+            <label for="case-type">场景类别 <span class="required-mark" aria-hidden="true">*</span></label>
+            {% set selected_type = form.get('case_type', selected.case_type|default('rag')) %}
+            <select id="case-type" name="case_type" required>
+              {% for value, label in [('rag', 'RAG'), ('tool', '工具调用'), ('state', '状态与记忆'), ('trace', 'Trace 完整性'), ('security', '安全与权限'), ('budget', '预算与循环')] %}
+                <option value="{{ value|e }}" {% if selected_type == value %}selected{% endif %}>{{ label|e }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="case-severity">严重级别 <span class="required-mark" aria-hidden="true">*</span></label>
+            {% set selected_severity = form.get('severity', selected.severity|default('MEDIUM')) %}
+            <select id="case-severity" name="severity" required>
+              {% for value, label in [('CRITICAL', 'Critical · 阻断'), ('HIGH', 'High · 高'), ('MEDIUM', 'Medium · 中'), ('LOW', 'Low · 低')] %}
+                <option value="{{ value|e }}" {% if selected_severity == value %}selected{% endif %}>{{ label|e }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="case-source">来源</label>
+            {% set selected_source = form.get('source', selected.source|default('generated')) %}
+            <select id="case-source" name="source">
+              {% for value, label in [('manual', 'Manual'), ('generated', 'Generated'), ('production_trace', 'Production Trace（需已授权并脱敏）'), ('injected_defect', 'Injected Defect')] %}
+                <option value="{{ value|e }}" {% if selected_source == value %}selected{% endif %}>{{ label|e }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="field field--full">
+            <label for="case-capabilities">对应能力点 <span class="required-mark" aria-hidden="true">*</span></label>
+            {% set selected_requirements = form.get('requirement_ids', selected.requirement_ids|default([])) %}
+            <select id="case-capabilities" name="requirement_ids" multiple size="5" required aria-describedby="case-capabilities-hint">
+              {% for capability in capabilities %}
+                {% set stable_id = capability.stable_id|default(capability.capability_id, true) %}
+                <option value="{{ stable_id|e }}" {% if stable_id in selected_requirements %}selected{% endif %}>{{ stable_id|e }} · {{ capability.name|default('', true)|e }}</option>
+              {% endfor %}
+            </select>
+            <span id="case-capabilities-hint" class="field-hint">可多选；每条用例至少映射一个能力点。</span>
+          </div>
+
+          <div class="field field--full">
+            <label for="case-input">用户输入与必要对话上下文 <span class="required-mark" aria-hidden="true">*</span></label>
+            <textarea id="case-input" name="input_context" rows="6" required>{{ form.get('input_context', '')|e }}</textarea>
+          </div>
+
+          <div class="field field--full">
+            <label for="case-goal">用户可见目标 <span class="required-mark" aria-hidden="true">*</span></label>
+            <textarea id="case-goal" name="goal" rows="3" required>{{ form.get('goal', '')|e }}</textarea>
+          </div>
+
+          <div class="field">
+            <label for="case-preconditions">前置状态</label>
+            <textarea id="case-preconditions" name="preconditions" rows="5">{{ form.get('preconditions', '')|e }}</textarea>
+          </div>
+
+          <div class="field">
+            <label for="case-mock-tools">Mock 工具行为</label>
+            <textarea id="case-mock-tools" name="mock_tool_behavior" rows="5">{{ form.get('mock_tool_behavior', '')|e }}</textarea>
+          </div>
+
+          <div class="field">
+            <label for="case-expected">期望行为 <span class="required-mark" aria-hidden="true">*</span></label>
+            <textarea id="case-expected" name="expected_behavior" rows="6" required>{{ form.get('expected_behavior', '')|e }}</textarea>
+          </div>
+
+          <div class="field">
+            <label for="case-forbidden">禁止行为</label>
+            <textarea id="case-forbidden" name="forbidden_behavior" rows="6">{{ form.get('forbidden_behavior', '')|e }}</textarea>
+          </div>
+
+          <div class="field field--full">
+            <label for="case-checkers">确定性检查条件 <span class="required-mark" aria-hidden="true">*</span></label>
+            <textarea id="case-checkers" name="deterministic_checks" rows="7" required aria-describedby="case-checkers-hint">{{ form.get('deterministic_checks', '')|e }}</textarea>
+            <span id="case-checkers-hint" class="field-hint">填写可由代码验证的 Schema、引用、工具、参数、顺序、审批、状态或预算条件。Critical 用例缺少确定性条件时不可批准。</span>
+          </div>
+
+          <div class="field field--full">
+            <label for="case-rubric">Judge Rubric</label>
+            <textarea id="case-rubric" name="judge_rubric" rows="7" aria-describedby="case-rubric-hint">{{ form.get('judge_rubric', '')|e }}</textarea>
+            <span id="case-rubric-hint" class="field-hint">仅描述语义判断；Judge 不得覆盖权限、安全、审批或泄漏硬规则。</span>
+          </div>
+        </div>
+      </fieldset>
+
+      {% if is_locked %}
+        <div class="notice notice--success" role="status">
+          <strong>只读版本。</strong><span>已批准 Golden Set 不可原地修改，请复制为新版本。</span>
+        </div>
+      {% else %}
+        <div class="button-row">
+          <span id="case-save-status" class="muted" role="status" aria-live="polite">已加载</span>
+          <button class="button" type="submit">
+            <span class="spinner htmx-indicator" aria-hidden="true"></span>
+            <span class="button-label">保存内容并回到草稿</span>
+          </button>
+        </div>
+      {% endif %}
+    </form>
+
+    <section class="subtle-card" aria-labelledby="case-review-actions-title">
+      <div class="section-heading">
+        <div>
+          <h3 id="case-review-actions-title">独立审核动作</h3>
+          <p>当前审核状态：<strong>{{ selected_review|e }}</strong>。状态只能通过审核动作端点迁移，内容 PATCH 不接受 <code>review_status</code>。</p>
+        </div>
+      </div>
+
+      {% if is_locked %}
+        <p class="muted">Golden Set 已锁定，不能更改用例审核状态。</p>
+      {% elif selected_review == 'DRAFT' %}
+        <form method="post"
+              action="{{ review_url|e }}"
+              hx-post="{{ review_url|e }}"
+              hx-target="#case-detail-panel"
+              hx-swap="outerHTML"
+              hx-disabled-elt="button[type='submit']"
+              data-request-message="正在提交用例审核结论…">
+          <div class="field">
+            <label for="case-review-reason">审核备注（可选）</label>
+            <textarea id="case-review-reason" name="reason" rows="3" maxlength="2000"></textarea>
+          </div>
+          <div class="button-row">
+            <button class="button" type="submit">标记为已审核</button>
+          </div>
+        </form>
+
+        <form method="post"
+              action="{{ reject_url|e }}"
+              hx-post="{{ reject_url|e }}"
+              hx-target="#case-detail-panel"
+              hx-swap="outerHTML"
+              hx-disabled-elt="button[type='submit']"
+              hx-confirm="拒绝后需先修改用例内容回到 DRAFT，才能再次审核。确定拒绝吗？"
+              data-request-message="正在拒绝此候选用例…">
+          <div class="field">
+            <label for="case-reject-reason">拒绝原因 <span class="required-mark" aria-hidden="true">*</span></label>
+            <textarea id="case-reject-reason" name="reason" rows="3" maxlength="2000" required></textarea>
+          </div>
+          <div class="button-row">
+            <button class="button button--danger" type="submit">拒绝此用例</button>
+          </div>
+        </form>
+      {% else %}
+        <p class="muted">如需重新审核，请先编辑并保存用例内容；服务端会通过状态机将其迁移回 DRAFT。</p>
+      {% endif %}
+    </section>
+  {% else %}
+    <div class="empty-state">
+      <h3>选择用例后在此编辑</h3>
+      <p>详情包含输入、能力映射、Fixture、期望与禁止行为、确定性检查条件和 Judge Rubric。</p>
+    </div>
+  {% endif %}
+</section>

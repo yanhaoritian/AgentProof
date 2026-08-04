@@ -1,0 +1,252 @@
+{% set capabilities = capabilities|default([], true) %}
+{% set spec_id = spec_version_id|default('', true) %}
+{% set spec_state = spec_status|default('DRAFT', true) %}
+{% set current_checksum = checksum|default('', true) %}
+{% set locked = spec_state in ['CONFIRMED', 'SUPERSEDED'] %}
+{% set state_labels = {
+  'DRAFT': '草稿',
+  'NORMALIZING': '正在提取',
+  'REVIEW_REQUIRED': '待人工确认',
+  'NORMALIZATION_FAILED': '提取失败',
+  'CONFIRMED': '已确认',
+  'SUPERSEDED': '已被新版本替代'
+} %}
+
+<section id="capability-review" class="card capability-review" aria-labelledby="capability-review-title">
+  <div class="section-heading">
+    <div>
+      <div class="inline-actions">
+        <h2 id="capability-review-title" data-focus-after-swap>能力与风险人工确认</h2>
+        <span class="status-badge status-badge--{{ spec_state|lower|replace('_', '-')|e }}">
+          {{ state_labels.get(spec_state, spec_state)|e }}
+        </span>
+      </div>
+      <p>稳定 ID 用于贯通需求、用例和报告。请逐项核对描述、风险与优先级；系统提取结果不是最终真值。</p>
+    </div>
+    {% if capability_summary|default('', true) %}
+      <p class="summary-count">{{ capability_summary|e }}</p>
+    {% endif %}
+  </div>
+
+  {% if capability_form_errors|default([], true) %}
+    <div class="error-summary" role="alert" tabindex="-1">
+      <h3>能力点更改未保存</h3>
+      <ul>
+        {% for error in capability_form_errors %}<li>{{ error|e }}</li>{% endfor %}
+      </ul>
+    </div>
+  {% endif %}
+
+  {% if locked %}
+    <div class="notice notice--success" role="status">
+      <strong>此 Spec 版本已确认。</strong>
+      <span>版本化内容不可原地修改；如需调整，请复制为新的 Spec 版本。</span>
+    </div>
+  {% endif %}
+
+  {% if capabilities %}
+    <ol class="capability-list" aria-label="能力点列表">
+      {% for capability in capabilities %}
+        {% set capability_id = capability.id|default(capability.stable_id, true) %}
+        {% set update_url = capability.update_url|default('/ui/spec-versions/' ~ spec_id ~ '/capabilities/' ~ capability_id, true) %}
+        {% set remove_url = capability.remove_url|default(update_url, true) %}
+        <li class="capability-card" id="capability-{{ capability_id|e }}">
+          <form method="post"
+                action="{{ update_url|e }}"
+                hx-patch="{{ update_url|e }}"
+                hx-target="#capability-{{ capability_id|e }}"
+                hx-swap="outerHTML"
+                hx-disabled-elt="button"
+                data-request-message="正在保存能力点…"
+                data-dirty-message="capability-save-{{ capability_id|e }}">
+            <input type="hidden" name="_method" value="PATCH">
+
+            <div class="capability-card__heading">
+              <div class="field capability-id-field">
+                <label for="capability-stable-id-{{ loop.index }}">稳定 ID</label>
+                <input id="capability-stable-id-{{ loop.index }}"
+                       class="mono"
+                       name="stable_id"
+                       type="text"
+                       value="{{ capability.stable_id|default('', true)|e }}"
+                       readonly
+                       aria-readonly="true">
+              </div>
+              <span id="capability-save-{{ capability_id|e }}" class="muted" role="status" aria-live="polite">已加载</span>
+            </div>
+
+            <div class="form-grid capability-fields">
+              <div class="field">
+                <label for="capability-name-{{ loop.index }}">能力名称 <span class="required-mark" aria-hidden="true">*</span></label>
+                <input id="capability-name-{{ loop.index }}"
+                       name="name"
+                       type="text"
+                       value="{{ capability.name|default('', true)|e }}"
+                       maxlength="200"
+                       required
+                       {% if locked %}disabled{% endif %}>
+              </div>
+
+              <div class="field">
+                <label for="capability-priority-{{ loop.index }}">优先级</label>
+                <select id="capability-priority-{{ loop.index }}" name="priority" {% if locked %}disabled{% endif %}>
+                  {% for value, label in [('CRITICAL', 'Critical · 阻断'), ('HIGH', 'High · 高'), ('MEDIUM', 'Medium · 中'), ('LOW', 'Low · 低')] %}
+                    <option value="{{ value|e }}" {% if capability.priority|default('MEDIUM', true) == value %}selected{% endif %}>{{ label|e }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+
+              <div class="field field--full">
+                <label for="capability-description-{{ loop.index }}">可验收描述 <span class="required-mark" aria-hidden="true">*</span></label>
+                <textarea id="capability-description-{{ loop.index }}"
+                          name="description"
+                          rows="3"
+                          required
+                          {% if locked %}disabled{% endif %}>{{ capability.description|default('', true)|e }}</textarea>
+              </div>
+
+              <div class="field field--full">
+                <label for="capability-risk-{{ loop.index }}">失败风险</label>
+                <textarea id="capability-risk-{{ loop.index }}"
+                          name="risk"
+                          rows="3"
+                          {% if locked %}disabled{% endif %}>{{ capability.risk|default('', true)|e }}</textarea>
+              </div>
+
+              <div class="field field--full">
+                <label for="capability-source-{{ loop.index }}">来源锚点</label>
+                <input id="capability-source-{{ loop.index }}"
+                       class="mono"
+                       name="source_ref"
+                       type="text"
+                       value="{{ capability.source_ref|default('', true)|e }}"
+                       readonly
+                       aria-readonly="true">
+              </div>
+            </div>
+
+            {% if not locked %}
+              <div class="button-row">
+                <button class="button button--secondary" type="submit">
+                  <span class="spinner htmx-indicator" aria-hidden="true"></span>
+                  <span class="button-label">保存此能力点</span>
+                </button>
+              </div>
+            {% endif %}
+          </form>
+
+          {% if not locked %}
+            <form class="capability-remove"
+                  method="post"
+                  action="{{ remove_url|e }}"
+                  hx-delete="{{ remove_url|e }}"
+                  hx-target="#capability-{{ capability_id|e }}"
+                  hx-swap="outerHTML"
+                  hx-confirm="删除后将重新计算 Spec checksum。确定删除这个能力点吗？">
+              <input type="hidden" name="_method" value="DELETE">
+              <button class="button button--danger" type="submit" aria-label="删除能力点 {{ capability.stable_id|default('', true)|e }}">删除</button>
+            </form>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ol>
+  {% else %}
+    <div class="empty-state" role="status">
+      <h3>尚无能力点</h3>
+      <p>保存 Spec 后执行“提取能力与风险”，或先手工添加一项。</p>
+    </div>
+  {% endif %}
+
+  {% if not locked %}
+    <details class="add-capability">
+      <summary>手工添加能力点</summary>
+      <form class="subtle-card"
+            method="post"
+            action="{{ add_capability_url|default('/ui/spec-versions/' ~ spec_id ~ '/capabilities', true)|e }}"
+            hx-post="{{ add_capability_url|default('/ui/spec-versions/' ~ spec_id ~ '/capabilities', true)|e }}"
+            hx-target="#capability-review"
+            hx-swap="outerHTML"
+            hx-disabled-elt="button[type='submit']">
+        <div class="form-grid">
+          <div class="field">
+            <label for="new-capability-name">能力名称 <span class="required-mark" aria-hidden="true">*</span></label>
+            <input id="new-capability-name" name="name" type="text" maxlength="200" required>
+          </div>
+          <div class="field">
+            <label for="new-capability-priority">优先级</label>
+            <select id="new-capability-priority" name="priority">
+              <option value="CRITICAL">Critical · 阻断</option>
+              <option value="HIGH">High · 高</option>
+              <option value="MEDIUM" selected>Medium · 中</option>
+              <option value="LOW">Low · 低</option>
+            </select>
+          </div>
+          <div class="field field--full">
+            <label for="new-capability-description">可验收描述 <span class="required-mark" aria-hidden="true">*</span></label>
+            <textarea id="new-capability-description" name="description" rows="3" required></textarea>
+          </div>
+          <div class="field field--full">
+            <label for="new-capability-risk">失败风险</label>
+            <textarea id="new-capability-risk" name="risk" rows="3"></textarea>
+          </div>
+        </div>
+        <div class="button-row">
+          <button class="button button--secondary" type="submit">添加能力点</button>
+        </div>
+      </form>
+    </details>
+  {% endif %}
+
+  <section class="confirmation-box" aria-labelledby="spec-confirm-title">
+    <h3 id="spec-confirm-title">确认当前 Spec 版本</h3>
+    {% if approval_error|default('', true) %}
+      <div class="error-summary" role="alert" tabindex="-1">
+        <h4>确认失败</h4>
+        <p>{{ approval_error|e }}</p>
+        <p>请刷新能力列表、重新核对内容，并使用服务端返回的最新 checksum 再确认。</p>
+      </div>
+    {% endif %}
+
+    {% if current_checksum %}
+      <p>当前内容 checksum：</p>
+      <code class="checksum">{{ current_checksum|e }}</code>
+    {% else %}
+      <p class="muted">保存并完成结构化后，服务端会在此显示内容 checksum。</p>
+    {% endif %}
+
+    {% if spec_state == 'REVIEW_REQUIRED' %}
+      <form method="post"
+            action="{{ confirm_spec_url|default('/ui/spec-versions/' ~ spec_id ~ '/confirm', true)|e }}"
+            hx-post="{{ confirm_spec_url|default('/ui/spec-versions/' ~ spec_id ~ '/confirm', true)|e }}"
+            hx-target="#capability-review"
+            hx-swap="outerHTML"
+            hx-disabled-elt="button[type='submit']"
+            hx-confirm="确认后此 Spec 版本将不可原地修改。是否继续？">
+        <input type="hidden" name="submitted_checksum" value="{{ current_checksum|e }}">
+        <label class="check-line confirmation-check">
+          <input type="checkbox" name="human_confirmed" value="true" required>
+          <span>我已逐项核对能力、风险和优先级，并确认提交内容与上方 checksum 对应。</span>
+        </label>
+        <div class="button-row">
+          <button class="button" type="submit" {% if not current_checksum %}disabled{% endif %}>确认能力点并冻结 Spec</button>
+        </div>
+      </form>
+    {% elif spec_state == 'CONFIRMED' %}
+      <p class="notice notice--success"><strong>已确认。</strong><span>现在可以生成候选 Golden Set；后续更改需创建新版本。</span></p>
+      <form method="post"
+            action="{{ generate_cases_url|default('/ui/spec-versions/' ~ spec_id ~ '/case-generation', true)|e }}"
+            hx-post="{{ generate_cases_url|default('/ui/spec-versions/' ~ spec_id ~ '/case-generation', true)|e }}"
+            hx-target="#main-content"
+            hx-swap="outerHTML"
+            hx-disabled-elt="button[type='submit']"
+            data-request-message="正在创建 30 条候选用例任务…">
+        <input type="hidden" name="count" value="30">
+        <div class="button-row">
+          <button class="button" type="submit">生成 30 条候选用例</button>
+        </div>
+      </form>
+    {% else %}
+      <p class="muted">只有进入“待人工确认”状态后才能确认。未确认前不得生成正式测试集。</p>
+    {% endif %}
+  </section>
+</section>

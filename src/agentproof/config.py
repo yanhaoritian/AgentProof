@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     artifact_root: Path = Path("artifacts")
     public_base_url: str = "http://localhost:8000"
     log_level: str = "INFO"
+
+    casegen_provider: str = "template"
+    casegen_model: str = "gpt-5.6"
+    openai_api_key: SecretStr | None = None
 
     max_run_cases: int = Field(default=50, ge=1, le=50)
     max_run_concurrency: int = Field(default=5, ge=1, le=5)
@@ -39,4 +43,3 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
-

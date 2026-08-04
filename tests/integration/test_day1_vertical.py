@@ -7,7 +7,12 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, inspect, select
 
-from agentproof.domain.enums import GoldenSetState, JobState
+from agentproof.domain.enums import (
+    GoldenSetState,
+    JobState,
+    TestCaseReviewState as CaseReviewState,
+)
+from agentproof.domain.state_machines import transition_case_review
 from agentproof.application.approve_golden_set import approve_golden_set
 from agentproof.infrastructure.audit import append_audit
 from agentproof.infrastructure.db.models import (
@@ -214,7 +219,10 @@ def _seed_and_optionally_approve(*, approve: bool) -> object:
             for case in session.scalars(
                 select(CaseModel).where(CaseModel.golden_set_version_id == golden.id)
             ):
-                case.review_status = "REVIEWED"
+                case.review_status = transition_case_review(
+                    CaseReviewState(case.review_status),
+                    CaseReviewState.REVIEWED,
+                ).value
                 append_audit(
                     session,
                     workspace_id=session.get(Project, golden.project_id).workspace_id,

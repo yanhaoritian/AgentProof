@@ -1,0 +1,51 @@
+{% set cases = cases|default([], true) %}
+{% set active_case_id = selected_case_id|default('', true)|string %}
+
+<section id="case-list-panel" class="editor-panel case-list-panel" aria-labelledby="case-list-title">
+  <header class="editor-panel__header">
+    <div>
+      <h2 id="case-list-title" data-focus-after-swap>用例列表</h2>
+      <p>{{ cases|length }} 条匹配当前筛选</p>
+    </div>
+  </header>
+
+  {% if cases %}
+    <ol class="case-list">
+      {% for case in cases %}
+        {% set case_id = case.id|default(case.stable_key, true)|string %}
+        {% set task = case.task|default({}, true) %}
+        {% set case_title = case.title|default(task.get('goal', ''), true)|default(case.stable_key, true) %}
+        {% set detail_url = case.detail_url|default('/ui/golden-set-versions/' ~ (golden_set_version_id|default('', true)) ~ '/cases/' ~ case_id, true) %}
+        <li>
+          <a class="case-list__item {% if active_case_id == case_id %}is-active{% endif %}"
+             href="{{ detail_url|e }}"
+             hx-get="{{ detail_url|e }}"
+             hx-target="#case-detail-panel"
+             hx-swap="outerHTML"
+             hx-push-url="true"
+             {% if active_case_id == case_id %}aria-current="true"{% endif %}>
+            <span class="case-list__topline">
+              <code>{{ case.stable_key|default('未分配 stable key', true)|e }}</code>
+              <span class="status-badge status-badge--{{ case.severity|default('MEDIUM', true)|lower|e }}">{{ case.severity|default('MEDIUM', true)|e }}</span>
+            </span>
+            <strong>{{ case_title|e }}</strong>
+            <span class="case-list__metadata">
+              <span>{{ case.case_type|default('未分类', true)|e }}</span>
+              <span>{{ case.review_status|default('DRAFT', true)|e }}</span>
+            </span>
+            {% if case.requirement_ids|default([], true) %}
+              <span class="tag-row" aria-label="映射能力">
+                {% for requirement_id in case.requirement_ids %}<code class="tag">{{ requirement_id|e }}</code>{% endfor %}
+              </span>
+            {% endif %}
+          </a>
+        </li>
+      {% endfor %}
+    </ol>
+  {% else %}
+    <div class="empty-state">
+      <h3>没有匹配用例</h3>
+      <p>调整筛选条件，或在能力覆盖栏补齐缺口。</p>
+    </div>
+  {% endif %}
+</section>

@@ -2,9 +2,28 @@ import argparse
 import asyncio
 import logging
 import signal
+import uuid
 
+from agentproof.adapters.llm.openai_responses import OpenAIResponsesCaseGenProvider
+from agentproof.application.day2_processors import process_one_control_job
 from agentproof.config import get_settings
 from agentproof.logging import configure_logging
+from agentproof.services.case_generator import CaseGenProvider, TemplateCaseGenProvider
+
+
+def build_casegen_provider() -> CaseGenProvider:
+    settings = get_settings()
+    provider_name = settings.casegen_provider.strip().lower()
+    if provider_name == "template":
+        return TemplateCaseGenProvider()
+    if provider_name == "openai":
+        key = settings.openai_api_key.get_secret_value() if settings.openai_api_key else None
+        return OpenAIResponsesCaseGenProvider(
+            model=settings.casegen_model,
+            api_key=key,
+            max_response_bytes=settings.max_response_bytes,
+        )
+    raise RuntimeError("CASEGEN_PROVIDER must be 'template' or 'openai'")
 
 
 async def run(role: str) -> None:
@@ -14,8 +33,24 @@ async def run(role: str) -> None:
         loop.add_signal_handler(signal_name, stop.set)
 
     logger = logging.getLogger(f"agentproof.worker.{role}")
-    logger.info("worker started; Day 1 processors are intentionally disabled")
-    await stop.wait()
+    worker_id = f"{role}-{uuid.uuid4()}"
+    provider = build_casegen_provider() if role == "control" else None
+    logger.info("worker started role=%s", role)
+    while not stop.is_set():
+        processed = False
+        if role == "control":
+            processed = await process_one_control_job(
+                owner=worker_id,
+                settings=get_settings(),
+                provider=provider,
+            )
+        # Runner kinds begin on Day 3; keeping this role alive preserves the
+        # control/execution network boundary without claiming target support.
+        if not processed:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
     logger.info("worker stopped")
 
 
@@ -29,4 +64,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

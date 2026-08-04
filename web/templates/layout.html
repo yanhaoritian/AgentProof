@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true}'>
+  <title>{% block title %}AgentProof{% endblock %}</title>
+  <meta name="description" content="AgentProof：从需求到证据的 AI 应用验收与回归工具">
+  <link rel="stylesheet" href="{{ (static_base_url|default('/static', true) ~ '/app.css')|e }}">
+  <script src="{{ (static_base_url|default('/static', true) ~ '/vendor/htmx.min.js')|e }}" defer></script>
+  <script src="{{ (static_base_url|default('/static', true) ~ '/app.js')|e }}" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="{{ home_url|default('/', true)|e }}" aria-label="AgentProof 首页">
+        <span class="brand-mark" aria-hidden="true">AP</span>
+        <span>
+          <strong>AgentProof</strong>
+          <small>从需求到证据</small>
+        </span>
+      </a>
+
+      <nav class="primary-nav" aria-label="主导航">
+        {% for item in nav_items|default([], true) %}
+          <a href="{{ item.url|e }}"
+             {% if item.current %}aria-current="page"{% endif %}>{{ item.label|e }}</a>
+        {% endfor %}
+      </nav>
+
+      <span class="environment-badge" title="当前为内置演示环境">内置 Demo</span>
+    </div>
+  </header>
+
+  <div id="global-status" class="shell live-region" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  {% set messages = flash_messages|default([], true) %}
+  {% if messages %}
+    <section class="shell notice-stack" aria-label="系统消息">
+      {% for message in messages %}
+        <div class="notice notice--{{ message.level|default('info', true)|e }}" role="status">
+          <strong>{{ message.title|default('提示', true)|e }}</strong>
+          <span>{{ message.text|e }}</span>
+        </div>
+      {% endfor %}
+    </section>
+  {% endif %}
+
+  <main id="main-content" class="shell main-content" tabindex="-1">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <p>AgentProof 提供可复核的验收证据，不替代人工发布决策。</p>
+      <p>仅使用虚构 Demo 或经授权的测试数据；不要提交 Secret、真实用户数据或生产 Trace。</p>
+    </div>
+  </footer>
+</body>
+</html>

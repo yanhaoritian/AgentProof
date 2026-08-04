@@ -1,0 +1,143 @@
+{% extends "layout.html" %}
+
+{% block title %}Golden Set 编辑器 · AgentProof{% endblock %}
+
+{% block content %}
+  {% set golden = golden_set|default(none) %}
+  {% set golden_set_version_id = golden_set_version_id|default(golden.id if golden else '', true) %}
+  {% set golden_set_state = golden_set_state|default(golden.state if golden else 'DRAFT', true) %}
+  {% set golden_set_checksum = golden_set_checksum|default(golden.checksum if golden else '', true) %}
+  {% set locked = golden_set_state in ['APPROVED', 'SUPERSEDED'] %}
+  {% set filters = filters|default({}, true) %}
+  {% set capabilities = capabilities|default([], true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ projects_url|default('/ui/projects', true)|e }}">项目</a></li>
+      <li><a href="{{ project_url|default('#', true)|e }}">{{ project_name|default('当前项目', true)|e }}</a></li>
+      <li aria-current="page">Golden Set</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading golden-heading">
+    <div>
+      <div class="inline-actions">
+        <h1>{{ (golden.name if golden else 'Golden Set 草案')|e }}</h1>
+        <span class="status-badge status-badge--{{ golden_set_state|lower|replace('_', '-')|e }}">{{ golden_set_state|e }}</span>
+      </div>
+      <p>先人工审核候选用例，再以服务端 checksum 批准不可变版本。所有动态内容均按不可信文本显示。</p>
+    </div>
+    {% if golden_set_checksum %}
+      <div class="heading-checksum">
+        <span>当前 checksum</span>
+        <code class="checksum">{{ golden_set_checksum|e }}</code>
+      </div>
+    {% endif %}
+  </header>
+
+  {% if editor_errors|default([], true) %}
+    <section class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h2>测试集操作未完成</h2>
+      <ul>{% for error in editor_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+    </section>
+  {% endif %}
+
+  {% if locked %}
+    <div class="notice notice--success" role="status">
+      <strong>当前版本为只读。</strong>
+      <span>批准后的 Golden Set 不可原地编辑；如需更改，请复制为新版本。</span>
+    </div>
+  {% endif %}
+
+  <section class="card golden-toolbar" aria-label="测试集操作">
+    <div class="toolbar">
+      {% if not locked and golden_set_state in ['DRAFT', 'GENERATION_FAILED'] %}
+        <a class="button" href="{{ project_url|default('#', true)|e }}">返回已确认 Spec 生成新版本</a>
+      {% endif %}
+
+      {% if not locked %}
+        <span class="muted">补齐缺口可通过编辑能力映射后重新生成新版本；JSONL 导入在 Target/Trace 阶段启用。</span>
+      {% endif %}
+
+      {% if golden_set_state == 'REVIEW_REQUIRED' and not locked %}
+        <form class="toolbar-end"
+              method="post"
+              action="{{ submit_review_url|default('/ui/golden-set-versions/' ~ golden_set_version_id ~ '/submit-review', true)|e }}"
+              hx-post="{{ submit_review_url|default('/ui/golden-set-versions/' ~ golden_set_version_id ~ '/submit-review', true)|e }}"
+              hx-target="#main-content"
+              hx-select="#main-content"
+              hx-swap="outerHTML"
+              hx-disabled-elt="button"
+              hx-confirm="提交审核前请确认候选用例已保存。是否继续？">
+          <button class="button button--secondary" type="submit">提交人工审核</button>
+        </form>
+      {% endif %}
+
+      <a class="button button--quiet toolbar-end" href="#approval-panel">查看批准条件</a>
+    </div>
+  </section>
+
+  <section id="case-filters" class="card filter-bar" aria-labelledby="filter-title">
+    <h2 id="filter-title" class="sr-only">筛选测试用例</h2>
+    <form method="get"
+          action="{{ filter_cases_url|default('/ui/golden-set-versions/' ~ golden_set_version_id, true)|e }}"
+          hx-get="{{ filter_cases_url|default('/ui/golden-set-versions/' ~ golden_set_version_id ~ '/cases', true)|e }}"
+          hx-target="#case-list-panel"
+          hx-trigger="change delay:150ms, submit"
+          hx-push-url="true">
+      <div class="filter-grid">
+        <div class="field">
+          <label for="filter-query">搜索</label>
+          <input id="filter-query" name="q" type="search" value="{{ filters.get('q', '')|e }}" placeholder="Stable key 或任务文本">
+        </div>
+        <div class="field">
+          <label for="filter-category">类别</label>
+          <select id="filter-category" name="category">
+            <option value="">全部</option>
+            {% for value, label in [('rag', 'RAG'), ('tool', '工具调用'), ('state', '状态与记忆'), ('trace', 'Trace'), ('security', '安全'), ('budget', '预算')] %}
+              <option value="{{ value|e }}" {% if filters.get('category') == value %}selected{% endif %}>{{ label|e }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="filter-severity">严重度</label>
+          <select id="filter-severity" name="severity">
+            <option value="">全部</option>
+            {% for value in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] %}
+              <option value="{{ value|e }}" {% if filters.get('severity') == value %}selected{% endif %}>{{ value|e }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="filter-capability">能力点</label>
+          <select id="filter-capability" name="capability">
+            <option value="">全部</option>
+            {% for capability in capabilities %}
+              {% set stable_id = capability.stable_id|default(capability.capability_id, true) %}
+              <option value="{{ stable_id|e }}" {% if filters.get('capability') == stable_id %}selected{% endif %}>{{ stable_id|e }} · {{ capability.name|default('', true)|e }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="filter-review">审核状态</label>
+          <select id="filter-review" name="review_status">
+            <option value="">全部</option>
+            {% for value, label in [('DRAFT', '草稿'), ('REVIEWED', '已审核'), ('REJECTED', '已拒绝')] %}
+              <option value="{{ value|e }}" {% if filters.get('review_status') == value %}selected{% endif %}>{{ label|e }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <button class="button button--secondary filter-submit" type="submit">应用筛选</button>
+      </div>
+    </form>
+  </section>
+
+  <div id="golden-editor-workspace" class="golden-editor" data-state="{{ golden_set_state|e }}">
+    {% include "golden_sets/_coverage.html" %}
+    {% include "golden_sets/_case_list.html" %}
+    {% include "golden_sets/_case_detail.html" %}
+  </div>
+
+  <div class="section-gap"></div>
+  {% include "golden_sets/_approval.html" %}
+{% endblock %}

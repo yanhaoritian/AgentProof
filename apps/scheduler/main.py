@@ -4,6 +4,7 @@ import signal
 import uuid
 
 from agentproof.config import get_settings
+from agentproof.application.day2_processors import mark_dead_control_resource
 from agentproof.infrastructure.db.session import SessionLocal
 from agentproof.infrastructure.jobs.postgres_queue import (
     recover_expired_leases,
@@ -14,7 +15,11 @@ from agentproof.logging import configure_logging
 
 def scheduler_tick(scheduler_id: str) -> tuple[int, int]:
     with SessionLocal.begin() as session:
-        expired = recover_expired_leases(session, scheduler_id=scheduler_id)
+        expired = recover_expired_leases(
+            session,
+            scheduler_id=scheduler_id,
+            on_dead=mark_dead_control_resource,
+        )
         released = release_due_retries(session, scheduler_id=scheduler_id)
     return expired, released
 

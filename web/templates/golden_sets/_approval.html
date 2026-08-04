@@ -1,0 +1,106 @@
+{% set gs_state = golden_set_state|default('DRAFT', true) %}
+{% set current_checksum = golden_set_checksum|default('', true) %}
+{% set approval_checks = approval_checks|default([], true) %}
+{% set state_labels = {
+  'DRAFT': '草稿',
+  'GENERATING': '正在生成',
+  'REVIEW_REQUIRED': '待人工审核',
+  'GENERATION_FAILED': '生成失败',
+  'APPROVED': '已批准',
+  'SUPERSEDED': '已被新版本替代'
+} %}
+
+<section id="approval-panel" class="card approval-panel" aria-labelledby="approval-title">
+  <div class="section-heading">
+    <div>
+      <div class="inline-actions">
+        <h2 id="approval-title">审核 checksum 与批准</h2>
+        <span class="status-badge status-badge--{{ gs_state|lower|replace('_', '-')|e }}">{{ state_labels.get(gs_state, gs_state)|e }}</span>
+      </div>
+      <p>批准请求必须携带当前服务端 checksum。若审核期间任一用例发生变化，服务端必须拒绝旧 checksum。</p>
+    </div>
+  </div>
+
+  {% if golden_approval_error|default('', true) %}
+    <div class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h3>批准失败</h3>
+      <p>{{ golden_approval_error|e }}</p>
+      <p>请重新加载当前版本，核对更改并使用最新 checksum 提交。</p>
+    </div>
+  {% endif %}
+
+  <div class="approval-grid">
+    <div>
+      <h3>批准前检查</h3>
+      {% if approval_checks %}
+        <ul class="approval-checks">
+          {% for check in approval_checks %}
+            <li class="{% if check.passed %}is-passed{% else %}is-blocking{% endif %}">
+              <span aria-hidden="true">{% if check.passed %}✓{% else %}!{% endif %}</span>
+              <span>
+                <strong>{{ check.label|e }}</strong>
+                {% if check.detail|default('', true) %}<small>{{ check.detail|e }}</small>{% endif %}
+              </span>
+            </li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p class="muted">等待服务端检查能力映射、审核状态、非法 Checker、Critical 确定性条件与覆盖缺口。</p>
+      {% endif %}
+    </div>
+
+    <div>
+      <h3>当前内容指纹</h3>
+      {% if current_checksum %}
+        <code class="checksum">{{ current_checksum|e }}</code>
+      {% else %}
+        <p class="muted">保存候选用例后由服务端计算。</p>
+      {% endif %}
+      {% if checksum_updated_at|default('', true) %}
+        <p class="field-hint">服务端更新时间：{{ checksum_updated_at|e }}</p>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if gs_state == 'REVIEW_REQUIRED' %}
+    <form class="approval-form"
+          method="post"
+          action="{{ approve_golden_set_url|default('/ui/golden-set-versions/' ~ (golden_set_version_id|default('', true)) ~ '/approve', true)|e }}"
+          hx-post="{{ approve_golden_set_url|default('/ui/golden-set-versions/' ~ (golden_set_version_id|default('', true)) ~ '/approve', true)|e }}"
+          hx-target="#approval-panel"
+          hx-swap="outerHTML"
+          hx-disabled-elt="button[type='submit']"
+          hx-confirm="批准后 golden-v1 将不可原地修改。确认使用当前 checksum 批准吗？"
+          data-request-message="正在校验 checksum 并提交批准…">
+      <input type="hidden" name="submitted_checksum" value="{{ current_checksum|e }}">
+      <label class="check-line confirmation-check">
+        <input type="checkbox" name="cases_reviewed" value="true" required>
+        <span>我已审核全部纳入版本的用例，确认其输入、期望、禁止行为、检查条件、Rubric、严重级别和来源。</span>
+      </label>
+      <label class="check-line confirmation-check">
+        <input type="checkbox" name="immutability_acknowledged" value="true" required>
+        <span>我理解批准后内容不可原地修改；后续变更必须复制为新版本。</span>
+      </label>
+      <div class="button-row">
+        <button class="button" type="submit" {% if not current_checksum or approval_blocked|default(false) %}disabled{% endif %}>
+          <span class="spinner htmx-indicator" aria-hidden="true"></span>
+          <span class="button-label">批准并锁定版本</span>
+        </button>
+      </div>
+    </form>
+  {% elif gs_state == 'APPROVED' %}
+    <div class="notice notice--success" role="status">
+      <strong>版本已批准并锁定。</strong>
+      <span>{% if approved_by|default('', true) %}批准人：{{ approved_by|e }}。{% endif %}{% if approved_at|default('', true) %}批准时间：{{ approved_at|e }}。{% endif %}</span>
+    </div>
+    {% if clone_golden_set_url|default('', true) %}
+      <div class="button-row">
+        <a class="button button--secondary" href="{{ clone_golden_set_url|e }}">复制为新版本</a>
+      </div>
+    {% endif %}
+  {% elif gs_state == 'DRAFT' %}
+    <p class="muted">请先完成用例编辑并提交审核。草稿不能批准，也不能用于正式版本比较。</p>
+  {% else %}
+    <p class="muted">当前状态不可批准。请等待正在执行的动作完成，或按页面错误提示修订。</p>
+  {% endif %}
+</section>

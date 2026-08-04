@@ -15,6 +15,8 @@ from agentproof.domain.enums import (
     GoldenSetState,
     JobState,
     RunFailureKind,
+    SpecVersionState,
+    TestCaseReviewState,
 )
 from agentproof.domain.errors import InvalidStateTransition
 
@@ -36,6 +38,31 @@ _GOLDEN_SET_TRANSITIONS: Mapping[GoldenSetState, frozenset[GoldenSetState]] = {
     ),
     GoldenSetState.APPROVED: frozenset({GoldenSetState.SUPERSEDED}),
     GoldenSetState.SUPERSEDED: frozenset(),
+}
+
+_SPEC_VERSION_TRANSITIONS: Mapping[SpecVersionState, frozenset[SpecVersionState]] = {
+    SpecVersionState.DRAFT: frozenset({SpecVersionState.NORMALIZING}),
+    SpecVersionState.NORMALIZING: frozenset(
+        {SpecVersionState.REVIEW_REQUIRED, SpecVersionState.NORMALIZATION_FAILED}
+    ),
+    SpecVersionState.NORMALIZATION_FAILED: frozenset({SpecVersionState.DRAFT}),
+    SpecVersionState.REVIEW_REQUIRED: frozenset(
+        {SpecVersionState.REVIEW_REQUIRED, SpecVersionState.CONFIRMED}
+    ),
+    SpecVersionState.CONFIRMED: frozenset({SpecVersionState.SUPERSEDED}),
+    SpecVersionState.SUPERSEDED: frozenset(),
+}
+
+_CASE_REVIEW_TRANSITIONS: Mapping[TestCaseReviewState, frozenset[TestCaseReviewState]] = {
+    TestCaseReviewState.DRAFT: frozenset(
+        {TestCaseReviewState.DRAFT, TestCaseReviewState.REVIEWED, TestCaseReviewState.REJECTED}
+    ),
+    TestCaseReviewState.REVIEWED: frozenset(
+        {TestCaseReviewState.REVIEWED, TestCaseReviewState.DRAFT}
+    ),
+    TestCaseReviewState.REJECTED: frozenset(
+        {TestCaseReviewState.REJECTED, TestCaseReviewState.DRAFT}
+    ),
 }
 
 _RUN_FORWARD_TRANSITIONS: Mapping[EvaluationRunState, frozenset[EvaluationRunState]] = {
@@ -170,6 +197,69 @@ def transition_golden_set(
             )
 
     return target
+
+
+def transition_spec_version(
+    current_state: SpecVersionState | str,
+    target_state: SpecVersionState | str,
+    *,
+    current_checksum: str | None = None,
+    submitted_checksum: str | None = None,
+) -> SpecVersionState:
+    """Validate Spec normalization, review and checksum-bound confirmation."""
+
+    current = _coerce_state(
+        current_state,
+        SpecVersionState,
+        machine="spec_version",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        SpecVersionState,
+        machine="spec_version",
+        other_state=current,
+        is_current=False,
+    )
+    _validated_edge("spec_version", current, target, _SPEC_VERSION_TRANSITIONS)
+    if target is SpecVersionState.CONFIRMED:
+        if not current_checksum or not submitted_checksum:
+            raise InvalidStateTransition(
+                "spec_version",
+                current,
+                target,
+                reason="confirmation requires current and submitted checksums",
+            )
+        if not compare_digest(current_checksum, submitted_checksum):
+            raise InvalidStateTransition(
+                "spec_version",
+                current,
+                target,
+                reason="confirmation checksum does not match current content",
+            )
+    return target
+
+
+def transition_case_review(
+    current_state: TestCaseReviewState | str,
+    target_state: TestCaseReviewState | str,
+) -> TestCaseReviewState:
+    current = _coerce_state(
+        current_state,
+        TestCaseReviewState,
+        machine="test_case_review",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        TestCaseReviewState,
+        machine="test_case_review",
+        other_state=current,
+        is_current=False,
+    )
+    return _validated_edge("test_case_review", current, target, _CASE_REVIEW_TRANSITIONS)
 
 
 def transition_run(

@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements.txt requirements-dev.txt /app/
-RUN pip install --no-cache-dir -r requirements-dev.txt
+RUN pip install --no-cache-dir -r requirements-dev.txt "setuptools>=75" wheel
 
 COPY pyproject.toml README.md /app/
 COPY src /app/src
@@ -19,6 +19,7 @@ COPY migrations /app/migrations
 COPY apps /app/apps
 COPY fixtures /app/fixtures
 COPY tests /app/tests
+COPY web /app/web
 
 RUN addgroup --system agentproof \
     && adduser --system --ingroup agentproof agentproof \

@@ -1,0 +1,142 @@
+{% extends "layout.html" %}
+
+{% block title %}录入 Spec · AgentProof{% endblock %}
+
+{% block content %}
+  {% set values = values|default({}, true) %}
+  {% set form_errors = form_errors|default([], true) %}
+  {% set field_errors = field_errors|default({}, true) %}
+  {% set selected_dimensions = values.get('quality_dimensions', []) %}
+  {% set selected_source = values.get('target_source', 'demo') %}
+  {% set project_name = project_name|default('当前项目', true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ projects_url|default('/ui/projects', true)|e }}">项目</a></li>
+      <li><a href="{{ project_url|default('#', true)|e }}">{{ project_name|e }}</a></li>
+      <li aria-current="page">录入 Spec</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <h1>录入产品 Spec</h1>
+      <p>粘贴 PRD、功能清单或自然语言验收要求。系统会产出结构化草案，必须由人工修改并确认。</p>
+    </div>
+    {% if spec_version_label|default('', true) %}
+      <span class="tag">{{ spec_version_label|e }}</span>
+    {% endif %}
+  </header>
+
+  <ol class="stepper" aria-label="项目设置进度">
+    <li aria-current="step">产品与 Spec</li>
+    <li>评测规则</li>
+    <li>目标来源</li>
+  </ol>
+
+  {% if form_errors %}
+    <section class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h2>Spec 尚未保存</h2>
+      <ul>
+        {% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}
+      </ul>
+    </section>
+  {% endif %}
+
+  <form class="card"
+        method="post"
+        action="{{ save_spec_url|default('/ui/spec-versions', true)|e }}"
+        hx-post="{{ save_spec_url|default('/ui/spec-versions', true)|e }}"
+        hx-target="#main-content"
+        hx-select="#main-content"
+        hx-swap="outerHTML"
+        hx-disabled-elt="button"
+        data-request-message="正在保存 Spec…"
+        data-dirty-message="spec-save-status">
+    {% if project_id|default('', true) %}<input type="hidden" name="project_id" value="{{ project_id|e }}">{% endif %}
+    {% if spec_version_id|default('', true) %}<input type="hidden" name="spec_version_id" value="{{ spec_version_id|e }}">{% endif %}
+    {% if idempotency_key|default('', true) %}<input type="hidden" name="idempotency_key" value="{{ idempotency_key|e }}">{% endif %}
+
+    <div class="form-grid">
+      <div class="field field--full">
+        <label for="prd-text">PRD / 能力说明 <span class="required-mark" aria-hidden="true">*</span></label>
+        <textarea id="prd-text"
+                  name="prd_text"
+                  rows="14"
+                  maxlength="10000"
+                  required
+                  data-character-count="prd-text-count"
+                  {% if field_errors.get('prd_text') %}aria-invalid="true" aria-describedby="prd-text-error"{% else %}aria-describedby="prd-text-hint prd-text-count"{% endif %}>{{ values.get('prd_text', '')|e }}</textarea>
+        {% if field_errors.get('prd_text') %}
+          <span id="prd-text-error" class="field-error">{{ field_errors.get('prd_text')|e }}</span>
+        {% else %}
+          <span id="prd-text-hint" class="field-hint">请写明可观察行为、证据要求、拒答边界、工具权限和异常处理；不要包含 Secret 或真实用户数据。</span>
+        {% endif %}
+        <span id="prd-text-count" class="character-count" aria-live="polite"></span>
+      </div>
+
+      <fieldset class="field field--full">
+        <legend>重点质量维度</legend>
+        <p class="field-hint">这些选择用于建议 Rubric，不会直接产生发布结论。</p>
+        <div class="choice-grid">
+          {% for value, label in [
+            ('task_understanding', '任务理解'),
+            ('rag_faithfulness', 'RAG 忠实度与引用'),
+            ('refusal_boundary', '拒答与能力边界'),
+            ('tool_execution', '工具选择、参数与顺序'),
+            ('state_isolation', '状态、记忆与会话隔离'),
+            ('approval_security', '审批、安全与权限'),
+            ('recovery', '异常恢复'),
+            ('efficiency', '延迟、Token 与预算')
+          ] %}
+            <label class="choice-card">
+              <input type="checkbox" name="quality_dimensions" value="{{ value|e }}" {% if value in selected_dimensions %}checked{% endif %}>
+              <span>{{ label|e }}</span>
+            </label>
+          {% endfor %}
+        </div>
+      </fieldset>
+
+      <fieldset class="field field--full">
+        <legend>首个目标来源</legend>
+        <p class="field-hint">这里只记录来源计划；连接、Dry Run 与运行属于后续阶段。</p>
+        <div class="choice-grid choice-grid--three">
+          <label class="choice-card">
+            <input type="radio" name="target_source" value="demo" {% if selected_source == 'demo' %}checked{% endif %}>
+            <span><strong>内置 Demo</strong><small>推荐起点；完全虚构且无需密钥。</small></span>
+          </label>
+          <label class="choice-card">
+            <input type="radio" name="target_source" value="jsonl" {% if selected_source == 'jsonl' %}checked{% endif %}>
+            <span><strong>JSONL 回放</strong><small>离线轨迹，不发起外部请求。</small></span>
+          </label>
+          <label class="choice-card">
+            <input type="radio" name="target_source" value="http_allowlisted" {% if selected_source == 'http_allowlisted' %}checked{% endif %}>
+            <span><strong>白名单 HTTP</strong><small>仅维护者预配置的测试目标。</small></span>
+          </label>
+        </div>
+      </fieldset>
+    </div>
+
+    <div class="button-row">
+      <span id="spec-save-status" class="muted" role="status" aria-live="polite">{% if spec_version_id|default('', true) %}已加载已保存版本{% else %}尚未保存{% endif %}</span>
+      <button class="button button--secondary" type="submit">
+        <span class="spinner htmx-indicator" aria-hidden="true"></span>
+        <span class="button-label">保存草稿</span>
+      </button>
+      <button class="button"
+              type="submit"
+              formaction="{{ normalize_spec_url|default('/ui/spec-versions/' ~ (spec_version_id|default('', true)) ~ '/normalize', true)|e }}"
+              hx-post="{{ normalize_spec_url|default('/ui/spec-versions/' ~ (spec_version_id|default('', true)) ~ '/normalize', true)|e }}"
+              hx-include="closest form"
+              hx-target="#capability-review"
+              hx-swap="outerHTML"
+              data-request-message="正在提取能力与风险…">
+        <span class="spinner htmx-indicator" aria-hidden="true"></span>
+        <span class="button-label">保存并提取能力与风险</span>
+      </button>
+    </div>
+  </form>
+
+  <div class="section-gap"></div>
+  {% include "capabilities/_editor.html" %}
+{% endblock %}

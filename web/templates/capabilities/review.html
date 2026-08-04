@@ -1,0 +1,28 @@
+{% extends "layout.html" %}
+
+{% block title %}确认能力点 · AgentProof{% endblock %}
+
+{% block content %}
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ projects_url|default('/ui/projects', true)|e }}">项目</a></li>
+      <li><a href="{{ spec_edit_url|default('#', true)|e }}">Spec</a></li>
+      <li aria-current="page">确认能力点</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <h1>核对能力与失败风险</h1>
+      <p>提取结果仅是草案。人工确认会绑定当前 checksum，防止审核期间内容被替换。</p>
+    </div>
+  </header>
+
+  <ol class="stepper" aria-label="项目设置进度">
+    <li class="is-complete">产品与 Spec</li>
+    <li aria-current="step">评测规则</li>
+    <li>目标来源</li>
+  </ol>
+
+  {% include "capabilities/_editor.html" %}
+{% endblock %}

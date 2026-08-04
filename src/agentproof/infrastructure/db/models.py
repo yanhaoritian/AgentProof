@@ -34,6 +34,24 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False, unique=True)
 
 
+class Artifact(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "artifacts"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(50), nullable=False)
+    storage_uri: Mapped[str] = mapped_column(String(1_000), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(200), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "kind", "sha256", name="uq_artifacts_content"),
+        CheckConstraint("size_bytes >= 0", name="size_nonnegative"),
+    )
+
+
 class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "projects"
 
@@ -56,14 +74,22 @@ class SpecVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     project_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    raw_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="RESTRICT"), index=True
+    )
     version_no: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="DRAFT")
     structured_spec: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    confirmed_by: Mapped[str | None] = mapped_column(String(200))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         UniqueConstraint("project_id", "version_no", name="uq_spec_versions_project_version"),
-        CheckConstraint("status IN ('DRAFT')", name="status_allowed_day1"),
+        CheckConstraint(
+            "status IN ('DRAFT','NORMALIZING','REVIEW_REQUIRED','NORMALIZATION_FAILED','CONFIRMED','SUPERSEDED')",
+            name="status_allowed",
+        ),
     )
 
 
@@ -74,6 +100,7 @@ class Capability(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("spec_versions.id", ondelete="CASCADE"), nullable=False, index=True
     )
     stable_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False, server_default="")
     description: Mapped[str] = mapped_column(Text, nullable=False)
     risk: Mapped[str] = mapped_column(Text, nullable=False, default="")
     priority: Mapped[str] = mapped_column(String(16), nullable=False, default="MEDIUM")
@@ -120,6 +147,7 @@ class GoldenSetVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     checksum: Mapped[str] = mapped_column(String(64), nullable=False)
     approved_by: Mapped[str | None] = mapped_column(String(200))
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rejected_reason: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
         UniqueConstraint("project_id", "version_no", name="uq_golden_sets_project_version"),
@@ -149,7 +177,7 @@ class TestCase(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     labels: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
     requirement_ids: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
     provenance: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
-    review_status: Mapped[str] = mapped_column(String(24), nullable=False, default="REVIEWED")
+    review_status: Mapped[str] = mapped_column(String(24), nullable=False, default="DRAFT")
 
     __table_args__ = (
         UniqueConstraint(
@@ -321,4 +349,3 @@ class AuditLog(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     after_state: Mapped[str | None] = mapped_column(String(32))
     request_id: Mapped[str | None] = mapped_column(String(200), index=True)
     details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
-

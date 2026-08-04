@@ -16,6 +16,21 @@ class GoldenSetState(StrEnum):
     SUPERSEDED = "SUPERSEDED"
 
 
+class SpecVersionState(StrEnum):
+    DRAFT = "DRAFT"
+    NORMALIZING = "NORMALIZING"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+    NORMALIZATION_FAILED = "NORMALIZATION_FAILED"
+    CONFIRMED = "CONFIRMED"
+    SUPERSEDED = "SUPERSEDED"
+
+
+class TestCaseReviewState(StrEnum):
+    DRAFT = "DRAFT"
+    REVIEWED = "REVIEWED"
+    REJECTED = "REJECTED"
+
+
 class EvaluationRunState(StrEnum):
     CREATED = "CREATED"
     QUEUED = "QUEUED"

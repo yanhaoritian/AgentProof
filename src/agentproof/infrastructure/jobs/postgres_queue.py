@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from collections.abc import Callable
 from typing import Iterable
 
 from sqlalchemy import Select, select
@@ -155,7 +156,12 @@ def mark_failed(
 
 
 def recover_expired_leases(
-    session: Session, *, scheduler_id: str, now: datetime | None = None, limit: int = 100
+    session: Session,
+    *,
+    scheduler_id: str,
+    now: datetime | None = None,
+    limit: int = 100,
+    on_dead: Callable[[Session, Job, str], None] | None = None,
 ) -> int:
     timestamp = now or _now()
     jobs = list(
@@ -187,6 +193,8 @@ def recover_expired_leases(
             after_state=job.state,
             details={"error_code": "LEASE_EXPIRED"},
         )
+        if target is JobState.DEAD and on_dead is not None:
+            on_dead(session, job, scheduler_id)
     session.flush()
     return len(jobs)
 
@@ -233,4 +241,3 @@ def _clear_lease(job: Job) -> None:
     job.lease_owner = None
     job.lease_until = None
     job.heartbeat_at = None
-

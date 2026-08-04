@@ -10,8 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from agentproof.application.workspaces import ensure_default_workspace
-from agentproof.domain.enums import GoldenSetState
-from agentproof.domain.state_machines import transition_golden_set
+from agentproof.domain.checksums import golden_set_checksum, spec_content_checksum
+from agentproof.domain.enums import GoldenSetState, SpecVersionState
+from agentproof.domain.state_machines import transition_golden_set, transition_spec_version
 from agentproof.infrastructure.audit import append_audit
 from agentproof.infrastructure.db.models import (
     Capability,
@@ -79,6 +80,16 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         )
     )
     if existing is not None:
+        spec = session.scalar(
+            select(SpecVersion).where(SpecVersion.project_id == existing.id)
+        )
+        if spec is not None and spec.status == SpecVersionState.DRAFT.value:
+            _confirm_synthetic_spec(
+                session,
+                spec=spec,
+                workspace_id=workspace.id,
+                actor_id=actor_id,
+            )
         golden = session.scalar(
             select(GoldenSetVersion).where(GoldenSetVersion.project_id == existing.id)
         )
@@ -142,6 +153,7 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         capability = Capability(
             spec_version_id=spec.id,
             stable_id=item["capability_id"],
+            name=item["name"],
             description=item["description"],
             risk=item["risk"],
             priority="HIGH" if item.get("priority") == "P0" else item.get("priority", "MEDIUM"),
@@ -163,7 +175,19 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
     session.flush()
     _audit_created(session, workspace.id, actor_id, "rubric_version", rubric.id)
 
-    cases_checksum = _canonical_sha256(payload["cases"])
+    spec.checksum = spec_content_checksum(
+        structured_spec,
+        list(capabilities.values()),
+        rubric_checksum=rubric.checksum,
+    )
+    _confirm_synthetic_spec(
+        session,
+        spec=spec,
+        workspace_id=workspace.id,
+        actor_id=actor_id,
+        checksum_already_current=True,
+    )
+
     golden = GoldenSetVersion(
         project_id=project.id,
         spec_version_id=spec.id,
@@ -171,7 +195,9 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         version_no=1,
         name="supportdesk-golden-v1-draft",
         state=GoldenSetState.DRAFT.value,
-        checksum=cases_checksum,
+        checksum=golden_set_checksum(
+            [], spec_checksum=spec.checksum, rubric_checksum=rubric.checksum
+        ),
     )
     session.add(golden)
     session.flush()
@@ -186,6 +212,8 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         target=GoldenSetState.GENERATING,
     )
 
+    created_cases: list[TestCase] = []
+    capability_mappings: dict[str, list[str]] = {}
     for item in payload["cases"]:
         case = TestCase(
             golden_set_version_id=golden.id,
@@ -206,12 +234,22 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         )
         session.add(case)
         session.flush()
+        created_cases.append(case)
+        capability_mappings[case.stable_key] = list(item["requirement_ids"])
         _audit_created(session, workspace.id, actor_id, "test_case", case.id)
         for requirement_id in item["requirement_ids"]:
             capability = capabilities.get(requirement_id)
             if capability is None:
                 raise ValueError(f"case {case.stable_key} references unknown capability {requirement_id}")
             session.add(TestCaseCapability(test_case_id=case.id, capability_id=capability.id))
+
+    session.flush()
+    golden.checksum = golden_set_checksum(
+        created_cases,
+        spec_checksum=spec.checksum,
+        rubric_checksum=rubric.checksum,
+        capability_mappings=capability_mappings,
+    )
 
     _transition_golden(
         session,
@@ -281,6 +319,65 @@ def _transition_golden(
     session.flush()
 
 
+def _confirm_synthetic_spec(
+    session: Session,
+    *,
+    spec: SpecVersion,
+    workspace_id: Any,
+    actor_id: str,
+    checksum_already_current: bool = False,
+) -> None:
+    """Advance the bundled synthetic Spec through the same explicit gate.
+
+    Legacy Day 1 rows have no raw Artifact, which remains the one migration
+    compatibility exception.  Their checksum is still rebuilt from the stored
+    structured content, capabilities and rubric before confirmation.
+    """
+
+    if spec.status == SpecVersionState.CONFIRMED.value:
+        return
+    capabilities = list(
+        session.scalars(select(Capability).where(Capability.spec_version_id == spec.id))
+    )
+    rubric = session.scalar(
+        select(RubricVersion)
+        .where(RubricVersion.spec_version_id == spec.id)
+        .order_by(RubricVersion.version_no.desc())
+        .limit(1)
+    )
+    if not checksum_already_current:
+        spec.checksum = spec_content_checksum(
+            spec.structured_spec,
+            capabilities,
+            rubric_checksum=rubric.checksum if rubric else None,
+        )
+    for target in (
+        SpecVersionState.NORMALIZING,
+        SpecVersionState.REVIEW_REQUIRED,
+        SpecVersionState.CONFIRMED,
+    ):
+        previous = SpecVersionState(spec.status)
+        kwargs = (
+            {"current_checksum": spec.checksum, "submitted_checksum": spec.checksum}
+            if target is SpecVersionState.CONFIRMED
+            else {}
+        )
+        spec.status = transition_spec_version(previous, target, **kwargs).value
+        append_audit(
+            session,
+            workspace_id=workspace_id,
+            actor_type="SYSTEM" if target is not SpecVersionState.CONFIRMED else "HUMAN",
+            actor_id=actor_id,
+            action="spec_version.state_changed",
+            entity_type="spec_version",
+            entity_id=spec.id,
+            before_state=previous.value,
+            after_state=spec.status,
+            details={"synthetic_demo": True, "checksum": spec.checksum},
+        )
+    session.flush()
+
+
 def _audit_created(
     session: Session,
     workspace_id: Any,
@@ -310,4 +407,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
