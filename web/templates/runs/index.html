@@ -1,0 +1,141 @@
+{% extends "layout.html" %}
+
+{% block title %}Runs · {{ project_name|default('AgentProof', true)|e }}{% endblock %}
+
+{% block content %}
+  {% set runs = runs|default([], true) %}
+  {% set golden_sets = golden_sets|default([], true) %}
+  {% set target_versions = target_versions|default([], true) %}
+  {% set form_errors = form_errors|default([], true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ projects_url|default('/ui/projects', true)|e }}">项目</a></li>
+      <li aria-current="page">{{ project_name|e }} · Runs</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <h1>运行中心</h1>
+      <p>正式 Run 只接受已批准 Golden Set 与通过 Dry Run 的 TargetVersion；创建时冻结版本、限制和 Gate Policy。</p>
+    </div>
+    <a class="button button--secondary" href="{{ targets_url|e }}">管理 Targets</a>
+  </header>
+
+  {% if form_errors %}
+    <section class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h2>Run 尚未创建</h2>
+      <ul>{% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+    </section>
+  {% endif %}
+
+  <div class="layout-sidebar">
+    <section class="card" aria-labelledby="new-run-title">
+      <h2 id="new-run-title">创建正式 Run</h2>
+      {% if golden_sets and target_versions %}
+        <form method="post" action="{{ create_run_url|e }}" hx-post="{{ create_run_url|e }}" hx-disabled-elt="button[type='submit']">
+          <div class="form-grid">
+            <div class="field field--full">
+              <label for="run-golden-set">Golden Set <span class="required-mark" aria-hidden="true">*</span></label>
+              <select id="run-golden-set" name="golden_set_version_id" required>
+                {% for golden in golden_sets %}
+                  <option value="{{ golden.id|e }}">v{{ golden.version_no|e }} · {{ golden.name|e }} · {{ golden.checksum[:12]|e }}…</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="field field--full">
+              <label for="run-target-version">Ready TargetVersion <span class="required-mark" aria-hidden="true">*</span></label>
+              <select id="run-target-version" name="target_version_id" required>
+                {% for version in target_versions %}
+                  <option value="{{ version.id|e }}">{{ version.name|e }} · {{ version.mode|e }}</option>
+                {% endfor %}
+              </select>
+              <span class="field-hint">运行模式由服务端根据 Adapter 类型推导，不接受任意状态或模式覆盖。</span>
+            </div>
+
+            <div class="field">
+              <label for="max-cases">最大用例数</label>
+              <input id="max-cases" name="max_cases" type="number" min="1" max="50" value="50" required>
+            </div>
+            <div class="field">
+              <label for="max-concurrency">最大并发</label>
+              <input id="max-concurrency" name="max_concurrency" type="number" min="1" max="5" value="5" required>
+            </div>
+            <div class="field">
+              <label for="case-timeout">单例超时（毫秒）</label>
+              <input id="case-timeout" name="case_timeout_ms" type="number" min="100" max="300000" value="20000" required>
+            </div>
+            <div class="field">
+              <label for="budget-units">运行预算单位</label>
+              <input id="budget-units" name="budget_units" type="number" min="1" value="200000" required>
+            </div>
+          </div>
+
+          <details>
+            <summary>配置冻结 Gate Policy</summary>
+            <p class="field-hint">以下是运行配置，不是已测量成绩；Critical Gate 最终由确定性代码计算。</p>
+            <div class="form-grid subtle-card">
+              <div class="field">
+                <label for="critical-pass-gate">Critical 用例通过门槛（0–1）</label>
+                <input id="critical-pass-gate" name="critical_case_pass_rate" type="number" min="0" max="1" step="0.01" value="1" required>
+              </div>
+              <div class="field">
+                <label for="overall-pass-gate">整体通过门槛（0–1）</label>
+                <input id="overall-pass-gate" name="overall_pass_rate" type="number" min="0" max="1" step="0.01" value="0.9" required>
+              </div>
+              <div class="field">
+                <label for="critical-regression-gate">Critical 回归上限</label>
+                <input id="critical-regression-gate" name="max_critical_regressions" type="number" min="0" value="0" required>
+              </div>
+              <div class="field">
+                <label for="infra-error-gate">基础设施错误率上限（0–1）</label>
+                <input id="infra-error-gate" name="max_infra_error_rate" type="number" min="0" max="1" step="0.01" value="0.02" required>
+              </div>
+            </div>
+          </details>
+
+          <div class="button-row">
+            <button class="button" type="submit">冻结快照并创建 Run</button>
+          </div>
+        </form>
+      {% else %}
+        <div class="notice notice--warning" role="status">
+          <strong>前置条件不足。</strong>
+          <span>{% if not golden_sets %}需要已批准 Golden Set。{% endif %} {% if not target_versions %}需要通过 Dry Run 的 TargetVersion。{% endif %}</span>
+        </div>
+      {% endif %}
+    </section>
+
+    <aside class="card" aria-labelledby="run-boundary-title">
+      <h2 id="run-boundary-title">运行边界</h2>
+      <ul class="boundary-list">
+        <li>单次最多 50 条用例，最大并发 5。</li>
+        <li>必须设置 Token / 成本预算。</li>
+        <li>页面刷新不会改变 PostgreSQL 中的任务状态。</li>
+        <li>Target 错误、超时与证据不足不会静默计为通过。</li>
+      </ul>
+    </aside>
+  </div>
+
+  <div class="section-gap"></div>
+
+  <section class="card" aria-labelledby="run-list-title">
+    <div class="section-heading">
+      <div><h2 id="run-list-title">已有 Runs</h2><p>{{ runs|length }} 条数据库记录</p></div>
+    </div>
+    {% if runs %}
+      <ul class="plain-list">
+        {% for run in runs %}
+          <li class="subtle-card">
+            <a href="{{ run.detail_url|e }}"><strong>Run {{ run.id|e }}</strong></a>
+            <span class="status-badge status-badge--{{ run.state|lower|replace('_', '-')|e }}">{{ run.state|e }}</span>
+            <p class="muted">模式：{{ run.mode|e }} · 创建：{{ run.created_at|e }}</p>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <div class="empty-state"><p>尚无 Run。</p></div>
+    {% endif %}
+  </section>
+{% endblock %}

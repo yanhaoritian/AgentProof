@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +12,12 @@ from sqlalchemy.orm import Session
 
 from agentproof.application.workspaces import ensure_default_workspace
 from agentproof.domain.checksums import golden_set_checksum, spec_content_checksum
-from agentproof.domain.enums import GoldenSetState, SpecVersionState
-from agentproof.domain.state_machines import transition_golden_set, transition_spec_version
+from agentproof.domain.enums import GoldenSetState, SpecVersionState, TargetVersionState
+from agentproof.domain.state_machines import (
+    transition_golden_set,
+    transition_spec_version,
+    transition_target_version,
+)
 from agentproof.infrastructure.audit import append_audit
 from agentproof.infrastructure.db.models import (
     Capability,
@@ -36,6 +41,7 @@ class DemoSeedResult:
     project_id: str
     golden_set_version_id: str
     target_version_id: str
+    faulty_target_version_id: str | None
     case_count: int
     created: bool
 
@@ -98,6 +104,20 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
             .join(Target, Target.id == TargetVersion.target_id)
             .where(Target.project_id == existing.id)
         )
+        if target_version is not None and target_version.state == TargetVersionState.DRAFT.value:
+            _ready_synthetic_target(
+                session,
+                target_version=target_version,
+                workspace_id=workspace.id,
+                actor_id=actor_id,
+            )
+        faulty_version = _ensure_faulty_demo_target(
+            session,
+            project=existing,
+            workspace_id=workspace.id,
+            actor_id=actor_id,
+            fault_flags=payload.get("fault_flags", []),
+        )
         case_count = len(
             list(
                 session.scalars(
@@ -109,6 +129,7 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
             project_id=str(existing.id),
             golden_set_version_id=str(golden.id),
             target_version_id=str(target_version.id),
+            faulty_target_version_id=str(faulty_version.id),
             case_count=case_count,
             created=False,
         )
@@ -272,7 +293,11 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         target_id=target.id,
         version_no=1,
         name=target_metadata["version"],
+        state=TargetVersionState.DRAFT.value,
         config={
+            "adapter_type": "DEMO",
+            "variant": "good",
+            "fault_flags": [],
             "target_key": target_metadata["target_key"],
             "environment": target_metadata["environment"],
             "network_access": target_metadata["network_access"],
@@ -281,15 +306,30 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         },
         secret_ref=None,
         endpoint_fingerprint=None,
+        last_validation={},
     )
     session.add(target_version)
     session.flush()
     _audit_created(session, workspace.id, actor_id, "target_version", target_version.id)
+    _ready_synthetic_target(
+        session,
+        target_version=target_version,
+        workspace_id=workspace.id,
+        actor_id=actor_id,
+    )
+    faulty_version = _ensure_faulty_demo_target(
+        session,
+        project=project,
+        workspace_id=workspace.id,
+        actor_id=actor_id,
+        fault_flags=payload.get("fault_flags", []),
+    )
 
     return DemoSeedResult(
         project_id=str(project.id),
         golden_set_version_id=str(golden.id),
         target_version_id=str(target_version.id),
+        faulty_target_version_id=str(faulty_version.id),
         case_count=len(payload["cases"]),
         created=True,
     )
@@ -317,6 +357,104 @@ def _transition_golden(
         after_state=golden.state,
     )
     session.flush()
+
+
+def _ready_synthetic_target(
+    session: Session,
+    *,
+    target_version: TargetVersion,
+    workspace_id: Any,
+    actor_id: str,
+) -> None:
+    for target_state in (TargetVersionState.VALIDATING, TargetVersionState.READY):
+        previous = TargetVersionState(target_version.state)
+        target_version.state = transition_target_version(previous, target_state).value
+        append_audit(
+            session,
+            workspace_id=workspace_id,
+            actor_type="SYSTEM",
+            actor_id=actor_id,
+            action="target_version.state_changed",
+            entity_type="target_version",
+            entity_id=target_version.id,
+            before_state=previous.value,
+            after_state=target_version.state,
+            details={"bundled_synthetic_demo": True},
+        )
+    target_version.last_validation = {
+        "schema_version": "agentproof.target-validation.v1",
+        "connectivity": "LOCAL",
+        "response_contract": "VALID",
+        "trace_available": True,
+        "read_only_or_mock": True,
+        "missing_fields": [],
+    }
+    target_version.validated_at = datetime.now(UTC)
+    session.flush()
+
+
+def _ensure_faulty_demo_target(
+    session: Session,
+    *,
+    project: Project,
+    workspace_id: Any,
+    actor_id: str,
+    fault_flags: list[str],
+) -> TargetVersion:
+    target = session.scalar(
+        select(Target).where(
+            Target.project_id == project.id,
+            Target.name == "demo_agent_faulty",
+        )
+    )
+    if target is None:
+        target = Target(
+            project_id=project.id,
+            name="demo_agent_faulty",
+            adapter_type="DEMO",
+        )
+        session.add(target)
+        session.flush()
+        _audit_created(session, workspace_id, actor_id, "target", target.id)
+    version = session.scalar(
+        select(TargetVersion).where(TargetVersion.target_id == target.id)
+    )
+    if version is None:
+        version = TargetVersion(
+            target_id=target.id,
+            version_no=1,
+            name="demo_agent_faulty-v1",
+            state=TargetVersionState.DRAFT.value,
+            config={
+                "adapter_type": "DEMO",
+                "variant": "faulty",
+                "fault_flags": list(fault_flags),
+                "environment": "bundled-test-only",
+                "network_access": "disabled",
+                "credentials_required": False,
+                "contains_real_user_data": False,
+            },
+            secret_ref=None,
+            endpoint_fingerprint=_canonical_sha256(
+                {
+                    "target": "demo_agent_faulty",
+                    "fault_flags": list(fault_flags),
+                    "schema_version": "agentproof.demo-target.v1",
+                }
+            ),
+            last_validation={},
+        )
+        session.add(version)
+        session.flush()
+        _audit_created(session, workspace_id, actor_id, "target_version", version.id)
+    if version.state == TargetVersionState.DRAFT.value:
+        _ready_synthetic_target(
+            session,
+            target_version=version,
+            workspace_id=workspace_id,
+            actor_id=actor_id,
+        )
+    return version
 
 
 def _confirm_synthetic_spec(

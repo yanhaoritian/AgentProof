@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -228,13 +229,22 @@ class TargetVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     version_no: Mapped[int] = mapped_column(Integer, nullable=False)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="DRAFT")
     config: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     build_sha: Mapped[str | None] = mapped_column(String(64))
     secret_ref: Mapped[str | None] = mapped_column(String(500))
     endpoint_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    last_validation: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+    validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         UniqueConstraint("target_id", "version_no", name="uq_target_versions_target_version"),
+        CheckConstraint(
+            "state IN ('DRAFT','VALIDATING','READY','VALIDATION_FAILED')",
+            name="state_allowed",
+        ),
     )
 
 
@@ -269,6 +279,160 @@ class EvaluationRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint(
             "mode IN ('DEMO','LIVE_HTTP','JSONL_REPLAY')", name="mode_allowed"
         ),
+    )
+
+
+class CaseExecution(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "case_executions"
+
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    test_case_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("test_cases.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    processing_state: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="PENDING"
+    )
+    outcome: Mapped[str | None] = mapped_column(String(32))
+    canonical_result: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+    final_text: Mapped[str | None] = mapped_column(Text)
+    structured_output: Mapped[Any | None] = mapped_column(JSONB)
+    tool_calls: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    retrieved_documents: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    raw_response_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="RESTRICT")
+    )
+    trace_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), index=True)
+    external_trace_id: Mapped[str | None] = mapped_column(String(200))
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    usage: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    delivery_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="NOT_SENT"
+    )
+    error_code: Mapped[str | None] = mapped_column(String(100))
+    error_detail: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("run_id", "test_case_id", name="uq_case_executions_run_case"),
+        CheckConstraint(
+            "processing_state IN ('PENDING','DISPATCHING','RUNNING','CAPTURED','EVALUATING','TERMINAL')",
+            name="processing_state_allowed",
+        ),
+        CheckConstraint(
+            "outcome IS NULL OR outcome IN ('PASS','FAIL','TARGET_ERROR','TARGET_TIMEOUT','EVALUATOR_ERROR','AMBIGUOUS_DELIVERY','INCONCLUSIVE_TRACE','INVALID_CASE','SKIPPED','CANCELLED')",
+            name="outcome_allowed",
+        ),
+        CheckConstraint(
+            "(processing_state = 'TERMINAL') = (outcome IS NOT NULL)",
+            name="terminal_outcome_consistent",
+        ),
+        CheckConstraint(
+            "delivery_status IN ('NOT_SENT','DELIVERED','FAILED_BEFORE_SEND','AMBIGUOUS','REPLAYED')",
+            name="delivery_status_allowed",
+        ),
+        CheckConstraint("latency_ms IS NULL OR latency_ms >= 0", name="latency_nonnegative"),
+    )
+
+
+class ExecutionAttempt(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "execution_attempts"
+
+    case_execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("case_executions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="RESTRICT")
+    )
+    response_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="RESTRICT")
+    )
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    delivery_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    usage: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    error_code: Mapped[str | None] = mapped_column(String(100))
+    error_detail: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "case_execution_id", "attempt_no", name="uq_execution_attempts_case_attempt"
+        ),
+        CheckConstraint("attempt_no >= 1", name="attempt_no_positive"),
+        CheckConstraint(
+            "delivery_status IN ('NOT_SENT','DELIVERED','FAILED_BEFORE_SEND','AMBIGUOUS','REPLAYED')",
+            name="delivery_status_allowed",
+        ),
+        CheckConstraint("latency_ms IS NULL OR latency_ms >= 0", name="latency_nonnegative"),
+    )
+
+
+class TraceEventRecord(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "trace_events"
+
+    case_execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("case_executions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    event_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    trace_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    span_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    parent_span_id: Mapped[str | None] = mapped_column(String(32))
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    operation: Mapped[str] = mapped_column(String(100), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="RESTRICT")
+    )
+    state_before_hash: Mapped[str | None] = mapped_column(String(64))
+    state_after_hash: Mapped[str | None] = mapped_column(String(64))
+    approval_id: Mapped[str | None] = mapped_column(String(200))
+    evidence_refs: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    redaction_applied: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    external_correlation_id: Mapped[str | None] = mapped_column(String(200))
+
+    __table_args__ = (
+        UniqueConstraint(
+            "case_execution_id", "trace_id", "seq", name="uq_trace_events_execution_trace_seq"
+        ),
+        UniqueConstraint(
+            "case_execution_id", "event_id", name="uq_trace_events_execution_event"
+        ),
+        CheckConstraint("seq >= 1", name="seq_positive"),
+        CheckConstraint(
+            "event_type IN ('case.input','target.request','target.response','retrieval.result','tool.request','tool.response','approval.request','approval.result','state.write','model.output','final.answer','checker.result','judge.result','diagnosis.result','error')",
+            name="event_type_allowed",
+        ),
+    )
+
+
+class RunEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "run_events"
+
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    event_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    data: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+    __table_args__ = (
+        UniqueConstraint("run_id", "event_no", name="uq_run_events_run_event_no"),
+        CheckConstraint("event_no >= 1", name="event_no_positive"),
     )
 
 

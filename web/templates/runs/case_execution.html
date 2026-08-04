@@ -1,0 +1,172 @@
+{% extends "layout.html" %}
+
+{% block title %}Case {{ (execution|default({}, true)).get('stable_key', '')|e }} · AgentProof{% endblock %}
+
+{% block content %}
+  {% set execution = execution|default({}, true) %}
+  {% set tool_calls = tool_calls|default([], true) %}
+  {% set retrieved_documents = retrieved_documents|default([], true) %}
+  {% set trace_events = trace_events|default([], true) %}
+  {% set raw_output = raw_output|default({}, true) %}
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ runs_url|e }}">{{ project_name|e }} · Runs</a></li>
+      <li><a href="{{ run_url|e }}">Run {{ execution.run_id|e }}</a></li>
+      <li aria-current="page">{{ execution.stable_key|e }}</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <div class="inline-actions">
+        <h1>Case Execution</h1>
+        <span class="status-badge">{{ execution.processing_state|e }}</span>
+      </div>
+      <p><code>{{ execution.stable_key|e }}</code> · {{ execution.outcome|default('尚未判定', true)|e }}</p>
+    </div>
+    <a class="button button--secondary" href="{{ run_url|e }}">返回 Run</a>
+  </header>
+
+  {% if execution.error_code %}
+    <section class="error-summary" role="alert">
+      <h2>{{ execution.error_code|e }}</h2>
+      <p>{{ execution.error_detail|default('未提供错误详情', true)|e }}</p>
+    </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="final-text-title">
+    <div class="section-heading">
+      <div><h2 id="final-text-title">Final text</h2><p>以下内容来自不可信 Target，仅以转义文本显示。</p></div>
+    </div>
+    <pre class="subtle-card mono" data-untrusted-output>{{ execution.final_text|default('尚未捕获最终文本', true)|e }}</pre>
+  </section>
+
+  <div class="section-gap"></div>
+
+  <section class="card" aria-labelledby="raw-output-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="raw-output-title">已脱敏 Raw Output</h2>
+        <p>仅在 SHA-256 与数据库元数据校验通过后展示，最多显示 64 KiB。</p>
+      </div>
+      {% if raw_output.available %}<span class="status-badge">SHA-256 已校验</span>{% endif %}
+    </div>
+    {% if raw_output.available %}
+      {% if raw_output.truncated %}
+        <div class="notice notice--warning" role="status">
+          <strong>预览已截断。</strong>
+          <span>Artifact 共 {{ raw_output.size_bytes|e }} bytes，本页仅显示前 {{ raw_output.preview_bytes|e }} bytes。</span>
+        </div>
+      {% endif %}
+      <pre class="subtle-card mono" data-untrusted-raw-output>{{ raw_output.text|e }}</pre>
+    {% else %}
+      <div class="error-summary" role="alert">
+        <h3>无法安全读取 Raw Output</h3>
+        <p>{{ raw_output.error|default('Raw output 预览不可用。', true)|e }}</p>
+      </div>
+    {% endif %}
+  </section>
+
+  <div class="section-gap"></div>
+
+  <div class="layout-sidebar">
+    <section class="card" aria-labelledby="artifacts-title">
+      <h2 id="artifacts-title">Canonical 与 Artifact</h2>
+      <dl>
+        <dt>Canonical Result Artifact ID</dt>
+        <dd>{% if canonical_artifact_id %}<code class="checksum">{{ canonical_artifact_id|e }}</code>{% else %}Canonical Result 未声明 Artifact ID{% endif %}</dd>
+        <dt>Raw Response Artifact ID</dt>
+        <dd>{% if raw_artifact_id %}<code class="checksum">{{ raw_artifact_id|e }}</code>{% else %}未保存 Raw Response Artifact{% endif %}</dd>
+        <dt>Trace ID</dt>
+        <dd>{% if trace_id %}<code class="checksum">{{ trace_id|e }}</code>{% else %}未取得 Trace ID{% endif %}</dd>
+        <dt>External Trace ID</dt>
+        <dd>{{ execution.external_trace_id|default('未取得', true)|e }}</dd>
+      </dl>
+      <details open>
+        <summary>Canonical Result</summary>
+        <pre class="subtle-card mono">{{ canonical_result_json|e }}</pre>
+      </details>
+      <details>
+        <summary>Structured Output</summary>
+        <pre class="subtle-card mono">{{ structured_output_json|e }}</pre>
+      </details>
+    </section>
+
+    <aside class="card" aria-labelledby="execution-meta-title">
+      <h2 id="execution-meta-title">执行元数据</h2>
+      <dl>
+        <dt>HTTP 状态</dt><dd>{{ execution.http_status|default('未取得', true)|e }}</dd>
+        <dt>Delivery</dt><dd>{{ execution.delivery_status|e }}</dd>
+        <dt>延迟</dt><dd>{% if execution.latency_ms is not none %}{{ execution.latency_ms|e }} ms{% else %}未取得{% endif %}</dd>
+        <dt>创建</dt><dd>{{ execution.created_at|e }}</dd>
+        <dt>更新</dt><dd>{{ execution.updated_at|e }}</dd>
+      </dl>
+      <details><summary>Usage</summary><pre class="subtle-card mono">{{ usage_json|e }}</pre></details>
+    </aside>
+  </div>
+
+  <div class="section-gap"></div>
+
+  <div class="form-grid">
+    <section class="card" aria-labelledby="tool-calls-title">
+      <h2 id="tool-calls-title">Tool Calls</h2>
+      {% if tool_calls %}
+        <ol class="plain-list">
+          {% for call in tool_calls %}
+            <li class="subtle-card">
+              <strong>#{{ call.index|e }} · {{ call.name|e }}</strong>
+              <span class="status-badge">{{ call.status|e }}</span>
+              <pre class="mono">{{ call.json|e }}</pre>
+            </li>
+          {% endfor %}
+        </ol>
+      {% else %}<p class="muted">未捕获 Tool Call。</p>{% endif %}
+    </section>
+
+    <section class="card" aria-labelledby="retrieval-title">
+      <h2 id="retrieval-title">Retrieved Documents</h2>
+      {% if retrieved_documents %}
+        <ol class="plain-list">
+          {% for document in retrieved_documents %}
+            <li class="subtle-card">
+              <strong>#{{ document.index|e }} · <code>{{ document.doc_id|e }} / {{ document.chunk_id|e }}</code></strong>
+              <pre class="mono">{{ document.json|e }}</pre>
+            </li>
+          {% endfor %}
+        </ol>
+      {% else %}<p class="muted">未捕获检索文档。</p>{% endif %}
+    </section>
+  </div>
+
+  <div class="section-gap"></div>
+
+  <section class="card" aria-labelledby="trace-title">
+    <div class="section-heading">
+      <div><h2 id="trace-title">Trace Events</h2><p>{{ trace_events|length }} 个按 seq 排序的脱敏事件</p></div>
+    </div>
+    {% if trace_events %}
+      <ol class="plain-list">
+        {% for event in trace_events %}
+          <li class="subtle-card">
+            <div class="inline-actions">
+              <strong>seq {{ event.seq|e }} · {{ event.event_type|e }}</strong>
+              <span class="status-badge">{{ event.status|e }}</span>
+            </div>
+            <dl class="form-grid">
+              <div><dt>Name</dt><dd>{{ event.name|e }}</dd></div>
+              <div><dt>Operation</dt><dd>{{ event.operation|e }}</dd></div>
+              <div><dt>Event ID</dt><dd><code>{{ event.event_id|e }}</code></dd></div>
+              <div><dt>Payload Artifact ID</dt><dd>{{ event.payload_artifact_id|default('无', true)|e }}</dd></div>
+            </dl>
+            <details>
+              <summary>Payload（不可信内容，已转义）</summary>
+              <pre class="mono" data-untrusted-payload>{{ event.payload_json|e }}</pre>
+            </details>
+          </li>
+        {% endfor %}
+      </ol>
+    {% else %}
+      <div class="notice notice--warning" role="status"><strong>Trace 缺失。</strong><span>证据缺失不能解释为没有违规。</span></div>
+    {% endif %}
+  </section>
+{% endblock %}

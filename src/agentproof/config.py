@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     artifact_root: Path = Path("artifacts")
     public_base_url: str = "http://localhost:8000"
     log_level: str = "INFO"
+    agentproof_code_sha: str = "unversioned-development"
+    agentproof_image_digest: str = "unversioned-development"
 
     casegen_provider: str = "template"
     casegen_model: str = "gpt-5.6"
@@ -31,6 +33,7 @@ class Settings(BaseSettings):
     run_budget_units: int = Field(default=200_000, ge=1)
 
     allowed_target_hosts: str = "demo-agent,paperpilot-test"
+    allowed_target_ports: str = "443"
     allow_http_targets: bool = False
     content_retention_days: int = Field(default=30, ge=1)
     share_link_ttl_hours: int = Field(default=168, ge=1)
@@ -38,6 +41,14 @@ class Settings(BaseSettings):
     @property
     def allowed_target_host_set(self) -> frozenset[str]:
         return frozenset(item.strip().lower() for item in self.allowed_target_hosts.split(",") if item.strip())
+
+    @property
+    def allowed_target_port_set(self) -> frozenset[int]:
+        return frozenset(
+            int(item.strip())
+            for item in self.allowed_target_ports.split(",")
+            if item.strip()
+        )
 
 
 @lru_cache

@@ -5,6 +5,8 @@ import uuid
 
 from agentproof.config import get_settings
 from agentproof.application.day2_processors import mark_dead_control_resource
+from agentproof.application.runner_processor import mark_dead_runner_resource
+from agentproof.infrastructure.db.models import Job
 from agentproof.infrastructure.db.session import SessionLocal
 from agentproof.infrastructure.jobs.postgres_queue import (
     recover_expired_leases,
@@ -13,12 +15,19 @@ from agentproof.infrastructure.jobs.postgres_queue import (
 from agentproof.logging import configure_logging
 
 
+def _mark_dead_resource(session: object, job: Job, actor_id: str) -> None:
+    if job.kind == "execute_case":
+        mark_dead_runner_resource(session, job, actor_id)
+    else:
+        mark_dead_control_resource(session, job, actor_id)
+
+
 def scheduler_tick(scheduler_id: str) -> tuple[int, int]:
     with SessionLocal.begin() as session:
         expired = recover_expired_leases(
             session,
             scheduler_id=scheduler_id,
-            on_dead=mark_dead_control_resource,
+            on_dead=_mark_dead_resource,
         )
         released = release_due_retries(session, scheduler_id=scheduler_id)
     return expired, released

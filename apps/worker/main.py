@@ -6,6 +6,7 @@ import uuid
 
 from agentproof.adapters.llm.openai_responses import OpenAIResponsesCaseGenProvider
 from agentproof.application.day2_processors import process_one_control_job
+from agentproof.application.runner_processor import process_one_runner_job
 from agentproof.config import get_settings
 from agentproof.logging import configure_logging
 from agentproof.services.case_generator import CaseGenProvider, TemplateCaseGenProvider
@@ -44,8 +45,11 @@ async def run(role: str) -> None:
                 settings=get_settings(),
                 provider=provider,
             )
-        # Runner kinds begin on Day 3; keeping this role alive preserves the
-        # control/execution network boundary without claiming target support.
+        elif role == "runner":
+            processed = await process_one_runner_job(
+                owner=worker_id,
+                settings=get_settings(),
+            )
         if not processed:
             try:
                 await asyncio.wait_for(stop.wait(), timeout=1.0)

@@ -47,6 +47,43 @@ class EvaluationRunState(StrEnum):
     FAILED = "FAILED"
 
 
+class TargetVersionState(StrEnum):
+    DRAFT = "DRAFT"
+    VALIDATING = "VALIDATING"
+    READY = "READY"
+    VALIDATION_FAILED = "VALIDATION_FAILED"
+
+
+class CaseExecutionState(StrEnum):
+    PENDING = "PENDING"
+    DISPATCHING = "DISPATCHING"
+    RUNNING = "RUNNING"
+    CAPTURED = "CAPTURED"
+    EVALUATING = "EVALUATING"
+    TERMINAL = "TERMINAL"
+
+
+class CaseOutcome(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    TARGET_ERROR = "TARGET_ERROR"
+    TARGET_TIMEOUT = "TARGET_TIMEOUT"
+    EVALUATOR_ERROR = "EVALUATOR_ERROR"
+    AMBIGUOUS_DELIVERY = "AMBIGUOUS_DELIVERY"
+    INCONCLUSIVE_TRACE = "INCONCLUSIVE_TRACE"
+    INVALID_CASE = "INVALID_CASE"
+    SKIPPED = "SKIPPED"
+    CANCELLED = "CANCELLED"
+
+
+class DeliveryStatus(StrEnum):
+    NOT_SENT = "NOT_SENT"
+    DELIVERED = "DELIVERED"
+    FAILED_BEFORE_SEND = "FAILED_BEFORE_SEND"
+    AMBIGUOUS = "AMBIGUOUS"
+    REPLAYED = "REPLAYED"
+
+
 class RunFailureKind(StrEnum):
     """Only unrecoverable Run-level failures may use the ``FAILED`` state."""
 

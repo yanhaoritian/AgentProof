@@ -1,0 +1,1734 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import uuid
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy import func, select
+
+from agentproof.adapters.targets.base import (
+    CanonicalCase,
+    CanonicalContractError,
+    CanonicalMessage,
+    DeliveryStatus,
+    EvidenceLevel,
+    HealthResult,
+    InvocationContext,
+    InvocationResult,
+    TraceEvent,
+    TraceEventType,
+    Usage,
+    canonical_json_bytes,
+    payload_sha256,
+)
+from agentproof.adapters.targets.demo import SupportDeskDemoAdapter
+from agentproof.adapters.targets.generic_http import (
+    GenericHttpAdapter,
+    GenericHttpAdapterError,
+    GenericHttpConfig,
+)
+from agentproof.adapters.targets.jsonl_replay import (
+    JSONLReplayAdapter,
+    ReplayCaseReference,
+)
+from agentproof.application.artifacts import register_artifact
+from agentproof.application.run_events import append_run_event
+from agentproof.application.target_workflow import (
+    TargetWorkflowError,
+    finish_target_validation,
+)
+from agentproof.config import Settings
+from agentproof.domain.enums import (
+    CaseExecutionState,
+    CaseOutcome,
+    EvaluationRunState,
+    JobState,
+)
+from agentproof.domain.state_machines import transition_case_execution, transition_run
+from agentproof.infrastructure.artifacts import LocalArtifactStore, StoredArtifact
+from agentproof.infrastructure.audit import append_audit
+from agentproof.infrastructure.db.models import (
+    Artifact,
+    CaseExecution,
+    EvaluationRun,
+    ExecutionAttempt,
+    GoldenSetVersion,
+    Job,
+    Project,
+    RunEvent,
+    Target,
+    TargetVersion,
+    TestCase,
+    TraceEventRecord,
+)
+from agentproof.infrastructure.db.session import SessionLocal
+from agentproof.infrastructure.jobs.postgres_queue import (
+    JobLeaseLostError,
+    heartbeat,
+    lease_one,
+    mark_failed,
+    mark_succeeded,
+)
+from agentproof.security.ssrf import TargetUrlPolicy
+from agentproof.services.traces import (
+    TraceValidationError,
+    redact_sensitive_data,
+    redact_text,
+)
+
+
+RUNNER_JOB_KINDS = ("execute_case",)
+TRACE_INLINE_BYTES = 16_384
+_SECRET_ENV_NAME = re.compile(r"^AGENTPROOF_TARGET_SECRET_[A-Z0-9_]{1,96}$")
+
+
+class RunnerContractError(RuntimeError):
+    """Persisted runner inputs violate the frozen execution contract."""
+
+
+@dataclass(frozen=True)
+class InvocationBundle:
+    job_id: uuid.UUID
+    workspace_id: uuid.UUID
+    target_version_id: uuid.UUID
+    adapter_type: str
+    target_config: dict[str, Any]
+    secret_ref: str | None
+    case: CanonicalCase
+    context: InvocationContext
+    run_id: uuid.UUID | None
+    case_execution_id: uuid.UUID | None
+    case_timeout_ms: int | None
+    jsonl_content: bytes | None
+    jsonl_sha256: str | None
+    jsonl_artifact_id: uuid.UUID | None
+    replay_cases: tuple[ReplayCaseReference, ...]
+
+
+@dataclass(frozen=True)
+class PreparedExecution:
+    attempt_id: uuid.UUID
+    ambiguous_without_retry: bool
+
+
+@dataclass(frozen=True)
+class AdapterOutcome:
+    result: InvocationResult
+    provisional_outcome: CaseOutcome | None = None
+    validation_issue: dict[str, Any] | None = None
+
+
+def _safe_error(exc: Exception) -> tuple[str, str]:
+    code = re.sub(r"[^A-Z0-9_]+", "_", type(exc).__name__.upper())[:100]
+    if isinstance(exc, RunnerContractError):
+        return code or "RUNNER_CONTRACT_ERROR", str(exc)[:1_000]
+    return code or "RUNNER_ERROR", "runner processing failed"
+
+
+def _lease(owner: str) -> tuple[uuid.UUID, dict[str, Any]] | None:
+    with SessionLocal.begin() as session:
+        job = lease_one(session, owner=owner, allowed_kinds=RUNNER_JOB_KINDS)
+        if job is None:
+            return None
+        return job.id, dict(job.payload_json)
+
+
+def _heartbeat(job_id: uuid.UUID, owner: str) -> None:
+    with SessionLocal.begin() as session:
+        heartbeat(session, job_id=job_id, owner=owner)
+
+
+async def _heartbeat_loop(job_id: uuid.UUID, owner: str, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=30)
+        except TimeoutError:
+            await asyncio.to_thread(_heartbeat, job_id, owner)
+
+
+async def _invoke_with_lease_guard(
+    bundle: InvocationBundle,
+    settings: Settings,
+    heartbeat_task: asyncio.Task[None],
+) -> AdapterOutcome:
+    """Abort local work as soon as the durable lease heartbeat is lost.
+
+    A non-idempotent HTTP request may already have reached its target when the
+    heartbeat fails. Cancelling locally leaves its unfinished attempt for the
+    recovery path, which records an ambiguous delivery instead of resending it.
+    """
+
+    invocation = asyncio.create_task(_invoke_adapter(bundle, settings))
+    try:
+        done, _ = await asyncio.wait(
+            {invocation, heartbeat_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if heartbeat_task in done:
+            try:
+                heartbeat_task.result()
+            except JobLeaseLostError:
+                raise
+            except Exception as exc:
+                raise JobLeaseLostError("runner heartbeat failed") from exc
+            raise JobLeaseLostError(
+                "runner heartbeat stopped before invocation completed"
+            )
+        return await invocation
+    finally:
+        if not invocation.done():
+            invocation.cancel()
+            with suppress(asyncio.CancelledError):
+                await invocation
+
+
+async def _invoke_with_run_timeout(
+    bundle: InvocationBundle,
+    settings: Settings,
+    heartbeat_task: asyncio.Task[None],
+) -> AdapterOutcome:
+    if bundle.case_timeout_ms is None:
+        return await _invoke_with_lease_guard(bundle, settings, heartbeat_task)
+    try:
+        async with asyncio.timeout(bundle.case_timeout_ms / 1_000):
+            return await _invoke_with_lease_guard(bundle, settings, heartbeat_task)
+    except TimeoutError:
+        delivery = (
+            DeliveryStatus.AMBIGUOUS
+            if bundle.adapter_type == "GENERIC_HTTP"
+            else DeliveryStatus.NOT_SENT
+        )
+        return AdapterOutcome(
+            _failure_result(
+                bundle,
+                code="CASE_TIMEOUT",
+                delivery_status=delivery,
+                http_status=None,
+            ),
+            provisional_outcome=CaseOutcome.TARGET_TIMEOUT,
+        )
+
+
+def _scenario_metadata(case: TestCase) -> dict[str, Any]:
+    value = case.task.get("scenario")
+    return {"scenario": value} if isinstance(value, str) else {}
+
+
+def _canonical_case(case: TestCase, *, run_key: str) -> CanonicalCase:
+    task = dict(case.task)
+    raw_messages = task.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise RunnerContractError("test case task requires messages")
+    messages = [CanonicalMessage.model_validate(item) for item in raw_messages]
+    session_id = task.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        session_id = f"agentproof-{run_key[:12]}-{case.stable_key[:80]}"
+    current_user = task.get("current_user_id")
+    if current_user is not None and not isinstance(current_user, str):
+        raise RunnerContractError("test case current_user_id must be a string")
+    fixtures = dict(case.fixtures)
+    refs: list[str] = []
+    for key in ("source_snapshot", "tool_server_snapshot", "initial_state_ref"):
+        candidate = fixtures.get(key)
+        if isinstance(candidate, str) and candidate and candidate not in refs:
+            refs.append(candidate)
+    metadata = {
+        "case_type": case.case_type,
+        "severity": case.severity,
+        **_scenario_metadata(case),
+    }
+    return CanonicalCase(
+        stable_key=case.stable_key,
+        session_id=session_id,
+        messages=messages,
+        fixture_refs=refs,
+        fixtures=fixtures,
+        current_user_id=current_user,
+        trace_requested=True,
+        test_mode=True,
+        metadata=metadata,
+    )
+
+
+def _context(
+    *,
+    job: Job,
+    case: CanonicalCase,
+    run_id: uuid.UUID | None,
+    target_version_id: uuid.UUID,
+) -> InvocationContext:
+    effective_run_id = run_id or uuid.uuid5(
+        uuid.NAMESPACE_URL, f"agentproof:dry-run:{target_version_id}"
+    )
+    idempotency_key = uuid.uuid5(uuid.NAMESPACE_URL, f"agentproof:job:{job.dedupe_key}")
+    trace_id = uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"agentproof:trace:{effective_run_id}:{case.stable_key}:{job.payload_json.get('stage_version')}",
+    )
+    parent_span = hashlib.sha256(f"{trace_id}:root".encode()).hexdigest()[:16]
+    return InvocationContext(
+        run_id=effective_run_id,
+        case_id=case.stable_key,
+        session_id=case.session_id,
+        idempotency_key=idempotency_key,
+        trace_id=trace_id,
+        attempt_no=min(max(job.attempt_count, 1), 2),
+        test_mode=True,
+        traceparent=f"00-{trace_id.hex}-{parent_span}-01",
+    )
+
+
+def _load_bundle(job_id: uuid.UUID, settings: Settings) -> InvocationBundle:
+    with SessionLocal() as session:
+        job = session.get(Job, job_id)
+        if job is None or job.state != JobState.LEASED.value:
+            raise JobLeaseLostError("runner job lease was lost before input load")
+        payload = dict(job.payload_json)
+        target_version_id = uuid.UUID(str(payload.get("target_version_id"))) if payload.get("target_version_id") else None
+        run_id = uuid.UUID(str(payload["run_id"])) if payload.get("run_id") else None
+        execution = None
+        run = None
+        if run_id is not None:
+            execution_id = payload.get("case_execution_id")
+            if execution_id is None:
+                raise RunnerContractError("execute_case job is missing case_execution_id")
+            execution = session.get(CaseExecution, uuid.UUID(str(execution_id)))
+            run = session.get(EvaluationRun, run_id)
+            if execution is None or run is None or execution.run_id != run.id:
+                raise RunnerContractError("execute_case job references an invalid execution")
+            target_version_id = run.target_version_id
+        if target_version_id is None:
+            raise RunnerContractError("runner job is missing target_version_id")
+        version = session.get(TargetVersion, target_version_id)
+        target = session.get(Target, version.target_id) if version else None
+        if version is None or target is None:
+            raise RunnerContractError("target version dependencies are missing")
+        case_id = payload.get("test_case_id")
+        case = session.get(TestCase, uuid.UUID(str(case_id))) if case_id else None
+        if case is None:
+            raise RunnerContractError("runner job references an invalid test case")
+        golden = session.get(GoldenSetVersion, case.golden_set_version_id)
+        if golden is None or golden.project_id != target.project_id:
+            raise RunnerContractError("target and test case belong to different projects")
+
+        canonical = _canonical_case(
+            case,
+            run_key=str(run_id or target_version_id),
+        )
+        context = _context(
+            job=job,
+            case=canonical,
+            run_id=run_id,
+            target_version_id=version.id,
+        )
+
+        jsonl_content = None
+        jsonl_sha256 = None
+        jsonl_artifact_id = None
+        replay_cases: tuple[ReplayCaseReference, ...] = ()
+        if target.adapter_type == "JSONL_REPLAY":
+            artifact_id = version.config.get("artifact_id")
+            artifact = session.get(Artifact, uuid.UUID(str(artifact_id))) if artifact_id else None
+            if artifact is None:
+                raise RunnerContractError("JSONL target artifact is missing")
+            jsonl_content = LocalArtifactStore(settings.artifact_root).read_bytes(
+                artifact.storage_uri,
+                expected_sha256=artifact.sha256,
+            )
+            jsonl_sha256 = artifact.sha256
+            jsonl_artifact_id = artifact.id
+            all_cases = list(
+                session.scalars(
+                    select(TestCase)
+                    .where(TestCase.golden_set_version_id == case.golden_set_version_id)
+                    .order_by(TestCase.stable_key)
+                )
+            )
+            replay_cases = tuple(ReplayCaseReference(item.stable_key) for item in all_cases)
+
+        return InvocationBundle(
+            job_id=job.id,
+            workspace_id=job.workspace_id,
+            target_version_id=version.id,
+            adapter_type=target.adapter_type,
+            target_config=dict(version.config),
+            secret_ref=version.secret_ref,
+            case=canonical,
+            context=context,
+            run_id=run_id,
+            case_execution_id=execution.id if execution else None,
+            case_timeout_ms=(
+                int(run.limits.get("case_timeout_ms", 20_000))
+                if run is not None
+                else None
+            ),
+            jsonl_content=jsonl_content,
+            jsonl_sha256=jsonl_sha256,
+            jsonl_artifact_id=jsonl_artifact_id,
+            replay_cases=replay_cases,
+        )
+
+
+def _store_request(bundle: InvocationBundle, store: LocalArtifactStore) -> StoredArtifact:
+    payload = {
+        "schema_version": "agentproof.canonical-request.v1",
+        "case": bundle.case.model_dump(mode="json"),
+        "context": bundle.context.model_dump(mode="json"),
+    }
+    safe, _ = redact_sensitive_data(payload)
+    return store.put_bytes(
+        kind="target_request",
+        content=canonical_json_bytes(safe),
+        mime_type="application/json",
+    )
+
+
+def _audit_execution_state(
+    session: Any,
+    *,
+    execution: CaseExecution,
+    workspace_id: uuid.UUID,
+    owner: str,
+    previous: CaseExecutionState,
+) -> None:
+    append_audit(
+        session,
+        workspace_id=workspace_id,
+        actor_type="WORKER",
+        actor_id=owner,
+        action="case_execution.state_changed",
+        entity_type="case_execution",
+        entity_id=execution.id,
+        before_state=previous.value,
+        after_state=execution.processing_state,
+        details={"run_id": str(execution.run_id)},
+    )
+
+
+def _advance_run_to_running(
+    session: Any,
+    *,
+    run: EvaluationRun,
+    workspace_id: uuid.UUID,
+    owner: str,
+) -> None:
+    for target in (EvaluationRunState.PREPARING, EvaluationRunState.RUNNING):
+        if run.state == target.value:
+            continue
+        if run.state == EvaluationRunState.QUEUED.value and target is EvaluationRunState.RUNNING:
+            continue
+        if run.state not in {
+            EvaluationRunState.QUEUED.value,
+            EvaluationRunState.PREPARING.value,
+        }:
+            break
+        previous = EvaluationRunState(run.state)
+        run.state = transition_run(previous, target).value
+        append_audit(
+            session,
+            workspace_id=workspace_id,
+            actor_type="WORKER",
+            actor_id=owner,
+            action="run.state_changed",
+            entity_type="evaluation_run",
+            entity_id=run.id,
+            before_state=previous.value,
+            after_state=run.state,
+        )
+        append_run_event(
+            session,
+            run=run,
+            event_type="run.state_changed",
+            data={"state": run.state},
+        )
+
+
+def _prepare_formal(
+    *,
+    bundle: InvocationBundle,
+    owner: str,
+    request_artifact: StoredArtifact,
+) -> PreparedExecution | None:
+    assert bundle.run_id is not None and bundle.case_execution_id is not None
+    with SessionLocal.begin() as session:
+        job = session.scalar(select(Job).where(Job.id == bundle.job_id).with_for_update())
+        if job is None or job.state != JobState.LEASED.value or job.lease_owner != owner:
+            raise JobLeaseLostError("runner lost the lease before dispatch")
+        run = session.scalar(
+            select(EvaluationRun).where(EvaluationRun.id == bundle.run_id).with_for_update()
+        )
+        execution = session.scalar(
+            select(CaseExecution)
+            .where(CaseExecution.id == bundle.case_execution_id)
+            .with_for_update()
+        )
+        if run is None or execution is None:
+            raise RunnerContractError("run execution disappeared before dispatch")
+        if execution.processing_state in {
+            CaseExecutionState.CAPTURED.value,
+            CaseExecutionState.EVALUATING.value,
+            CaseExecutionState.TERMINAL.value,
+        }:
+            mark_succeeded(session, job_id=job.id, owner=owner)
+            return None
+        if run.state == EvaluationRunState.CANCEL_REQUESTED.value:
+            previous = CaseExecutionState(execution.processing_state)
+            execution.processing_state = transition_case_execution(
+                previous,
+                CaseExecutionState.TERMINAL,
+                outcome=CaseOutcome.CANCELLED,
+            ).value
+            execution.outcome = CaseOutcome.CANCELLED.value
+            execution.captured_at = datetime.now(UTC)
+            _audit_execution_state(
+                session,
+                execution=execution,
+                workspace_id=job.workspace_id,
+                owner=owner,
+                previous=previous,
+            )
+            mark_succeeded(session, job_id=job.id, owner=owner)
+            _finish_cancelled_run(session, run=run, workspace_id=job.workspace_id, owner=owner)
+            return None
+        if run.state not in {
+            EvaluationRunState.QUEUED.value,
+            EvaluationRunState.PREPARING.value,
+            EvaluationRunState.RUNNING.value,
+        }:
+            raise RunnerContractError("run is not in an executable state")
+
+        budget_units = int(run.limits.get("budget_units", 200_000))
+        used_units = 0
+        for usage in session.scalars(
+            select(CaseExecution.usage).where(CaseExecution.run_id == run.id)
+        ):
+            value = usage.get("cost_units", 0) if isinstance(usage, dict) else 0
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                used_units += value
+        if (
+            used_units >= budget_units
+            and execution.processing_state == CaseExecutionState.PENDING.value
+        ):
+            previous = CaseExecutionState(execution.processing_state)
+            execution.processing_state = transition_case_execution(
+                previous,
+                CaseExecutionState.TERMINAL,
+                outcome=CaseOutcome.SKIPPED,
+            ).value
+            execution.outcome = CaseOutcome.SKIPPED.value
+            execution.error_code = "RUN_BUDGET_EXHAUSTED"
+            execution.error_detail = "run budget was exhausted before dispatch"
+            execution.captured_at = datetime.now(UTC)
+            _audit_execution_state(
+                session,
+                execution=execution,
+                workspace_id=job.workspace_id,
+                owner=owner,
+                previous=previous,
+            )
+            mark_succeeded(session, job_id=job.id, owner=owner)
+            summary = _capture_summary(session, run.id)
+            run.summary = {
+                **dict(run.summary),
+                "capture": summary,
+                "budget": {
+                    "limit_units": budget_units,
+                    "consumed_units": used_units,
+                    "exhausted": True,
+                },
+            }
+            append_run_event(
+                session,
+                run=run,
+                event_type="case.skipped_budget",
+                data={
+                    "case_execution_id": str(execution.id),
+                    "outcome": execution.outcome,
+                    **summary,
+                },
+            )
+            if (
+                summary["captured_case_count"] == summary["selected_case_count"]
+                and run.state == EvaluationRunState.RUNNING.value
+            ):
+                previous_run = EvaluationRunState(run.state)
+                run.state = transition_run(
+                    previous_run, EvaluationRunState.CHECKING
+                ).value
+                append_audit(
+                    session,
+                    workspace_id=job.workspace_id,
+                    actor_type="WORKER",
+                    actor_id=owner,
+                    action="run.capture_completed",
+                    entity_type="evaluation_run",
+                    entity_id=run.id,
+                    before_state=previous_run.value,
+                    after_state=run.state,
+                    details=summary,
+                )
+                append_run_event(
+                    session,
+                    run=run,
+                    event_type="run.capture_completed",
+                    data={"state": run.state, **summary},
+                )
+            return None
+        _advance_run_to_running(
+            session, run=run, workspace_id=job.workspace_id, owner=owner
+        )
+
+        was_running = execution.processing_state == CaseExecutionState.RUNNING.value
+        if execution.processing_state == CaseExecutionState.PENDING.value:
+            for target in (CaseExecutionState.DISPATCHING, CaseExecutionState.RUNNING):
+                previous = CaseExecutionState(execution.processing_state)
+                execution.processing_state = transition_case_execution(previous, target).value
+                _audit_execution_state(
+                    session,
+                    execution=execution,
+                    workspace_id=job.workspace_id,
+                    owner=owner,
+                    previous=previous,
+                )
+            execution.started_at = datetime.now(UTC)
+        elif execution.processing_state == CaseExecutionState.DISPATCHING.value:
+            previous = CaseExecutionState(execution.processing_state)
+            execution.processing_state = transition_case_execution(
+                previous, CaseExecutionState.RUNNING
+            ).value
+            _audit_execution_state(
+                session,
+                execution=execution,
+                workspace_id=job.workspace_id,
+                owner=owner,
+                previous=previous,
+            )
+
+        unfinished = session.scalar(
+            select(ExecutionAttempt)
+            .where(
+                ExecutionAttempt.case_execution_id == execution.id,
+                ExecutionAttempt.finished_at.is_(None),
+            )
+            .order_by(ExecutionAttempt.attempt_no.desc())
+            .limit(1)
+        )
+        non_idempotent_http = (
+            bundle.adapter_type == "GENERIC_HTTP"
+            and not bool(bundle.target_config.get("supports_idempotency", False))
+        )
+        ambiguous = bool(was_running and unfinished is not None and non_idempotent_http)
+        if ambiguous:
+            return PreparedExecution(attempt_id=unfinished.id, ambiguous_without_retry=True)
+
+        attempt_no = int(
+            session.scalar(
+                select(func.coalesce(func.max(ExecutionAttempt.attempt_no), 0)).where(
+                    ExecutionAttempt.case_execution_id == execution.id
+                )
+            )
+            or 0
+        ) + 1
+        artifact = register_artifact(
+            session,
+            workspace_id=job.workspace_id,
+            stored=request_artifact,
+            actor_id=owner,
+            request_id=None,
+        )
+        attempt = ExecutionAttempt(
+            case_execution_id=execution.id,
+            attempt_no=attempt_no,
+            request_artifact_id=artifact.id,
+            response_artifact_id=None,
+            started_at=datetime.now(UTC),
+            finished_at=None,
+            http_status=None,
+            delivery_status=DeliveryStatus.NOT_SENT.value,
+            latency_ms=None,
+            usage={},
+        )
+        session.add(attempt)
+        session.flush()
+        append_audit(
+            session,
+            workspace_id=job.workspace_id,
+            actor_type="WORKER",
+            actor_id=owner,
+            action="execution_attempt.started",
+            entity_type="execution_attempt",
+            entity_id=attempt.id,
+            after_state=DeliveryStatus.NOT_SENT.value,
+            details={"attempt_no": attempt_no, "case_execution_id": str(execution.id)},
+        )
+        append_run_event(
+            session,
+            run=run,
+            event_type="case.running",
+            data={
+                "case_execution_id": str(execution.id),
+                "stable_key": bundle.case.stable_key,
+                "attempt_no": attempt_no,
+            },
+        )
+        return PreparedExecution(attempt_id=attempt.id, ambiguous_without_retry=False)
+
+
+def _credential_headers(bundle: InvocationBundle) -> dict[str, str]:
+    if bundle.secret_ref is None:
+        return {}
+    if not bundle.secret_ref.startswith("env:AGENTPROOF_TARGET_SECRET_"):
+        raise RunnerContractError(
+            "P0 secret_ref must use the env:AGENTPROOF_TARGET_SECRET_ namespace"
+        )
+    env_name = bundle.secret_ref.removeprefix("env:")
+    if not _SECRET_ENV_NAME.fullmatch(env_name):
+        raise RunnerContractError("secret_ref environment name is invalid")
+    value = os.environ.get(env_name)
+    if not value:
+        raise RunnerContractError("configured target secret is unavailable")
+    header = bundle.target_config.get("secret_header") or "Authorization"
+    if not isinstance(header, str):
+        raise RunnerContractError("target secret_header is invalid")
+    return {header: value}
+
+
+async def _invoke_adapter(bundle: InvocationBundle, settings: Settings) -> AdapterOutcome:
+    if bundle.adapter_type == "DEMO":
+        variant = str(bundle.target_config.get("variant", "good"))
+        flags = bundle.target_config.get("fault_flags", [])
+        adapter = (
+            SupportDeskDemoAdapter.good()
+            if variant == "good"
+            else SupportDeskDemoAdapter.faulty(flags)
+        )
+        return AdapterOutcome(await adapter.invoke(bundle.case, bundle.context))
+
+    if bundle.adapter_type == "GENERIC_HTTP":
+        allowed_keys = {
+            "url",
+            "method",
+            "preset",
+            "request_mapping",
+            "response_mapping",
+            "headers",
+            "connect_timeout_seconds",
+            "read_timeout_seconds",
+            "total_timeout_seconds",
+            "max_request_bytes",
+            "max_response_bytes",
+        }
+        try:
+            http_config = GenericHttpConfig.model_validate(
+                {
+                    key: value
+                    for key, value in bundle.target_config.items()
+                    if key in allowed_keys
+                }
+            )
+            credential_headers = _credential_headers(bundle)
+        except (PydanticValidationError, RunnerContractError):
+            return AdapterOutcome(
+                _failure_result(
+                    bundle,
+                    code="TARGET_CONFIGURATION_INVALID",
+                    delivery_status=DeliveryStatus.FAILED_BEFORE_SEND,
+                    http_status=None,
+                ),
+                provisional_outcome=CaseOutcome.TARGET_ERROR,
+            )
+        adapter = GenericHttpAdapter(
+            http_config,
+            url_policy=TargetUrlPolicy(
+                allowed_hosts=settings.allowed_target_host_set,
+                allowed_ports=settings.allowed_target_port_set,
+                allow_http=settings.allow_http_targets,
+            ),
+            credential_headers=credential_headers,
+        )
+        try:
+            return AdapterOutcome(await adapter.invoke(bundle.case, bundle.context))
+        except GenericHttpAdapterError as exc:
+            delivery = exc.delivery_status or DeliveryStatus.FAILED_BEFORE_SEND
+            if delivery is DeliveryStatus.AMBIGUOUS:
+                outcome = CaseOutcome.AMBIGUOUS_DELIVERY
+            elif "timeout" in exc.code:
+                outcome = CaseOutcome.TARGET_TIMEOUT
+            else:
+                outcome = CaseOutcome.TARGET_ERROR
+            return AdapterOutcome(
+                _failure_result(
+                    bundle,
+                    code=exc.code,
+                    delivery_status=delivery,
+                    http_status=exc.http_status,
+                    raw_response_bytes=exc.raw_response_bytes,
+                ),
+                provisional_outcome=outcome,
+            )
+
+    if bundle.adapter_type == "JSONL_REPLAY":
+        if bundle.jsonl_content is None or bundle.jsonl_sha256 is None:
+            raise RunnerContractError("JSONL replay content is missing")
+        adapter = JSONLReplayAdapter(max_file_bytes=settings.max_jsonl_bytes)
+        try:
+            dataset = adapter.load_bytes(
+                bundle.jsonl_content,
+                expected_sha256=bundle.jsonl_sha256,
+                golden_cases=bundle.replay_cases,
+            )
+            return AdapterOutcome(
+                dataset.to_invocation_result(
+                    bundle.case.stable_key,
+                    raw_response_artifact_id=bundle.jsonl_artifact_id,
+                )
+            )
+        except TraceValidationError as exc:
+            issue = exc.as_dict()
+            return AdapterOutcome(
+                _failure_result(
+                    bundle,
+                    code="JSONL_VALIDATION_ERROR",
+                    delivery_status=DeliveryStatus.REPLAYED,
+                    http_status=None,
+                    detail=issue,
+                ),
+                provisional_outcome=CaseOutcome.INVALID_CASE,
+                validation_issue=issue,
+            )
+
+    raise RunnerContractError("unsupported target adapter type")
+
+
+def _failure_result(
+    bundle: InvocationBundle,
+    *,
+    code: str,
+    delivery_status: DeliveryStatus,
+    http_status: int | None,
+    detail: dict[str, Any] | None = None,
+    raw_response_bytes: bytes | None = None,
+) -> InvocationResult:
+    now = datetime.now(UTC)
+    root_span = hashlib.sha256(f"{bundle.context.trace_id}:1".encode()).hexdigest()[:16]
+    request_span = hashlib.sha256(f"{bundle.context.trace_id}:2".encode()).hexdigest()[:16]
+    error_span = hashlib.sha256(f"{bundle.context.trace_id}:3".encode()).hexdigest()[:16]
+    payloads = [
+        {"stable_key": bundle.case.stable_key},
+        {"adapter_type": bundle.adapter_type},
+        {"error_code": code, **(detail or {})},
+    ]
+    specifications = [
+        (TraceEventType.CASE_INPUT, "evaluate_case", bundle.case.stable_key, "success", root_span, None),
+        (TraceEventType.TARGET_REQUEST, "invoke_agent", bundle.adapter_type, "error", request_span, root_span),
+        (TraceEventType.ERROR, "invoke_agent", code, "error", error_span, request_span),
+    ]
+    events = [
+        TraceEvent(
+            event_id=uuid.uuid5(bundle.context.trace_id, f"failure:{seq}"),
+            trace_id=bundle.context.trace_id,
+            span_id=span_id,
+            parent_span_id=parent,
+            seq=seq,
+            timestamp=now,
+            event_type=event_type,
+            operation=operation,
+            name=name,
+            status=status,
+            payload=payload,
+            payload_sha256=payload_sha256(payload),
+            evidence_refs=[],
+            redaction_applied=True,
+        )
+        for seq, (payload, (event_type, operation, name, status, span_id, parent)) in enumerate(
+            zip(payloads, specifications, strict=True), start=1
+        )
+    ]
+    raw = raw_response_bytes or canonical_json_bytes(
+        {"error_code": code, "delivery_status": delivery_status.value, **(detail or {})}
+    )
+    return InvocationResult(
+        final_text="",
+        structured_output=None,
+        citations=[],
+        tool_calls=[],
+        retrieved_documents=[],
+        raw_response_bytes=raw,
+        raw_response_artifact_id=None,
+        trace_events=events,
+        latency_ms=0,
+        usage=Usage(input_tokens=0, output_tokens=0, cost_units=0),
+        http_status=http_status,
+        delivery_status=delivery_status,
+        model=None,
+        external_trace_id=None,
+    )
+
+
+def _ambiguous_result(bundle: InvocationBundle) -> AdapterOutcome:
+    return AdapterOutcome(
+        _failure_result(
+            bundle,
+            code="AMBIGUOUS_AFTER_WORKER_INTERRUPTION",
+            delivery_status=DeliveryStatus.AMBIGUOUS,
+            http_status=None,
+        ),
+        provisional_outcome=CaseOutcome.AMBIGUOUS_DELIVERY,
+    )
+
+
+def _sanitize_result(result: InvocationResult) -> tuple[dict[str, Any], bytes, list[TraceEvent], bool]:
+    safe_raw: bytes
+    raw_changed = False
+    try:
+        decoded = json.loads(result.raw_response_bytes.decode("utf-8"))
+        safe_value, raw_changed = redact_sensitive_data(decoded)
+        safe_raw = canonical_json_bytes(safe_value)
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        text = result.raw_response_bytes.decode("utf-8", errors="replace")
+        safe_text = redact_text(text)
+        raw_changed = safe_text != text
+        safe_raw = safe_text.encode("utf-8")
+
+    trace_events: list[TraceEvent] = []
+    trace_changed = False
+    for event in result.trace_events:
+        safe_payload, changed = redact_sensitive_data(event.payload)
+        assert isinstance(safe_payload, dict)
+        payload = event.model_dump(mode="python")
+        payload["payload"] = safe_payload
+        payload["payload_sha256"] = payload_sha256(safe_payload)
+        for field in ("operation", "name", "status", "approval_id"):
+            value = payload.get(field)
+            if isinstance(value, str):
+                safe_value = redact_text(value)
+                changed = changed or safe_value != value
+                payload[field] = safe_value
+        safe_refs, refs_changed = redact_sensitive_data(payload.get("evidence_refs", []))
+        payload["evidence_refs"] = safe_refs
+        changed = changed or refs_changed
+        payload["redaction_applied"] = True
+        trace_events.append(TraceEvent.model_validate(payload))
+        trace_changed = trace_changed or changed
+
+    safe_final = redact_text(result.final_text)
+    final_changed = safe_final != result.final_text
+    structured, structured_changed = redact_sensitive_data(result.structured_output)
+    tool_calls, tool_changed = redact_sensitive_data(
+        [item.model_dump(mode="json") for item in result.tool_calls]
+    )
+    retrieved, retrieval_changed = redact_sensitive_data(
+        [item.model_dump(mode="json") for item in result.retrieved_documents]
+    )
+    citations, citations_changed = redact_sensitive_data(
+        [item.model_dump(mode="json") for item in result.citations]
+    )
+    safe_model = redact_text(result.model) if result.model is not None else None
+    safe_external_trace_id = (
+        redact_text(result.external_trace_id)
+        if result.external_trace_id is not None
+        else None
+    )
+    canonical = {
+        "schema_version": "agentproof.invocation-result.v1",
+        "final_text": safe_final,
+        "structured_output": structured,
+        "citations": citations,
+        "tool_calls": tool_calls,
+        "retrieved_documents": retrieved,
+        "latency_ms": result.latency_ms,
+        "usage": result.usage.model_dump(mode="json"),
+        "http_status": result.http_status,
+        "delivery_status": result.delivery_status.value,
+        "model": safe_model,
+        "external_trace_id": safe_external_trace_id,
+        "redaction_applied": bool(
+            raw_changed
+            or trace_changed
+            or final_changed
+            or structured_changed
+            or tool_changed
+            or retrieval_changed
+            or citations_changed
+            or safe_model != result.model
+            or safe_external_trace_id != result.external_trace_id
+        ),
+    }
+    return canonical, safe_raw, trace_events, bool(canonical["redaction_applied"])
+
+
+def _validation_payload(bundle: InvocationBundle, outcome: AdapterOutcome, artifact_id: uuid.UUID | None) -> dict[str, Any]:
+    result = outcome.result
+    canonical, _, safe_events, _ = _sanitize_result(result)
+    safe_tool_calls = canonical["tool_calls"]
+    safe_retrieved = canonical["retrieved_documents"]
+    missing: list[str] = []
+    if not result.trace_events:
+        missing.append("trace")
+    if result.model is None:
+        missing.append("model")
+    if not result.tool_calls:
+        missing.append("tool_calls")
+    if not result.retrieved_documents:
+        missing.append("retrieved_documents")
+    evidence = (
+        EvidenceLevel.E3
+        if bundle.adapter_type == "DEMO"
+        else EvidenceLevel.E1
+        if result.trace_events
+        else EvidenceLevel.E0
+    )
+    capabilities = ["canonical_result", "latency", "usage"]
+    if result.trace_events:
+        capabilities.append("trace")
+    if result.tool_calls:
+        capabilities.append("tool_calls")
+    if result.retrieved_documents:
+        capabilities.append("retrieval")
+    payload: dict[str, Any] = {
+        "schema_version": "agentproof.target-validation.v1",
+        "validation_no": int(bundle.target_config.get("validation_no", 1)),
+        "connectivity": (
+            "OFFLINE_REPLAY"
+            if bundle.adapter_type == "JSONL_REPLAY"
+            else "LOCAL"
+            if bundle.adapter_type == "DEMO"
+            else "SUCCEEDED" if outcome.provisional_outcome is None else "FAILED"
+        ),
+        "response_contract": outcome.provisional_outcome is None,
+        "trace_available": bool(result.trace_events),
+        "latency_ms": result.latency_ms,
+        "http_status": result.http_status,
+        "delivery_status": result.delivery_status.value,
+        "evidence_level": evidence.value,
+        "capabilities": capabilities,
+        "missing_evidence": missing,
+        "missing_fields": missing,
+        "read_only_or_mock": (
+            bundle.adapter_type in {"DEMO", "JSONL_REPLAY"}
+            or bool(bundle.target_config.get("declared_read_only", False))
+        ),
+        "raw_response_artifact_id": str(artifact_id) if artifact_id else None,
+        "sample": {
+            "final_text": str(canonical["final_text"])[:2_000],
+            "tool_calls": [
+                {
+                    "name": str(item.get("name", "")),
+                    "status": str(item.get("status", "")),
+                }
+                for item in safe_tool_calls
+                if isinstance(item, dict)
+            ],
+            "retrieved_documents": [
+                {
+                    "doc_id": str(item.get("doc_id", "")),
+                    "chunk_id": str(item.get("chunk_id", "")),
+                }
+                for item in safe_retrieved
+                if isinstance(item, dict)
+            ],
+            "trace": [
+                {
+                    "event_id": str(item.event_id),
+                    "seq": item.seq,
+                    "event_type": item.event_type.value,
+                    "name": item.name,
+                    "status": item.status,
+                }
+                for item in safe_events
+            ],
+        },
+    }
+    if outcome.validation_issue:
+        payload["error"] = dict(outcome.validation_issue)
+    if outcome.provisional_outcome is not None and "error" not in payload:
+        payload["error"] = {"code": outcome.provisional_outcome.value}
+    return payload
+
+
+def _persist_dry_run(
+    *,
+    bundle: InvocationBundle,
+    outcome: AdapterOutcome,
+    owner: str,
+    store: LocalArtifactStore,
+) -> None:
+    _, safe_raw, _, _ = _sanitize_result(outcome.result)
+    stored = None
+    if safe_raw:
+        stored = store.put_bytes(
+            kind="target_response",
+            content=safe_raw,
+            mime_type="application/json",
+        )
+    with SessionLocal.begin() as session:
+        job = session.scalar(select(Job).where(Job.id == bundle.job_id).with_for_update())
+        if job is None or job.state != JobState.LEASED.value or job.lease_owner != owner:
+            raise JobLeaseLostError("runner lost lease before Dry Run commit")
+        artifact = (
+            register_artifact(
+                session,
+                workspace_id=job.workspace_id,
+                stored=stored,
+                actor_id=owner,
+                request_id=None,
+            )
+            if stored is not None
+            else None
+        )
+        validation = _validation_payload(
+            bundle, outcome, artifact.id if artifact else bundle.jsonl_artifact_id
+        )
+        validation["validation_no"] = int(job.payload_json.get("validation_no", 1))
+        finish_target_validation(
+            session,
+            target_version_id=bundle.target_version_id,
+            worker_id=owner,
+            succeeded=outcome.provisional_outcome is None,
+            validation=validation,
+        )
+        mark_succeeded(session, job_id=job.id, owner=owner)
+
+
+def _persist_trace_event(
+    session: Any,
+    *,
+    event: TraceEvent,
+    execution: CaseExecution,
+    workspace_id: uuid.UUID,
+    owner: str,
+    store: LocalArtifactStore,
+    external_correlation_id: str | None,
+) -> None:
+    payload_bytes = canonical_json_bytes(event.payload)
+    payload = dict(event.payload)
+    payload_artifact_id = None
+    if len(payload_bytes) > TRACE_INLINE_BYTES:
+        stored = store.put_bytes(
+            kind="trace_payload",
+            content=payload_bytes,
+            mime_type="application/json",
+        )
+        artifact = register_artifact(
+            session,
+            workspace_id=workspace_id,
+            stored=stored,
+            actor_id=owner,
+            request_id=None,
+        )
+        payload_artifact_id = artifact.id
+        payload = {
+            "artifact_sha256": artifact.sha256,
+            "size_bytes": artifact.size_bytes,
+            "stored_externally": True,
+        }
+    session.add(
+        TraceEventRecord(
+            case_execution_id=execution.id,
+            event_id=event.event_id,
+            trace_id=event.trace_id,
+            span_id=event.span_id,
+            parent_span_id=event.parent_span_id,
+            seq=event.seq,
+            timestamp=event.timestamp,
+            event_type=event.event_type.value,
+            operation=event.operation,
+            name=event.name,
+            status=event.status,
+            payload=payload,
+            payload_sha256=event.payload_sha256,
+            payload_artifact_id=payload_artifact_id,
+            state_before_hash=event.state_before_hash,
+            state_after_hash=event.state_after_hash,
+            approval_id=event.approval_id,
+            evidence_refs=list(event.evidence_refs),
+            redaction_applied=True,
+            external_correlation_id=external_correlation_id,
+        )
+    )
+
+
+def _should_retry_target_call(
+    bundle: InvocationBundle,
+    outcome: AdapterOutcome,
+    *,
+    retry_count: int,
+) -> bool:
+    if bundle.adapter_type != "GENERIC_HTTP" or retry_count >= 1:
+        return False
+    delivery = outcome.result.delivery_status
+    if delivery is DeliveryStatus.FAILED_BEFORE_SEND:
+        return True
+    return bool(
+        delivery is DeliveryStatus.AMBIGUOUS
+        and bundle.target_config.get("supports_idempotency", False)
+    )
+
+
+def _persist_retryable_attempt(
+    *,
+    bundle: InvocationBundle,
+    prepared: PreparedExecution,
+    outcome: AdapterOutcome,
+    owner: str,
+    store: LocalArtifactStore,
+) -> None:
+    """Close one physical attempt while leaving the logical Case RUNNING."""
+
+    _, safe_raw, _, redaction = _sanitize_result(outcome.result)
+    stored = (
+        store.put_bytes(
+            kind="target_response",
+            content=safe_raw,
+            mime_type="application/json",
+        )
+        if safe_raw
+        else None
+    )
+    with SessionLocal.begin() as session:
+        job = session.scalar(
+            select(Job).where(Job.id == bundle.job_id).with_for_update()
+        )
+        attempt = session.scalar(
+            select(ExecutionAttempt)
+            .where(ExecutionAttempt.id == prepared.attempt_id)
+            .with_for_update()
+        )
+        execution = session.scalar(
+            select(CaseExecution)
+            .where(CaseExecution.id == bundle.case_execution_id)
+            .with_for_update()
+        )
+        if (
+            job is None
+            or job.state != JobState.LEASED.value
+            or job.lease_owner != owner
+            or attempt is None
+            or execution is None
+            or attempt.finished_at is not None
+        ):
+            raise JobLeaseLostError("runner lost lease before retry bookkeeping")
+        artifact = (
+            register_artifact(
+                session,
+                workspace_id=job.workspace_id,
+                stored=stored,
+                actor_id=owner,
+                request_id=None,
+            )
+            if stored is not None
+            else None
+        )
+        attempt.response_artifact_id = artifact.id if artifact else None
+        attempt.finished_at = datetime.now(UTC)
+        attempt.http_status = outcome.result.http_status
+        attempt.delivery_status = outcome.result.delivery_status.value
+        attempt.latency_ms = outcome.result.latency_ms
+        attempt.usage = outcome.result.usage.model_dump(mode="json")
+        attempt.error_code = (
+            outcome.provisional_outcome.value
+            if outcome.provisional_outcome is not None
+            else "RETRYABLE_TARGET_FAILURE"
+        )
+        attempt.error_detail = "bounded target retry scheduled"
+        append_audit(
+            session,
+            workspace_id=job.workspace_id,
+            actor_type="WORKER",
+            actor_id=owner,
+            action="execution_attempt.retry_scheduled",
+            entity_type="execution_attempt",
+            entity_id=attempt.id,
+            before_state=DeliveryStatus.NOT_SENT.value,
+            after_state=attempt.delivery_status,
+            details={
+                "attempt_no": attempt.attempt_no,
+                "http_status": attempt.http_status,
+                "redaction_applied": redaction,
+            },
+        )
+        run = session.get(EvaluationRun, execution.run_id)
+        if run is not None:
+            append_run_event(
+                session,
+                run=run,
+                event_type="case.retrying",
+                data={
+                    "case_execution_id": str(execution.id),
+                    "attempt_no": attempt.attempt_no,
+                    "delivery_status": attempt.delivery_status,
+                },
+            )
+
+
+def _capture_summary(session: Any, run_id: uuid.UUID) -> dict[str, Any]:
+    rows = session.execute(
+        select(CaseExecution.processing_state, func.count())
+        .where(CaseExecution.run_id == run_id)
+        .group_by(CaseExecution.processing_state)
+    )
+    counts = {state: int(count) for state, count in rows}
+    total = sum(counts.values())
+    captured = sum(
+        counts.get(state, 0)
+        for state in (
+            CaseExecutionState.CAPTURED.value,
+            CaseExecutionState.EVALUATING.value,
+            CaseExecutionState.TERMINAL.value,
+        )
+    )
+    return {
+        "selected_case_count": total,
+        "captured_case_count": captured,
+        "processing_state_counts": counts,
+    }
+
+
+def _persist_formal(
+    *,
+    bundle: InvocationBundle,
+    prepared: PreparedExecution,
+    outcome: AdapterOutcome,
+    owner: str,
+    store: LocalArtifactStore,
+) -> None:
+    assert bundle.run_id is not None and bundle.case_execution_id is not None
+    canonical, safe_raw, events, redaction = _sanitize_result(outcome.result)
+    response_stored = None
+    if outcome.result.raw_response_artifact_id is None and safe_raw:
+        response_stored = store.put_bytes(
+            kind="target_response",
+            content=safe_raw,
+            mime_type="application/json",
+        )
+    with SessionLocal.begin() as session:
+        job = session.scalar(select(Job).where(Job.id == bundle.job_id).with_for_update())
+        if job is None or job.state != JobState.LEASED.value or job.lease_owner != owner:
+            raise JobLeaseLostError("runner lost lease before invocation commit")
+        run = session.scalar(
+            select(EvaluationRun).where(EvaluationRun.id == bundle.run_id).with_for_update()
+        )
+        execution = session.scalar(
+            select(CaseExecution)
+            .where(CaseExecution.id == bundle.case_execution_id)
+            .with_for_update()
+        )
+        attempt = session.scalar(
+            select(ExecutionAttempt)
+            .where(ExecutionAttempt.id == prepared.attempt_id)
+            .with_for_update()
+        )
+        if run is None or execution is None or attempt is None:
+            raise RunnerContractError("execution dependencies disappeared before commit")
+        response_artifact = None
+        if outcome.result.raw_response_artifact_id is not None:
+            response_artifact = session.get(Artifact, outcome.result.raw_response_artifact_id)
+        elif response_stored is not None:
+            response_artifact = register_artifact(
+                session,
+                workspace_id=job.workspace_id,
+                stored=response_stored,
+                actor_id=owner,
+                request_id=None,
+            )
+        attempt.response_artifact_id = response_artifact.id if response_artifact else None
+        attempt.finished_at = datetime.now(UTC)
+        attempt.http_status = outcome.result.http_status
+        attempt.delivery_status = outcome.result.delivery_status.value
+        attempt.latency_ms = outcome.result.latency_ms
+        attempt.usage = outcome.result.usage.model_dump(mode="json")
+        if outcome.provisional_outcome is not None:
+            attempt.error_code = outcome.provisional_outcome.value
+            attempt.error_detail = "target invocation produced a non-success outcome"
+
+        for event in events:
+            _persist_trace_event(
+                session,
+                event=event,
+                execution=execution,
+                workspace_id=job.workspace_id,
+                owner=owner,
+                store=store,
+                external_correlation_id=(
+                    str(canonical["external_trace_id"])
+                    if canonical["external_trace_id"] is not None
+                    else None
+                ),
+            )
+        session.flush()
+        execution.final_text = str(canonical["final_text"])
+        structured = canonical["structured_output"]
+        execution.structured_output = structured
+        execution.tool_calls = list(canonical["tool_calls"])
+        execution.retrieved_documents = list(canonical["retrieved_documents"])
+        execution.raw_response_artifact_id = response_artifact.id if response_artifact else None
+        execution.trace_id = events[0].trace_id if events else bundle.context.trace_id
+        execution.external_trace_id = (
+            str(canonical["external_trace_id"])
+            if canonical["external_trace_id"] is not None
+            else None
+        )
+        execution.latency_ms = outcome.result.latency_ms
+        execution.usage = outcome.result.usage.model_dump(mode="json")
+        execution.http_status = outcome.result.http_status
+        execution.delivery_status = outcome.result.delivery_status.value
+        execution.error_code = (
+            outcome.provisional_outcome.value if outcome.provisional_outcome else None
+        )
+        execution.error_detail = (
+            "target invocation did not produce a successful business result"
+            if outcome.provisional_outcome
+            else None
+        )
+        canonical["raw_response_artifact_id"] = (
+            str(response_artifact.id) if response_artifact else None
+        )
+        canonical["trace_event_count"] = len(events)
+        canonical["provisional_outcome"] = (
+            outcome.provisional_outcome.value if outcome.provisional_outcome else None
+        )
+        canonical["redaction_applied"] = redaction
+        execution.canonical_result = canonical
+        previous = CaseExecutionState(execution.processing_state)
+        execution.processing_state = transition_case_execution(
+            previous, CaseExecutionState.CAPTURED
+        ).value
+        execution.captured_at = datetime.now(UTC)
+        _audit_execution_state(
+            session,
+            execution=execution,
+            workspace_id=job.workspace_id,
+            owner=owner,
+            previous=previous,
+        )
+        append_audit(
+            session,
+            workspace_id=job.workspace_id,
+            actor_type="WORKER",
+            actor_id=owner,
+            action="execution_attempt.captured",
+            entity_type="execution_attempt",
+            entity_id=attempt.id,
+            before_state=DeliveryStatus.NOT_SENT.value,
+            after_state=attempt.delivery_status,
+            details={
+                "http_status": attempt.http_status,
+                "latency_ms": attempt.latency_ms,
+                "trace_event_count": len(events),
+            },
+        )
+        mark_succeeded(session, job_id=job.id, owner=owner)
+
+        if run.state == EvaluationRunState.CANCEL_REQUESTED.value:
+            captured = CaseExecutionState(execution.processing_state)
+            execution.processing_state = transition_case_execution(
+                captured,
+                CaseExecutionState.TERMINAL,
+                outcome=CaseOutcome.CANCELLED,
+            ).value
+            execution.outcome = CaseOutcome.CANCELLED.value
+            _audit_execution_state(
+                session,
+                execution=execution,
+                workspace_id=job.workspace_id,
+                owner=owner,
+                previous=captured,
+            )
+
+        summary = _capture_summary(session, run.id)
+        run.summary = {**dict(run.summary), "capture": summary}
+        append_run_event(
+            session,
+            run=run,
+            event_type="case.captured",
+            data={
+                "case_execution_id": str(execution.id),
+                "stable_key": bundle.case.stable_key,
+                "processing_state": execution.processing_state,
+                "provisional_outcome": canonical["provisional_outcome"],
+                **summary,
+            },
+        )
+        if run.state == EvaluationRunState.CANCEL_REQUESTED.value:
+            _finish_cancelled_run(
+                session, run=run, workspace_id=job.workspace_id, owner=owner
+            )
+        elif (
+            summary["captured_case_count"] == summary["selected_case_count"]
+            and run.state == EvaluationRunState.RUNNING.value
+        ):
+            previous_run = EvaluationRunState(run.state)
+            run.state = transition_run(
+                previous_run, EvaluationRunState.CHECKING
+            ).value
+            append_audit(
+                session,
+                workspace_id=job.workspace_id,
+                actor_type="WORKER",
+                actor_id=owner,
+                action="run.capture_completed",
+                entity_type="evaluation_run",
+                entity_id=run.id,
+                before_state=previous_run.value,
+                after_state=run.state,
+                details=summary,
+            )
+            append_run_event(
+                session,
+                run=run,
+                event_type="run.capture_completed",
+                data={"state": run.state, **summary},
+            )
+
+
+def _finish_cancelled_run(
+    session: Any,
+    *,
+    run: EvaluationRun,
+    workspace_id: uuid.UUID,
+    owner: str,
+) -> None:
+    active = int(
+        session.scalar(
+            select(func.count())
+            .select_from(CaseExecution)
+            .where(
+                CaseExecution.run_id == run.id,
+                CaseExecution.processing_state != CaseExecutionState.TERMINAL.value,
+            )
+        )
+        or 0
+    )
+    if active or run.state != EvaluationRunState.CANCEL_REQUESTED.value:
+        return
+    previous = EvaluationRunState(run.state)
+    run.state = transition_run(previous, EvaluationRunState.CANCELLED).value
+    append_audit(
+        session,
+        workspace_id=workspace_id,
+        actor_type="WORKER",
+        actor_id=owner,
+        action="run.cancelled",
+        entity_type="evaluation_run",
+        entity_id=run.id,
+        before_state=previous.value,
+        after_state=run.state,
+    )
+    append_run_event(
+        session,
+        run=run,
+        event_type="run.cancelled",
+        data={"state": run.state},
+    )
+
+
+def mark_dead_runner_resource(session: Any, job: Job, actor_id: str) -> None:
+    payload = dict(job.payload_json)
+    if payload.get("operation") == "validate_target":
+        target_version_id = payload.get("target_version_id")
+        if target_version_id:
+            with suppress(TargetWorkflowError):
+                finish_target_validation(
+                    session,
+                    target_version_id=uuid.UUID(str(target_version_id)),
+                    worker_id=actor_id,
+                    succeeded=False,
+                    validation={
+                        "schema_version": "agentproof.target-validation.v1",
+                        "validation_no": payload.get("validation_no", 1),
+                        "error": {"code": "RUNNER_JOB_DEAD"},
+                        "missing_evidence": ["connectivity", "response_contract", "trace"],
+                    },
+                )
+        return
+    execution_id = payload.get("case_execution_id")
+    if execution_id is None:
+        return
+    execution = session.scalar(
+        select(CaseExecution)
+        .where(CaseExecution.id == uuid.UUID(str(execution_id)))
+        .with_for_update()
+    )
+    if execution is None or execution.processing_state == CaseExecutionState.TERMINAL.value:
+        return
+    current = CaseExecutionState(execution.processing_state)
+    execution.processing_state = transition_case_execution(
+        current,
+        CaseExecutionState.TERMINAL,
+        outcome=CaseOutcome.EVALUATOR_ERROR,
+    ).value
+    execution.outcome = CaseOutcome.EVALUATOR_ERROR.value
+    execution.error_code = "RUNNER_JOB_DEAD"
+    execution.error_detail = "runner exhausted its bounded attempts"
+    execution.captured_at = datetime.now(UTC)
+    append_audit(
+        session,
+        workspace_id=job.workspace_id,
+        actor_type="WORKER" if actor_id.startswith("runner") else "SCHEDULER",
+        actor_id=actor_id,
+        action="case_execution.runner_failed",
+        entity_type="case_execution",
+        entity_id=execution.id,
+        after_state=execution.processing_state,
+        details={"outcome": execution.outcome},
+    )
+    run = session.scalar(
+        select(EvaluationRun)
+        .where(EvaluationRun.id == execution.run_id)
+        .with_for_update()
+    )
+    if run is None:
+        return
+    summary = _capture_summary(session, run.id)
+    run.summary = {**dict(run.summary), "capture": summary}
+    append_run_event(
+        session,
+        run=run,
+        event_type="case.runner_failed",
+        data={
+            "case_execution_id": str(execution.id),
+            "outcome": execution.outcome,
+            **summary,
+        },
+    )
+    if run.state == EvaluationRunState.CANCEL_REQUESTED.value:
+        _finish_cancelled_run(
+            session, run=run, workspace_id=job.workspace_id, owner=actor_id
+        )
+    elif (
+        summary["captured_case_count"] == summary["selected_case_count"]
+        and run.state == EvaluationRunState.RUNNING.value
+    ):
+        previous = EvaluationRunState(run.state)
+        run.state = transition_run(previous, EvaluationRunState.CHECKING).value
+        append_audit(
+            session,
+            workspace_id=job.workspace_id,
+            actor_type="WORKER" if actor_id.startswith("runner") else "SCHEDULER",
+            actor_id=actor_id,
+            action="run.capture_completed",
+            entity_type="evaluation_run",
+            entity_id=run.id,
+            before_state=previous.value,
+            after_state=run.state,
+            details=summary,
+        )
+        append_run_event(
+            session,
+            run=run,
+            event_type="run.capture_completed",
+            data={"state": run.state, **summary},
+        )
+
+
+def _record_failure(*, job_id: uuid.UUID, owner: str, exc: Exception) -> None:
+    error_code, error_detail = _safe_error(exc)
+    with SessionLocal.begin() as session:
+        job = mark_failed(
+            session,
+            job_id=job_id,
+            owner=owner,
+            error_code=error_code,
+            error_detail=error_detail,
+        )
+        if job.state == JobState.DEAD.value:
+            mark_dead_runner_resource(session, job, owner)
+
+
+async def process_one_runner_job(
+    *,
+    owner: str,
+    settings: Settings,
+) -> bool:
+    leased = await asyncio.to_thread(_lease, owner)
+    if leased is None:
+        return False
+    job_id, payload = leased
+    stop = asyncio.Event()
+    heartbeat_task = asyncio.create_task(_heartbeat_loop(job_id, owner, stop))
+    try:
+        bundle = await asyncio.to_thread(_load_bundle, job_id, settings)
+        store = LocalArtifactStore(settings.artifact_root)
+        if payload.get("operation") == "validate_target":
+            outcome = await _invoke_with_lease_guard(
+                bundle, settings, heartbeat_task
+            )
+            await asyncio.to_thread(
+                _persist_dry_run,
+                bundle=bundle,
+                outcome=outcome,
+                owner=owner,
+                store=store,
+            )
+            return True
+
+        request_artifact = await asyncio.to_thread(_store_request, bundle, store)
+        prepared = await asyncio.to_thread(
+            _prepare_formal,
+            bundle=bundle,
+            owner=owner,
+            request_artifact=request_artifact,
+        )
+        if prepared is None:
+            return True
+        retry_count = 0
+        while True:
+            outcome = (
+                _ambiguous_result(bundle)
+                if prepared.ambiguous_without_retry
+                else await _invoke_with_run_timeout(
+                    bundle, settings, heartbeat_task
+                )
+            )
+            if not _should_retry_target_call(
+                bundle, outcome, retry_count=retry_count
+            ):
+                break
+            await asyncio.to_thread(
+                _persist_retryable_attempt,
+                bundle=bundle,
+                prepared=prepared,
+                outcome=outcome,
+                owner=owner,
+                store=store,
+            )
+            retry_count += 1
+            prepared = await asyncio.to_thread(
+                _prepare_formal,
+                bundle=bundle,
+                owner=owner,
+                request_artifact=request_artifact,
+            )
+            if prepared is None:
+                return True
+        await asyncio.to_thread(
+            _persist_formal,
+            bundle=bundle,
+            prepared=prepared,
+            outcome=outcome,
+            owner=owner,
+            store=store,
+        )
+        return True
+    except JobLeaseLostError:
+        return True
+    except (CanonicalContractError, TraceValidationError) as exc:
+        # These are persisted input/adapter contract failures, not arbitrary
+        # exception text. They remain bounded by the normal lease retry policy.
+        await asyncio.to_thread(_record_failure, job_id=job_id, owner=owner, exc=exc)
+        return True
+    except Exception as exc:
+        await asyncio.to_thread(_record_failure, job_id=job_id, owner=owner, exc=exc)
+        return True
+    finally:
+        stop.set()
+        heartbeat_task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await heartbeat_task

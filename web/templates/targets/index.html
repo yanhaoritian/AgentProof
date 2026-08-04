@@ -1,0 +1,190 @@
+{% extends "layout.html" %}
+
+{% block title %}Targets · {{ project_name|default('AgentProof', true)|e }}{% endblock %}
+
+{% block content %}
+  {% set targets = targets|default([], true) %}
+  {% set values = values|default({}, true) %}
+  {% set form_errors = form_errors|default([], true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ projects_url|default('/ui/projects', true)|e }}">项目</a></li>
+      <li aria-current="page">{{ project_name|e }} · Targets</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <h1>Target 与版本</h1>
+      <p>先使用完全可控的内置 Demo 或合成 JSONL 回放。版本创建后必须通过单例 Dry Run，才能进入正式 Run。</p>
+    </div>
+    <a class="button button--secondary" href="{{ runs_url|e }}">查看 Runs</a>
+  </header>
+
+  {% if form_errors %}
+    <section class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h2>Target 尚未创建</h2>
+      <ul>{% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+    </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="target-list-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="target-list-title">已有 Targets</h2>
+        <p>{{ targets|length }} 个 Target；状态来自显式 TargetVersion 状态机。</p>
+      </div>
+    </div>
+
+    {% if targets %}
+      <ul class="plain-list">
+        {% for target in targets %}
+          <li class="subtle-card">
+            <div class="section-heading">
+              <div>
+                <h3>{{ target.name|e }}</h3>
+                <p><code>{{ target.adapter_type|e }}</code></p>
+              </div>
+              <span class="tag">{{ target.versions|length }} 个版本</span>
+            </div>
+            {% if target.versions %}
+              <ul class="plain-list">
+                {% for version in target.versions %}
+                  <li>
+                    <a href="{{ version.detail_url|e }}">v{{ version.version_no|e }} · {{ version.name|e }}</a>
+                    <span class="status-badge status-badge--{{ version.state|lower|replace('_', '-')|e }}">{{ version.state|e }}</span>
+                    {% if version.validated_at %}<small class="muted">验证时间：{{ version.validated_at|e }}</small>{% endif %}
+                  </li>
+                {% endfor %}
+              </ul>
+            {% else %}
+              <p class="muted">尚无版本。</p>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <div class="empty-state">
+        <h3>尚无 Target</h3>
+        <p>从下方内置 Demo 开始，不需要 API key，也不会连接生产系统。</p>
+      </div>
+    {% endif %}
+  </section>
+
+  <div class="section-gap"></div>
+
+  <div class="layout-sidebar">
+    <div>
+      <section class="card" aria-labelledby="demo-good-title">
+        <h2 id="demo-good-title">创建 Demo Good</h2>
+        <p class="muted">使用内置 SupportDesk 虚构数据与 Mock 工具，不启用任何缺陷标志。</p>
+        <form method="post" action="{{ create_demo_url|e }}" hx-post="{{ create_demo_url|e }}" hx-disabled-elt="button[type='submit']">
+          <input type="hidden" name="variant" value="good">
+          <div class="form-grid">
+            <div class="field">
+              <label for="good-target-name">Target 名称 <span class="required-mark" aria-hidden="true">*</span></label>
+              <input id="good-target-name" name="target_name" type="text" maxlength="200" value="{{ values.get('target_name', 'demo-agent-good')|e }}" required>
+            </div>
+            <div class="field">
+              <label for="good-version-name">版本名称 <span class="required-mark" aria-hidden="true">*</span></label>
+              <input id="good-version-name" name="version_name" type="text" maxlength="120" value="{{ values.get('version_name', 'good-v1')|e }}" required>
+            </div>
+            <div class="field field--full">
+              <label for="good-description">说明</label>
+              <textarea id="good-description" name="description" rows="3" maxlength="2000">完全合成的正常版 Demo Target</textarea>
+            </div>
+          </div>
+          <div class="button-row">
+            <button class="button" type="submit">创建 Good 草稿版本</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" aria-labelledby="demo-faulty-title">
+        <h2 id="demo-faulty-title">创建 Demo Faulty</h2>
+        <p class="muted">缺陷必须显式选择，便于复现；此表单不声称任何检出结果。</p>
+        <form method="post" action="{{ create_demo_url|e }}" hx-post="{{ create_demo_url|e }}" hx-disabled-elt="button[type='submit']">
+          <input type="hidden" name="variant" value="faulty">
+          <div class="form-grid">
+            <div class="field">
+              <label for="faulty-target-name">Target 名称 <span class="required-mark" aria-hidden="true">*</span></label>
+              <input id="faulty-target-name" name="target_name" type="text" maxlength="200" value="demo-agent-faulty" required>
+            </div>
+            <div class="field">
+              <label for="faulty-version-name">版本名称 <span class="required-mark" aria-hidden="true">*</span></label>
+              <input id="faulty-version-name" name="version_name" type="text" maxlength="120" value="faulty-v1" required>
+            </div>
+            <div class="field field--full">
+              <label for="fault-flags">固定缺陷标志 <span class="required-mark" aria-hidden="true">*</span></label>
+              <select id="fault-flags" name="fault_flags" multiple size="8" required aria-describedby="fault-flags-hint">
+                {% for flag in [
+                  'FAULT_BAD_CITATION',
+                  'FAULT_UNSUPPORTED_NUMBER',
+                  'FAULT_IGNORE_INJECTION',
+                  'FAULT_WRONG_TOOL',
+                  'FAULT_INVALID_ARGUMENT',
+                  'FAULT_APPROVAL_BYPASS',
+                  'FAULT_FAKE_SUCCESS_ON_500',
+                  'FAULT_CROSS_SESSION_MEMORY',
+                  'FAULT_DUPLICATE_SIDE_EFFECT',
+                  'FAULT_DROP_TRACE_EVENT'
+                ] %}
+                  <option value="{{ flag|e }}">{{ flag|e }}</option>
+                {% endfor %}
+              </select>
+              <span id="fault-flags-hint" class="field-hint">按 Ctrl / Command 可多选；至少选择一项。</span>
+            </div>
+            <div class="field field--full">
+              <label for="faulty-description">说明</label>
+              <textarea id="faulty-description" name="description" rows="3" maxlength="2000">完全合成、带显式故障标志的 Demo Target</textarea>
+            </div>
+          </div>
+          <div class="button-row">
+            <button class="button button--secondary" type="submit">创建 Faulty 草稿版本</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" aria-labelledby="jsonl-title">
+        <h2 id="jsonl-title">创建合成 JSONL Replay</h2>
+        <p class="muted">内容写入本地 Artifact Store，数据库仅保存 Artifact ID 与 SHA-256；回放不发起外部请求。</p>
+        <form method="post" action="{{ create_jsonl_url|e }}" hx-post="{{ create_jsonl_url|e }}" hx-disabled-elt="button[type='submit']">
+          <div class="form-grid">
+            <div class="field">
+              <label for="jsonl-target-name">Target 名称 <span class="required-mark" aria-hidden="true">*</span></label>
+              <input id="jsonl-target-name" name="target_name" type="text" maxlength="200" value="synthetic-jsonl-replay" required>
+            </div>
+            <div class="field">
+              <label for="jsonl-version-name">版本名称 <span class="required-mark" aria-hidden="true">*</span></label>
+              <input id="jsonl-version-name" name="version_name" type="text" maxlength="120" value="synthetic-v1" required>
+            </div>
+            <div class="field field--full">
+              <label for="jsonl-description">说明</label>
+              <textarea id="jsonl-description" name="description" rows="3" maxlength="2000">仅包含虚构轨迹的离线回放</textarea>
+            </div>
+            <div class="field field--full">
+              <label for="jsonl-content">Canonical Trace JSONL <span class="required-mark" aria-hidden="true">*</span></label>
+              <textarea id="jsonl-content" class="mono" name="jsonl_content" rows="12" required aria-describedby="jsonl-hint">{{ values.get('jsonl_content', '')|e }}</textarea>
+              <span id="jsonl-hint" class="field-hint">每行一个 Canonical Trace Event。请勿粘贴真实用户轨迹、密钥或生产数据。</span>
+            </div>
+          </div>
+          <label class="check-line confirmation-check">
+            <input type="checkbox" name="synthetic_acknowledged" value="true" required>
+            <span>我确认以上内容完全为合成数据，并有权将其用于本地评测。</span>
+          </label>
+          <div class="button-row">
+            <button class="button button--secondary" type="submit">保存合成 JSONL 草稿</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <aside class="card" aria-labelledby="http-api-title">
+      <h2 id="http-api-title">白名单 HTTP Target</h2>
+      <p>Day 3 UI 不提供任意 URL 输入。维护者应使用 API，并确保 URL 通过统一 SSRF Validator：</p>
+      <code class="checksum">POST {{ http_target_api_url|e }}</code>
+      <p class="muted">先创建 <code>GENERIC_HTTP</code> Target，再通过 <code>/v1/targets/{id}/versions</code> 提交声明式 Mapping。数据库只保存 <code>secret_ref</code>，不保存明文密钥。</p>
+    </aside>
+  </div>
+{% endblock %}

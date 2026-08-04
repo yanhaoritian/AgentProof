@@ -10,14 +10,25 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from agentproof.api.schemas.runs import RunCreate
-from agentproof.domain.enums import EvaluationRunState, GoldenSetState, JobState
+from agentproof.application.run_events import append_run_event
+from agentproof.config import get_settings
+from agentproof.domain.enums import (
+    CaseExecutionState,
+    DeliveryStatus,
+    EvaluationRunState,
+    GoldenSetState,
+    JobState,
+    TargetVersionState,
+)
 from agentproof.domain.state_machines import transition_run
 from agentproof.infrastructure.audit import append_audit
 from agentproof.infrastructure.db.models import (
     EvaluationRun,
+    CaseExecution,
     GoldenSetVersion,
     Job,
     Project,
+    RubricVersion,
     SpecVersion,
     Target,
     TargetVersion,
@@ -85,10 +96,17 @@ def create_run(
     target = session.get(Target, target_version.target_id) if target_version else None
     if target_version is None or target is None or target.project_id != project.id:
         raise RunPreconditionError("target version does not belong to project")
-    if command.mode == "DEMO" and target.adapter_type != "DEMO":
-        raise RunPreconditionError("DEMO mode requires a bundled Demo target")
-    if command.mode != "DEMO":
-        raise RunPreconditionError(f"{command.mode} execution is not implemented until Day 3")
+    if target_version.state != TargetVersionState.READY.value:
+        raise RunPreconditionError("target version must pass Dry Run before use")
+    expected_adapter = {
+        "DEMO": "DEMO",
+        "LIVE_HTTP": "GENERIC_HTTP",
+        "JSONL_REPLAY": "JSONL_REPLAY",
+    }[command.mode]
+    if target.adapter_type != expected_adapter:
+        raise RunPreconditionError(
+            f"{command.mode} mode requires a {expected_adapter} target"
+        )
 
     baseline = None
     if command.baseline_run_id is not None:
@@ -108,15 +126,50 @@ def create_run(
         raise RunPreconditionError("approved Golden Set contains no test cases")
 
     spec = session.get(SpecVersion, golden.spec_version_id)
+    rubric = session.get(RubricVersion, golden.rubric_version_id)
+    settings = get_settings()
     limits = command.limits.model_dump(mode="json")
     gate_policy = command.gate_policy.model_dump(mode="json")
     frozen_snapshot = {
+        "schema_version": "agentproof.run-snapshot.v1",
         "golden_set_checksum": golden.checksum,
+        "golden_set_version_id": str(golden.id),
         "spec_checksum": spec.checksum if spec else None,
+        "spec_version_id": str(spec.id) if spec else None,
+        "rubric_version_id": str(rubric.id) if rubric else None,
+        "rubric_checksum": rubric.checksum if rubric else None,
         "target_version_id": str(target_version.id),
         "target_config_sha256": _sha256(target_version.config),
+        "target_build_sha": target_version.build_sha,
+        "target_model_name": target_version.config.get("model_name"),
+        "target_prompt_version": target_version.config.get("prompt_version"),
+        "target_data_version": target_version.config.get("data_version"),
         "selected_case_stable_keys": [case.stable_key for case in cases],
-        "stage_version": "execute_case-day1-v1",
+        "case_contract_sha256": {
+            case.stable_key: _sha256(
+                {
+                    "suite_version": case.suite_version,
+                    "task": case.task,
+                    "fixtures": case.fixtures,
+                    "expected": case.expected,
+                    "checker_plan": case.checker_plan,
+                    "rubric": case.rubric,
+                }
+            )
+            for case in cases
+        },
+        "fixture_hashes": {
+            case.stable_key: dict(case.fixtures.get("sha256", {}))
+            if isinstance(case.fixtures, dict)
+            else {}
+            for case in cases
+        },
+        "endpoint_fingerprint": target_version.endpoint_fingerprint,
+        "rule_engine_version": "builtin-v1",
+        "judge": {"enabled": False, "fingerprint": None},
+        "agentproof_code_sha": settings.agentproof_code_sha,
+        "agentproof_image_digest": settings.agentproof_image_digest,
+        "stage_version": "execute_case-day3-v1",
     }
     run = EvaluationRun(
         project_id=project.id,
@@ -166,8 +219,36 @@ def create_run(
     )
 
     jobs: list[Job] = []
+    executions: list[CaseExecution] = []
     for case in cases:
-        stage_version = "execute_case-day1-v1"
+        execution = CaseExecution(
+            run_id=run.id,
+            test_case_id=case.id,
+            processing_state=CaseExecutionState.PENDING.value,
+            outcome=None,
+            canonical_result={},
+            tool_calls=[],
+            retrieved_documents=[],
+            usage={},
+            delivery_status=DeliveryStatus.NOT_SENT.value,
+        )
+        session.add(execution)
+        session.flush()
+        executions.append(execution)
+        append_audit(
+            session,
+            workspace_id=project.workspace_id,
+            actor_type="SYSTEM",
+            actor_id="run-dispatcher",
+            action="case_execution.created",
+            entity_type="case_execution",
+            entity_id=execution.id,
+            after_state=execution.processing_state,
+            request_id=request_id,
+            details={"run_id": str(run.id), "stable_key": case.stable_key},
+        )
+
+        stage_version = "execute_case-day3-v1"
         dedupe_key = hashlib.sha256(
             f"{run.id}:{case.id}:execute_case:{stage_version}".encode("utf-8")
         ).hexdigest()
@@ -178,6 +259,7 @@ def create_run(
             payload_json={
                 "run_id": str(run.id),
                 "test_case_id": str(case.id),
+                "case_execution_id": str(execution.id),
                 "stable_key": case.stable_key,
                 "stage_version": stage_version,
             },
@@ -203,6 +285,17 @@ def create_run(
             details={"kind": job.kind, "run_id": str(run.id)},
         )
 
+    append_run_event(
+        session,
+        run=run,
+        event_type="run.queued",
+        data={
+            "state": run.state,
+            "selected_case_count": len(executions),
+            "completed_case_count": 0,
+        },
+    )
+
     session.flush()
     response = {
         "id": str(run.id),
@@ -211,6 +304,7 @@ def create_run(
         "golden_set_version_id": str(run.golden_set_version_id),
         "target_version_id": str(run.target_version_id),
         "job_ids": [str(job.id) for job in jobs],
+        "case_execution_ids": [str(execution.id) for execution in executions],
         "created_at": run.created_at.isoformat(),
     }
     save_response(
@@ -223,4 +317,3 @@ def create_run(
         body=response,
     )
     return CreateRunResult(response=response, replayed=False)
-

@@ -1,0 +1,156 @@
+{% extends "layout.html" %}
+
+{% block title %}TargetVersion {{ (version|default({}, true)).get('name', '')|e }} · AgentProof{% endblock %}
+
+{% block content %}
+  {% set version = version|default({}, true) %}
+  {% set target = target|default({}, true) %}
+  {% set form_errors = form_errors|default([], true) %}
+  {% set validation = validation|default({}, true) %}
+  {% set dry_run_cases = dry_run_cases|default([], true) %}
+  {% set sample_tool_calls = sample_tool_calls|default([], true) %}
+  {% set sample_retrieved_documents = sample_retrieved_documents|default([], true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ targets_url|e }}">{{ project_name|e }} · Targets</a></li>
+      <li aria-current="page">{{ target.name|e }} / {{ version.name|e }}</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <div class="inline-actions">
+        <h1>{{ version.name|e }}</h1>
+        <span class="status-badge status-badge--{{ version.state|lower|replace('_', '-')|e }}">{{ version.state|e }}</span>
+      </div>
+      <p>{{ target.name|e }} · <code>{{ target.adapter_type|e }}</code> · 版本 {{ version.version_no|e }}</p>
+    </div>
+    <a class="button button--secondary" href="{{ runs_url|e }}">准备 Run</a>
+  </header>
+
+  {% if form_errors %}
+    <section class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h2>Dry Run 未启动</h2>
+      <ul>{% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+    </section>
+  {% endif %}
+
+  <div class="layout-sidebar">
+    <section class="card" aria-labelledby="version-meta-title">
+      <h2 id="version-meta-title">版本快照</h2>
+      <dl>
+        <dt>状态</dt><dd>{{ version.state|e }}</dd>
+        <dt>Build SHA</dt><dd>{% if version.build_sha %}<code>{{ version.build_sha|e }}</code>{% else %}未填写{% endif %}</dd>
+        <dt>Endpoint fingerprint</dt><dd>{% if version.endpoint_fingerprint %}<code class="checksum">{{ version.endpoint_fingerprint|e }}</code>{% else %}待生成{% endif %}</dd>
+        <dt>Secret</dt><dd>{% if version.secret_configured %}已配置引用（原值不可见）{% else %}未配置{% endif %}</dd>
+        <dt>验证时间</dt><dd>{{ version.validated_at|default('尚未验证', true)|e }}</dd>
+      </dl>
+      <p class="muted">版本创建后不可原地覆盖；状态只通过 TargetVersion 状态机动作迁移。</p>
+    </section>
+
+    <aside class="card" aria-labelledby="dry-run-title">
+      <h2 id="dry-run-title">单例 Dry Run</h2>
+      {% if version.state in ['DRAFT', 'VALIDATION_FAILED'] %}
+        {% if dry_run_cases %}
+          <form method="post" action="{{ validate_url|e }}" hx-post="{{ validate_url|e }}" hx-disabled-elt="button[type='submit']">
+            <div class="field">
+              <label for="dry-run-case">选择已批准 Golden Set 用例</label>
+              <select id="dry-run-case" name="test_case_id" required>
+                {% for case in dry_run_cases %}
+                  <option value="{{ case.id|e }}">{{ case.stable_key|e }} · {{ case.severity|e }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="button-row">
+              <button class="button" type="submit">启动 Dry Run</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="muted">项目尚无已批准 Golden Set 用例，不能启动 Dry Run。</p>
+        {% endif %}
+      {% elif version.state == 'VALIDATING' %}
+        <p role="status">验证任务已入 PostgreSQL 租约队列，等待 Runner。</p>
+      {% elif version.state == 'READY' %}
+        <p class="notice notice--success"><strong>Dry Run 已通过。</strong><span>此版本可用于正式 Run。</span></p>
+      {% else %}
+        <p class="muted">当前状态不接受新的 Dry Run 动作。</p>
+      {% endif %}
+    </aside>
+  </div>
+
+  <div class="section-gap"></div>
+
+  <section id="validation-panel"
+           class="card"
+           aria-labelledby="validation-title"
+           {% if version.state == 'VALIDATING' %}
+             hx-get="{{ refresh_url|e }}"
+             hx-trigger="every 2s"
+             hx-select="#validation-panel"
+             hx-target="#validation-panel"
+             hx-swap="outerHTML"
+           {% endif %}>
+    <div class="section-heading">
+      <div>
+        <h2 id="validation-title">Dry Run 结果</h2>
+        <p>仅展示 Runner 捕获并脱敏后的合同结果，不读取 Artifact 原始内容。</p>
+      </div>
+      {% if validation.get('status') %}<span class="status-badge">{{ validation.get('status')|e }}</span>{% endif %}
+    </div>
+
+    {% if validation %}
+      <dl class="form-grid">
+        <div><dt>连通性</dt><dd>{{ validation.get('connectivity', '未知')|e }}</dd></div>
+        <div><dt>响应合同</dt><dd>{{ validation.get('response_contract', '未知')|e }}</dd></div>
+        <div><dt>Trace 可用</dt><dd>{{ validation.get('trace_available', '未知')|e }}</dd></div>
+        <div><dt>证据等级</dt><dd>{{ validation.get('evidence_level', '未知')|e }}</dd></div>
+        <div><dt>延迟</dt><dd>{% if validation.get('latency_ms') is not none %}{{ validation.get('latency_ms')|e }} ms{% else %}未取得{% endif %}</dd></div>
+        <div><dt>Delivery</dt><dd>{{ validation.get('delivery_status', '未知')|e }}</dd></div>
+      </dl>
+
+      {% if validation.get('raw_response_artifact_id') %}
+        <p>Raw response Artifact ID：<code class="checksum">{{ validation.get('raw_response_artifact_id')|e }}</code></p>
+      {% endif %}
+
+      {% if validation.get('missing_evidence') %}
+        <div class="notice notice--warning" role="status">
+          <strong>缺失证据：</strong>
+          <span>{{ validation.get('missing_evidence')|join('、')|e }}</span>
+        </div>
+      {% endif %}
+
+      {% if validation.get('error') %}
+        <div class="error-summary" role="alert">
+          <h3>验证错误</h3>
+          <pre class="mono">{{ validation.get('error')|e }}</pre>
+        </div>
+      {% endif %}
+
+      <h3>样例最终文本</h3>
+      <pre class="subtle-card mono">{{ sample_final_text|default('未取得最终文本', true)|e }}</pre>
+
+      <div class="form-grid">
+        <section>
+          <h3>Tool Calls</h3>
+          {% if sample_tool_calls %}
+            <ul class="plain-list">{% for item in sample_tool_calls %}<li><code>{{ item.name|default('', true)|e }}</code> · {{ item.status|default('', true)|e }}</li>{% endfor %}</ul>
+          {% else %}<p class="muted">未捕获。</p>{% endif %}
+        </section>
+        <section>
+          <h3>Retrieved Documents</h3>
+          {% if sample_retrieved_documents %}
+            <ul class="plain-list">{% for item in sample_retrieved_documents %}<li><code>{{ item.doc_id|default('', true)|e }} / {{ item.chunk_id|default('', true)|e }}</code></li>{% endfor %}</ul>
+          {% else %}<p class="muted">未捕获。</p>{% endif %}
+        </section>
+      </div>
+
+      <details>
+        <summary>查看脱敏验证 JSON</summary>
+        <pre class="subtle-card mono">{{ validation_json|e }}</pre>
+      </details>
+    {% else %}
+      <div class="empty-state"><p>尚无 Dry Run 结果。</p></div>
+    {% endif %}
+  </section>
+{% endblock %}

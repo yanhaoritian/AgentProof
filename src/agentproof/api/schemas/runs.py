@@ -34,6 +34,7 @@ class RunCreateResponse(BaseModel):
     golden_set_version_id: uuid.UUID
     target_version_id: uuid.UUID
     job_ids: list[uuid.UUID]
+    case_execution_ids: list[uuid.UUID]
     created_at: datetime
 
 
@@ -53,3 +54,66 @@ class RunResponse(BaseModel):
     summary: dict[str, object]
     created_at: datetime
     updated_at: datetime
+
+
+class CaseExecutionResponse(BaseModel):
+    id: uuid.UUID
+    run_id: uuid.UUID
+    test_case_id: uuid.UUID
+    stable_key: str
+    processing_state: str
+    outcome: str | None
+    canonical_result: dict[str, object]
+    final_text: str | None
+    structured_output: object | None
+    tool_calls: list[object]
+    retrieved_documents: list[object]
+    raw_response_artifact_id: uuid.UUID | None
+    trace_id: uuid.UUID | None
+    external_trace_id: str | None
+    latency_ms: int | None
+    usage: dict[str, object]
+    http_status: int | None
+    delivery_status: str
+    error_code: str | None
+    error_detail: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class RunCasesResponse(BaseModel):
+    run_id: uuid.UUID
+    cases: list[CaseExecutionResponse]
+
+
+class TraceEventResponse(BaseModel):
+    event_id: uuid.UUID
+    trace_id: uuid.UUID
+    span_id: str
+    parent_span_id: str | None
+    seq: int
+    timestamp: datetime
+    event_type: str
+    operation: str
+    name: str
+    status: str
+    payload: dict[str, object]
+    payload_sha256: str
+    payload_artifact_id: uuid.UUID | None
+    state_before_hash: str | None
+    state_after_hash: str | None
+    approval_id: str | None
+    evidence_refs: list[object]
+    redaction_applied: bool
+    external_correlation_id: str | None
+
+
+class CaseTraceResponse(BaseModel):
+    case_execution_id: uuid.UUID
+    trace_id: uuid.UUID | None
+    events: list[TraceEventResponse]
+
+
+class RunActionResponse(BaseModel):
+    id: uuid.UUID
+    state: str

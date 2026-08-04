@@ -4,7 +4,17 @@ from fastapi import FastAPI
 
 from fastapi.staticfiles import StaticFiles
 
-from agentproof.api.routes import golden_sets, health, jobs, projects, runs, specs, ui
+from agentproof.api.routes import (
+    golden_sets,
+    health,
+    jobs,
+    projects,
+    runs,
+    specs,
+    targets,
+    ui,
+    ui_day3,
+)
 
 
 def create_app() -> FastAPI:
@@ -18,8 +28,10 @@ def create_app() -> FastAPI:
     application.include_router(specs.router)
     application.include_router(golden_sets.router)
     application.include_router(jobs.router)
+    application.include_router(targets.router)
     application.include_router(runs.router)
     application.include_router(ui.router)
+    application.include_router(ui_day3.router)
     static_root = Path(__file__).resolve().parents[2] / "web" / "static"
     application.mount("/static", StaticFiles(directory=static_root), name="static")
     return application

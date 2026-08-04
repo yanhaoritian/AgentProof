@@ -11,11 +11,14 @@ from hmac import compare_digest
 from typing import TypeVar
 
 from agentproof.domain.enums import (
+    CaseExecutionState,
+    CaseOutcome,
     EvaluationRunState,
     GoldenSetState,
     JobState,
     RunFailureKind,
     SpecVersionState,
+    TargetVersionState,
     TestCaseReviewState,
 )
 from agentproof.domain.errors import InvalidStateTransition
@@ -63,6 +66,32 @@ _CASE_REVIEW_TRANSITIONS: Mapping[TestCaseReviewState, frozenset[TestCaseReviewS
     TestCaseReviewState.REJECTED: frozenset(
         {TestCaseReviewState.REJECTED, TestCaseReviewState.DRAFT}
     ),
+}
+
+_TARGET_VERSION_TRANSITIONS: Mapping[TargetVersionState, frozenset[TargetVersionState]] = {
+    TargetVersionState.DRAFT: frozenset({TargetVersionState.VALIDATING}),
+    TargetVersionState.VALIDATING: frozenset(
+        {TargetVersionState.READY, TargetVersionState.VALIDATION_FAILED}
+    ),
+    TargetVersionState.VALIDATION_FAILED: frozenset({TargetVersionState.DRAFT}),
+    TargetVersionState.READY: frozenset(),
+}
+
+_CASE_EXECUTION_TRANSITIONS: Mapping[CaseExecutionState, frozenset[CaseExecutionState]] = {
+    CaseExecutionState.PENDING: frozenset(
+        {CaseExecutionState.DISPATCHING, CaseExecutionState.TERMINAL}
+    ),
+    CaseExecutionState.DISPATCHING: frozenset(
+        {CaseExecutionState.RUNNING, CaseExecutionState.TERMINAL}
+    ),
+    CaseExecutionState.RUNNING: frozenset(
+        {CaseExecutionState.CAPTURED, CaseExecutionState.TERMINAL}
+    ),
+    CaseExecutionState.CAPTURED: frozenset(
+        {CaseExecutionState.EVALUATING, CaseExecutionState.TERMINAL}
+    ),
+    CaseExecutionState.EVALUATING: frozenset({CaseExecutionState.TERMINAL}),
+    CaseExecutionState.TERMINAL: frozenset(),
 }
 
 _RUN_FORWARD_TRANSITIONS: Mapping[EvaluationRunState, frozenset[EvaluationRunState]] = {
@@ -260,6 +289,66 @@ def transition_case_review(
         is_current=False,
     )
     return _validated_edge("test_case_review", current, target, _CASE_REVIEW_TRANSITIONS)
+
+
+def transition_target_version(
+    current_state: TargetVersionState | str,
+    target_state: TargetVersionState | str,
+) -> TargetVersionState:
+    current = _coerce_state(
+        current_state,
+        TargetVersionState,
+        machine="target_version",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        TargetVersionState,
+        machine="target_version",
+        other_state=current,
+        is_current=False,
+    )
+    return _validated_edge("target_version", current, target, _TARGET_VERSION_TRANSITIONS)
+
+
+def transition_case_execution(
+    current_state: CaseExecutionState | str,
+    target_state: CaseExecutionState | str,
+    *,
+    outcome: CaseOutcome | str | None = None,
+) -> CaseExecutionState:
+    current = _coerce_state(
+        current_state,
+        CaseExecutionState,
+        machine="case_execution",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        CaseExecutionState,
+        machine="case_execution",
+        other_state=current,
+        is_current=False,
+    )
+    _validated_edge("case_execution", current, target, _CASE_EXECUTION_TRANSITIONS)
+    if target is CaseExecutionState.TERMINAL:
+        if outcome is None:
+            raise InvalidStateTransition(
+                "case_execution", current, target, reason="TERMINAL requires a business outcome"
+            )
+        try:
+            CaseOutcome(outcome)
+        except (TypeError, ValueError) as exc:
+            raise InvalidStateTransition(
+                "case_execution", current, target, reason="unknown business outcome"
+            ) from exc
+    elif outcome is not None:
+        raise InvalidStateTransition(
+            "case_execution", current, target, reason="outcome is only assigned at TERMINAL"
+        )
+    return target
 
 
 def transition_run(

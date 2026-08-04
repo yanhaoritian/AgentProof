@@ -1,0 +1,154 @@
+{% extends "layout.html" %}
+
+{% block title %}Run {{ (run|default({}, true)).get('id', '')|e }} · AgentProof{% endblock %}
+
+{% block content %}
+  {% set run = run|default({}, true) %}
+  {% set cases = cases|default([], true) %}
+  {% set events = events|default([], true) %}
+  {% set captured_case_count = captured_case_count|default(0, true) %}
+  {% set total_case_count = total_case_count|default(0, true) %}
+  {% set form_errors = form_errors|default([], true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ runs_url|e }}">{{ project_name|e }} · Runs</a></li>
+      <li aria-current="page">Run {{ run.id|e }}</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <div class="inline-actions">
+        <h1>Run 详情</h1>
+        <span id="run-state" class="status-badge status-badge--{{ run.state|lower|replace('_', '-')|e }}">{{ run.state|e }}</span>
+      </div>
+      <p><code>{{ run.id|e }}</code> · {{ run.mode|e }} · {{ target_name|e }} / {{ target_version_name|e }}</p>
+    </div>
+    {% if cancel_allowed %}
+      <form method="post" action="{{ cancel_url|e }}" hx-post="{{ cancel_url|e }}" hx-confirm="取消只会协作式停止未完成工作。确定继续吗？" hx-disabled-elt="button[type='submit']">
+        <button class="button button--danger" type="submit">取消 Run</button>
+      </form>
+    {% endif %}
+  </header>
+
+  {% if form_errors %}
+    <section class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h2>操作未完成</h2>
+      <ul>{% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+    </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="run-progress-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="run-progress-title">捕获进度</h2>
+        <p id="run-progress-text" role="status" aria-live="polite">已捕获 {{ captured_case_count|e }} / {{ total_case_count|e }} 条</p>
+      </div>
+    </div>
+    <progress id="run-progress" max="{{ total_case_count if total_case_count > 0 else 1 }}" value="{{ captured_case_count|e }}">{{ captured_case_count|e }} / {{ total_case_count|e }}</progress>
+    <p class="field-hint">捕获完成只表示 Runner 已保存 Canonical Result 与 Trace；尚未经过 Day 4 Checker / Judge 时不代表用例通过。</p>
+  </section>
+
+  <div class="section-gap"></div>
+
+  <div class="layout-sidebar">
+    <section class="card" aria-labelledby="run-scope-title">
+      <h2 id="run-scope-title">冻结范围</h2>
+      <dl>
+        <dt>Golden Set</dt><dd>{{ golden_set_name|e }}</dd>
+        <dt>TargetVersion</dt><dd>{{ target_name|e }} / {{ target_version_name|e }}</dd>
+        <dt>创建时间</dt><dd>{{ run.created_at|e }}</dd>
+        <dt>更新时间</dt><dd>{{ run.updated_at|e }}</dd>
+      </dl>
+      <details><summary>限制</summary><pre class="subtle-card mono">{{ limits_json|e }}</pre></details>
+      <details><summary>Gate Policy</summary><pre class="subtle-card mono">{{ gate_policy_json|e }}</pre></details>
+      <details><summary>冻结快照</summary><pre class="subtle-card mono">{{ snapshot_json|e }}</pre></details>
+      <details><summary>当前汇总</summary><pre class="subtle-card mono">{{ summary_json|e }}</pre></details>
+    </section>
+
+    <aside class="card" aria-labelledby="live-events-title" data-run-event-stream data-events-url="{{ events_url|e }}">
+      <h2 id="live-events-title">实时事件</h2>
+      <p id="event-stream-status" class="muted" role="status" aria-live="polite">正在连接持久化事件流…</p>
+      <ol id="run-live-events" class="plain-list" aria-live="polite">
+        {% for event in events %}
+          <li><strong>#{{ event.event_no|e }} · {{ event.event_type|e }}</strong><small class="muted"> {{ event.created_at|e }}</small></li>
+        {% endfor %}
+      </ol>
+      <p class="field-hint">SSE 游标由 PostgreSQL RunEvent 持久化；断线后浏览器可自动重连。</p>
+    </aside>
+  </div>
+
+  <div class="section-gap"></div>
+
+  <section class="card" aria-labelledby="case-results-title">
+    <div class="section-heading"><div><h2 id="case-results-title">Case Executions</h2><p>{{ cases|length }} 条已冻结执行记录</p></div></div>
+    {% if cases %}
+      <div role="region" aria-label="Case Execution 列表" tabindex="0">
+        <table>
+          <caption class="sr-only">Run 内 Case Execution 状态</caption>
+          <thead><tr><th scope="col">Stable key</th><th scope="col">处理状态</th><th scope="col">业务结果</th><th scope="col">Delivery</th><th scope="col">详情</th></tr></thead>
+          <tbody>
+            {% for case in cases %}
+              <tr>
+                <th scope="row"><code>{{ case.stable_key|e }}</code></th>
+                <td>{{ case.processing_state|e }}</td>
+                <td>{{ case.outcome|default('尚未判定', true)|e }}</td>
+                <td>{{ case.delivery_status|e }}</td>
+                <td><a href="{{ case.detail_url|e }}">查看输出与 Trace</a></td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state"><p>此 Run 尚无 Case Execution。</p></div>
+    {% endif %}
+  </section>
+
+  <script>
+    (() => {
+      "use strict";
+      const root = document.querySelector("[data-run-event-stream]");
+      if (!root || !("EventSource" in window)) return;
+      const statusNode = document.getElementById("event-stream-status");
+      const list = document.getElementById("run-live-events");
+      const runState = document.getElementById("run-state");
+      const progress = document.getElementById("run-progress");
+      const progressText = document.getElementById("run-progress-text");
+      const source = new EventSource(root.dataset.eventsUrl);
+      const terminalEvents = new Set(["run.capture_completed", "run.cancelled"]);
+      const eventNames = [
+        "run.queued", "run.state_changed", "case.running", "case.captured",
+        "case.runner_failed", "run.capture_completed", "run.cancel_requested", "run.cancelled"
+      ];
+      const receive = (event) => {
+        let data = {};
+        try { data = JSON.parse(event.data); } catch (_) { data = {}; }
+        const item = document.createElement("li");
+        const heading = document.createElement("strong");
+        heading.textContent = `#${event.lastEventId || "·"} · ${event.type}`;
+        item.appendChild(heading);
+        list.appendChild(item);
+        while (list.children.length > 50) list.removeChild(list.firstElementChild);
+        if (typeof data.state === "string") runState.textContent = data.state;
+        const completed = data.completed_case_count;
+        const total = data.selected_case_count ?? data.total_case_count;
+        if (Number.isInteger(completed)) progress.value = completed;
+        if (Number.isInteger(total) && total > 0) progress.max = total;
+        if (Number.isInteger(completed) && Number.isInteger(total)) {
+          progressText.textContent = `已捕获 ${completed} / ${total} 条`;
+        }
+        statusNode.textContent = `已接收 ${event.type}`;
+        if (terminalEvents.has(event.type)) {
+          statusNode.textContent = "Runner 捕获阶段事件流已结束";
+          source.close();
+        }
+      };
+      eventNames.forEach((name) => source.addEventListener(name, receive));
+      source.onopen = () => { statusNode.textContent = "实时事件流已连接"; };
+      source.onerror = () => { statusNode.textContent = "事件流暂时中断，浏览器将尝试重连"; };
+      window.addEventListener("pagehide", () => source.close(), { once: true });
+    })();
+  </script>
+{% endblock %}
