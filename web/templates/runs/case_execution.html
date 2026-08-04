@@ -34,6 +34,54 @@
     </section>
   {% endif %}
 
+  {% if form_errors|default([], true) %}
+    <section class="error-summary" role="alert">
+      <h2>人工复核未保存</h2>
+      <ul>{% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+    </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="evaluation-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="evaluation-title">Rule / Judge / Human 判定</h2>
+        <p>自动结果保持不可变；人工复核只生成追加记录和 Effective Verdict。</p>
+      </div>
+      <span class="status-badge">{{ evaluation.effective_verdict|e }}</span>
+    </div>
+    <dl class="form-grid">
+      <div><dt>Automatic Outcome</dt><dd>{{ evaluation.automatic_outcome|default('尚未判定', true)|e }}</dd></div>
+      <div><dt>Automatic Verdict</dt><dd>{{ evaluation.automatic_verdict|e }}</dd></div>
+      <div><dt>Review Required</dt><dd>{{ evaluation.review_required|e }}</dd></div>
+      <div><dt>Effective Verdict</dt><dd>{{ evaluation.effective_verdict|e }}</dd></div>
+    </dl>
+    <details open><summary>Deterministic Checker Results</summary><pre class="subtle-card mono">{{ checker_results_json|e }}</pre></details>
+    <details><summary>Semantic Judge Results</summary><pre class="subtle-card mono">{{ judge_results_json|e }}</pre></details>
+    <details><summary>Human Review History</summary><pre class="subtle-card mono">{{ human_reviews_json|e }}</pre></details>
+    {% if review_allowed %}
+      <form method="post" action="{{ review_url|e }}" hx-post="{{ review_url|e }}" hx-disabled-elt="button[type='submit']">
+        <div class="form-grid">
+          <div class="field">
+            <label for="review-decision">人工判定</label>
+            <select id="review-decision" name="decision" required>
+              <option value="AGREE">Agree</option>
+              <option value="OVERRIDE_PASS">Override Pass</option>
+              <option value="OVERRIDE_FAIL">Override Fail</option>
+              <option value="UNCERTAIN">Uncertain</option>
+            </select>
+          </div>
+          <div class="field field--full">
+            <label for="review-reason">理由</label>
+            <textarea id="review-reason" name="reason" minlength="3" maxlength="4000" required></textarea>
+          </div>
+        </div>
+        <button class="button" type="submit">追加人工复核</button>
+      </form>
+    {% endif %}
+  </section>
+
+  <div class="section-gap"></div>
+
   <section class="card" aria-labelledby="final-text-title">
     <div class="section-heading">
       <div><h2 id="final-text-title">Final text</h2><p>以下内容来自不可信 Target，仅以转义文本显示。</p></div>

@@ -5,7 +5,10 @@ import signal
 import uuid
 
 from agentproof.adapters.llm.openai_responses import OpenAIResponsesCaseGenProvider
+from agentproof.adapters.judges import JudgeRuntime, build_judge_runtime
 from agentproof.application.day2_processors import process_one_control_job
+from agentproof.application.day4_processors import process_one_evaluation_job
+from agentproof.application.day5_processors import process_one_day5_job
 from agentproof.application.runner_processor import process_one_runner_job
 from agentproof.config import get_settings
 from agentproof.logging import configure_logging
@@ -36,6 +39,9 @@ async def run(role: str) -> None:
     logger = logging.getLogger(f"agentproof.worker.{role}")
     worker_id = f"{role}-{uuid.uuid4()}"
     provider = build_casegen_provider() if role == "control" else None
+    judge_runtime: JudgeRuntime | None = (
+        build_judge_runtime(get_settings()) if role == "control" else None
+    )
     logger.info("worker started role=%s", role)
     while not stop.is_set():
         processed = False
@@ -45,6 +51,17 @@ async def run(role: str) -> None:
                 settings=get_settings(),
                 provider=provider,
             )
+            if not processed:
+                assert judge_runtime is not None
+                processed = await process_one_evaluation_job(
+                    owner=worker_id,
+                    judge_runtime=judge_runtime,
+                )
+            if not processed:
+                processed = await process_one_day5_job(
+                    owner=worker_id,
+                    settings=get_settings(),
+                )
         elif role == "runner":
             processed = await process_one_runner_job(
                 owner=worker_id,

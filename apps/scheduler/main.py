@@ -5,6 +5,8 @@ import uuid
 
 from agentproof.config import get_settings
 from agentproof.application.day2_processors import mark_dead_control_resource
+from agentproof.application.day4_processors import mark_dead_evaluation_resource
+from agentproof.application.day5_processors import mark_dead_day5_resource
 from agentproof.application.runner_processor import mark_dead_runner_resource
 from agentproof.infrastructure.db.models import Job
 from agentproof.infrastructure.db.session import SessionLocal
@@ -18,6 +20,10 @@ from agentproof.logging import configure_logging
 def _mark_dead_resource(session: object, job: Job, actor_id: str) -> None:
     if job.kind == "execute_case":
         mark_dead_runner_resource(session, job, actor_id)
+    elif job.kind in {"run_checkers", "run_judge"}:
+        mark_dead_evaluation_resource(session, job, actor_id)
+    elif job.kind in {"diagnose_case", "compare_versions", "aggregate_run", "render_report"}:
+        mark_dead_day5_resource(session, job, actor_id)
     else:
         mark_dead_control_resource(session, job, actor_id)
 

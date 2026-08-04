@@ -7,12 +7,14 @@ from agentproof.domain.enums import (
     EvaluationRunState,
     GoldenSetState,
     JobState,
+    ReportShareState,
     RunFailureKind,
 )
 from agentproof.domain.errors import InvalidStateTransition
 from agentproof.domain.state_machines import (
     transition_golden_set,
     transition_job,
+    transition_report_share,
     transition_run,
 )
 
@@ -280,3 +282,14 @@ def test_transition_functions_accept_persisted_string_values() -> None:
     assert transition_golden_set("DRAFT", "GENERATING") is GoldenSetState.GENERATING
     assert transition_run("CREATED", "QUEUED") is EvaluationRunState.QUEUED
     assert transition_job("READY", "LEASED") is JobState.LEASED
+
+
+def test_report_share_revocation_uses_one_way_explicit_state_machine() -> None:
+    assert (
+        transition_report_share(ReportShareState.ACTIVE, ReportShareState.REVOKED)
+        is ReportShareState.REVOKED
+    )
+    with pytest.raises(InvalidStateTransition):
+        transition_report_share(ReportShareState.REVOKED, ReportShareState.ACTIVE)
+    with pytest.raises(InvalidStateTransition):
+        transition_report_share(ReportShareState.REVOKED, ReportShareState.REVOKED)

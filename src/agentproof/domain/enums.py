@@ -84,6 +84,45 @@ class DeliveryStatus(StrEnum):
     REPLAYED = "REPLAYED"
 
 
+class CheckerResultStatus(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    INCONCLUSIVE = "INCONCLUSIVE"
+
+
+class JudgeResultStatus(StrEnum):
+    SUCCEEDED = "SUCCEEDED"
+    EVALUATOR_ERROR = "EVALUATOR_ERROR"
+
+
+class JudgeVerdict(StrEnum):
+    """Provider-facing Judge verdicts retain the structured-output spelling."""
+
+    PASS = "pass"
+    FAIL = "fail"
+    ABSTAIN = "abstain"
+
+
+class HumanReviewSource(StrEnum):
+    RULE = "RULE"
+    JUDGE = "JUDGE"
+    COMBINED = "COMBINED"
+
+
+class HumanReviewOriginalVerdict(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    ABSTAIN = "ABSTAIN"
+
+
+class HumanReviewDecision(StrEnum):
+    AGREE = "AGREE"
+    OVERRIDE_PASS = "OVERRIDE_PASS"
+    OVERRIDE_FAIL = "OVERRIDE_FAIL"
+    UNCERTAIN = "UNCERTAIN"
+
+
 class RunFailureKind(StrEnum):
     """Only unrecoverable Run-level failures may use the ``FAILED`` state."""
 
@@ -97,6 +136,11 @@ class JobState(StrEnum):
     SUCCEEDED = "SUCCEEDED"
     RETRY_WAIT = "RETRY_WAIT"
     DEAD = "DEAD"
+
+
+class ReportShareState(StrEnum):
+    ACTIVE = "ACTIVE"
+    REVOKED = "REVOKED"
 
 
 class GateDecision(StrEnum):

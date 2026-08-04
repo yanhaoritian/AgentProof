@@ -173,11 +173,25 @@ def test_demo_dry_run_and_formal_runner_capture_rag_and_tool_trace(
             )
         )
         assert {"retrieval.result", "tool.request", "tool.response", "final.answer"} <= event_types
-        assert not list(
+        execute_jobs = list(
             session.scalars(
-                select(Job).where(Job.run_id == run.id, Job.state != "SUCCEEDED")
+                select(Job).where(Job.run_id == run.id, Job.kind == "execute_case")
             )
         )
+        checker_jobs = list(
+            session.scalars(
+                select(Job).where(Job.run_id == run.id, Job.kind == "run_checkers")
+            )
+        )
+        assert len(execute_jobs) == 10
+        assert all(job.state == "SUCCEEDED" for job in execute_jobs)
+        assert len(checker_jobs) == 10
+        assert all(job.state == "READY" for job in checker_jobs)
+        assert len({job.dedupe_key for job in checker_jobs}) == 10
+        assert {
+            uuid.UUID(str(job.payload_json["case_execution_id"]))
+            for job in checker_jobs
+        } == {execution.id for execution in executions}
 
     cases_api = client.get(f"/v1/runs/{run_id}/cases")
     assert cases_api.status_code == 200

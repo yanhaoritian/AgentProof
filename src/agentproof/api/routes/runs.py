@@ -174,16 +174,7 @@ async def stream_run_events(
                 cursor = event.event_no
                 body = json.dumps(event.data, ensure_ascii=False, separators=(",", ":"))
                 yield f"id: {event.event_no}\nevent: {event.event_type}\ndata: {body}\n\n"
-            if state in {
-                "CHECKING",
-                "JUDGING",
-                "DIAGNOSING",
-                "COMPARING",
-                "REPORTING",
-                "COMPLETED",
-                "CANCELLED",
-                "FAILED",
-            }:
+            if state in {"COMPLETED", "CANCELLED", "FAILED"}:
                 remaining, state = await asyncio.to_thread(_read_run_events, run_id, cursor)
                 if not remaining:
                     break

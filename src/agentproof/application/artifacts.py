@@ -15,6 +15,7 @@ def register_artifact(
     stored: StoredArtifact,
     actor_id: str,
     request_id: str | None,
+    actor_type: str = "USER",
 ) -> Artifact:
     existing = session.scalar(
         select(Artifact).where(
@@ -38,7 +39,7 @@ def register_artifact(
     append_audit(
         session,
         workspace_id=workspace_id,
-        actor_type="USER",
+        actor_type=actor_type,
         actor_id=actor_id,
         action="artifact.created",
         entity_type="artifact",
@@ -47,4 +48,3 @@ def register_artifact(
         details={"kind": artifact.kind, "sha256": artifact.sha256, "size_bytes": artifact.size_bytes},
     )
     return artifact
-

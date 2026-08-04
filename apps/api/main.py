@@ -1,19 +1,26 @@
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 
 from fastapi.staticfiles import StaticFiles
 
 from agentproof.api.routes import (
     golden_sets,
     health,
+    evaluations,
     jobs,
     projects,
+    reports,
     runs,
     specs,
     targets,
     ui,
     ui_day3,
+)
+from agentproof.api.security import (
+    ShareCapabilityAccessLogMiddleware,
+    redacted_validation_error_handler,
 )
 
 
@@ -23,8 +30,15 @@ def create_app() -> FastAPI:
         version="0.1.0",
         description="Control plane for AI application acceptance and regression evaluation.",
     )
+    application.add_middleware(ShareCapabilityAccessLogMiddleware)
+    application.add_exception_handler(
+        RequestValidationError,
+        redacted_validation_error_handler,
+    )
     application.include_router(health.router)
+    application.include_router(evaluations.router)
     application.include_router(projects.router)
+    application.include_router(reports.router)
     application.include_router(specs.router)
     application.include_router(golden_sets.router)
     application.include_router(jobs.router)

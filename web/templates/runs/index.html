@@ -70,6 +70,13 @@
               <label for="budget-units">运行预算单位</label>
               <input id="budget-units" name="budget_units" type="number" min="1" value="200000" required>
             </div>
+            <div class="field field--full">
+              <label for="judge-mode">Semantic Judge</label>
+              <select id="judge-mode" name="judge_mode">
+                <option value="enabled" selected>启用（冻结 Provider、模型与 Prompt 指纹）</option>
+                <option value="disabled">关闭（语义 Rubric 将标记为 Inconclusive）</option>
+              </select>
+            </div>
           </div>
 
           <details>

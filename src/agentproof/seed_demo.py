@@ -78,6 +78,8 @@ def load_fixture(path: Path | None = None) -> dict[str, Any]:
 
 def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResult:
     payload = load_fixture()
+    target_metadata = payload["target_metadata"]
+    fault_flags = list(payload["fixture_bundle"].get("fault_flags", []))
     workspace = ensure_default_workspace(session)
     existing = session.scalar(
         select(Project).where(
@@ -99,10 +101,19 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         golden = session.scalar(
             select(GoldenSetVersion).where(GoldenSetVersion.project_id == existing.id)
         )
-        target_version = session.scalar(
+        target_versions = list(session.scalars(
             select(TargetVersion)
             .join(Target, Target.id == TargetVersion.target_id)
             .where(Target.project_id == existing.id)
+            .order_by(TargetVersion.version_no.desc(), TargetVersion.id)
+        ))
+        target_version = next(
+            (
+                item
+                for item in target_versions
+                if isinstance(item.config, dict) and item.config.get("variant") == "good"
+            ),
+            None,
         )
         if target_version is not None and target_version.state == TargetVersionState.DRAFT.value:
             _ready_synthetic_target(
@@ -116,7 +127,7 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
             project=existing,
             workspace_id=workspace.id,
             actor_id=actor_id,
-            fault_flags=payload.get("fault_flags", []),
+            fault_flags=fault_flags,
         )
         case_count = len(
             list(
@@ -280,7 +291,6 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         target=GoldenSetState.REVIEW_REQUIRED,
     )
 
-    target_metadata = payload["target_metadata"]
     target = Target(
         project_id=project.id,
         name=target_metadata["name"],
@@ -322,7 +332,7 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         project=project,
         workspace_id=workspace.id,
         actor_id=actor_id,
-        fault_flags=payload.get("fault_flags", []),
+        fault_flags=fault_flags,
     )
 
     return DemoSeedResult(
@@ -416,19 +426,35 @@ def _ensure_faulty_demo_target(
         session.add(target)
         session.flush()
         _audit_created(session, workspace_id, actor_id, "target", target.id)
-    version = session.scalar(
-        select(TargetVersion).where(TargetVersion.target_id == target.id)
+    versions = list(
+        session.scalars(
+            select(TargetVersion)
+            .where(TargetVersion.target_id == target.id)
+            .order_by(TargetVersion.version_no.desc(), TargetVersion.id)
+        )
+    )
+    expected_flags = list(fault_flags)
+    version = next(
+        (
+            item
+            for item in versions
+            if isinstance(item.config, dict)
+            and item.config.get("variant") == "faulty"
+            and item.config.get("fault_flags") == expected_flags
+        ),
+        None,
     )
     if version is None:
+        version_no = max((item.version_no for item in versions), default=0) + 1
         version = TargetVersion(
             target_id=target.id,
-            version_no=1,
-            name="demo_agent_faulty-v1",
+            version_no=version_no,
+            name=f"demo_agent_faulty-v{version_no}",
             state=TargetVersionState.DRAFT.value,
             config={
                 "adapter_type": "DEMO",
                 "variant": "faulty",
-                "fault_flags": list(fault_flags),
+                "fault_flags": expected_flags,
                 "environment": "bundled-test-only",
                 "network_access": "disabled",
                 "credentials_required": False,
@@ -438,7 +464,7 @@ def _ensure_faulty_demo_target(
             endpoint_fingerprint=_canonical_sha256(
                 {
                     "target": "demo_agent_faulty",
-                    "fault_flags": list(fault_flags),
+                    "fault_flags": expected_flags,
                     "schema_version": "agentproof.demo-target.v1",
                 }
             ),

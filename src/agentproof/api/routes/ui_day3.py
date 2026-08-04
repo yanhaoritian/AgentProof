@@ -12,9 +12,14 @@ from sqlalchemy.orm import Session
 
 from agentproof.api.dependencies import get_db
 from agentproof.api.routes.ui import _render
+from agentproof.api.schemas.evaluations import HumanReviewCreate
 from agentproof.api.schemas.runs import GatePolicyInput, RunCreate, RunLimits
 from agentproof.api.schemas.targets import DryRunRequest, TargetCreate, TargetVersionCreate
 from agentproof.application.create_run import create_run
+from agentproof.application.human_review_workflow import (
+    create_human_review,
+    load_case_evaluation,
+)
 from agentproof.application.run_workflow import (
     cancel_run,
     load_case_execution,
@@ -540,6 +545,7 @@ def create_run_from_form(
     max_concurrency: Annotated[int, Form(ge=1, le=5)] = 5,
     case_timeout_ms: Annotated[int, Form(ge=100, le=300_000)] = 20_000,
     budget_units: Annotated[int, Form(ge=1)] = 200_000,
+    judge_mode: Annotated[str, Form(pattern="^(enabled|disabled)$")] = "enabled",
     critical_case_pass_rate: Annotated[float, Form(ge=0, le=1)] = 1.0,
     overall_pass_rate: Annotated[float, Form(ge=0, le=1)] = 0.9,
     max_critical_regressions: Annotated[int, Form(ge=0)] = 0,
@@ -557,6 +563,7 @@ def create_run_from_form(
             golden_set_version_id=golden_set_version_id,
             target_version_id=target_version_id,
             mode=mode,
+            enable_judge=judge_mode == "enabled",
             limits=RunLimits(
                 max_cases=max_cases,
                 max_concurrency=max_concurrency,
@@ -788,6 +795,7 @@ def _raw_output_preview(
 def _case_execution_context(session: Session, execution_id: uuid.UUID) -> dict[str, Any]:
     execution = load_case_execution(session, execution_id)
     trace = load_case_trace(session, execution_id)
+    evaluation = load_case_evaluation(session, execution_id)
     run = session.get(EvaluationRun, uuid.UUID(execution["run_id"]))
     project = session.get(Project, run.project_id) if run else None
     canonical = dict(execution["canonical_result"])
@@ -831,6 +839,12 @@ def _case_execution_context(session: Session, execution_id: uuid.UUID) -> dict[s
         "runs_url": f"/ui/projects/{run.project_id}/runs" if run else "/ui/projects",
         "run_url": f"/ui/runs/{execution['run_id']}",
         "execution": execution,
+        "evaluation": evaluation,
+        "checker_results_json": _pretty(evaluation["checker_results"]),
+        "judge_results_json": _pretty(evaluation["judge_results"]),
+        "human_reviews_json": _pretty(evaluation["human_reviews"]),
+        "review_url": f"/ui/case-executions/{execution_id}/reviews",
+        "review_allowed": execution["processing_state"] == "TERMINAL",
         "canonical_result_json": _pretty(canonical),
         "canonical_artifact_id": canonical.get("raw_response_artifact_id"),
         "raw_artifact_id": execution["raw_response_artifact_id"],
@@ -867,3 +881,38 @@ def case_execution_page(
         raise
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/ui/case-executions/{execution_id}/reviews", response_class=HTMLResponse)
+def create_human_review_from_form(
+    execution_id: uuid.UUID,
+    request: Request,
+    decision: Annotated[str, Form(pattern="^(AGREE|OVERRIDE_PASS|OVERRIDE_FAIL|UNCERTAIN)$")],
+    reason: Annotated[str, Form(min_length=3, max_length=4_000)],
+    session: Session = Depends(get_db),
+) -> HTMLResponse:
+    try:
+        command = HumanReviewCreate(decision=decision, reason=reason)
+        with session.begin():
+            create_human_review(
+                session,
+                execution_id=execution_id,
+                command=command,
+                idempotency_key=_command_key("human-review"),
+                operator_id=_UI_ACTOR_ID,
+                request_id=_request_id(request),
+            )
+        return RedirectResponse(
+            url=f"/ui/case-executions/{execution_id}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    except Exception as exc:
+        session.rollback()
+        context = _case_execution_context(session, execution_id)
+        context["form_errors"] = [str(exc)]
+        return _render_day3(
+            request,
+            "runs/case_execution.html",
+            context,
+            status_code=status.HTTP_409_CONFLICT,
+        )

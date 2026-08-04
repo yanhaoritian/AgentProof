@@ -24,6 +24,7 @@ class RunCreate(BaseModel):
     target_version_id: uuid.UUID
     baseline_run_id: uuid.UUID | None = None
     mode: Literal["DEMO", "LIVE_HTTP", "JSONL_REPLAY"] = "DEMO"
+    enable_judge: bool = True
     limits: RunLimits = Field(default_factory=RunLimits)
     gate_policy: GatePolicyInput = Field(default_factory=GatePolicyInput)
 

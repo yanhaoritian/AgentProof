@@ -9,6 +9,11 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from agentproof.adapters.judges import (
+    JUDGE_PROMPT_VERSION,
+    JudgeConfigurationError,
+    build_judge_runtime,
+)
 from agentproof.api.schemas.runs import RunCreate
 from agentproof.application.run_events import append_run_event
 from agentproof.config import get_settings
@@ -113,6 +118,8 @@ def create_run(
         baseline = session.get(EvaluationRun, command.baseline_run_id)
         if baseline is None or baseline.project_id != project.id:
             raise RunPreconditionError("baseline run does not belong to project")
+        if baseline.state != EvaluationRunState.COMPLETED.value:
+            raise RunPreconditionError("baseline run must be COMPLETED before comparison")
 
     cases = list(
         session.scalars(
@@ -128,6 +135,29 @@ def create_run(
     spec = session.get(SpecVersion, golden.spec_version_id)
     rubric = session.get(RubricVersion, golden.rubric_version_id)
     settings = get_settings()
+    judge_snapshot: dict[str, object]
+    if command.enable_judge:
+        try:
+            judge_runtime = build_judge_runtime(settings)
+        except JudgeConfigurationError as exc:
+            raise RunPreconditionError(str(exc)) from exc
+        judge_snapshot = {
+            "enabled": True,
+            "provider": judge_runtime.provider_name,
+            "model": judge_runtime.model_name,
+            "prompt_version": JUDGE_PROMPT_VERSION,
+            "prompt_sha256": judge_runtime.provider.prompt_sha256,
+            "evaluator_fingerprint": judge_runtime.provider.evaluator_fingerprint,
+        }
+    else:
+        judge_snapshot = {
+            "enabled": False,
+            "provider": None,
+            "model": None,
+            "prompt_version": None,
+            "prompt_sha256": None,
+            "evaluator_fingerprint": None,
+        }
     limits = command.limits.model_dump(mode="json")
     gate_policy = command.gate_policy.model_dump(mode="json")
     frozen_snapshot = {
@@ -165,8 +195,12 @@ def create_run(
             for case in cases
         },
         "endpoint_fingerprint": target_version.endpoint_fingerprint,
+        "target_evidence_level": target_version.last_validation.get(
+            "evidence_level",
+            "E3" if target.adapter_type == "DEMO" else "E1",
+        ),
         "rule_engine_version": "builtin-v1",
-        "judge": {"enabled": False, "fingerprint": None},
+        "judge": judge_snapshot,
         "agentproof_code_sha": settings.agentproof_code_sha,
         "agentproof_image_digest": settings.agentproof_image_digest,
         "stage_version": "execute_case-day3-v1",

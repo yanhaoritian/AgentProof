@@ -42,7 +42,16 @@ services:
 
   api:
     <<: *app
-    command: ["uvicorn", "apps.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    command:
+      [
+        "uvicorn",
+        "apps.api.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--no-access-log",
+      ]
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -98,4 +107,3 @@ networks:
   data:
     internal: true
   runner-egress:
-

@@ -40,6 +40,9 @@ from agentproof.adapters.targets.jsonl_replay import (
     ReplayCaseReference,
 )
 from agentproof.application.artifacts import register_artifact
+from agentproof.application.evaluation_dispatch import (
+    dispatch_checkers_if_capture_complete,
+)
 from agentproof.application.run_events import append_run_event
 from agentproof.application.target_workflow import (
     TargetWorkflowError,
@@ -418,6 +421,7 @@ def _advance_run_to_running(
     run: EvaluationRun,
     workspace_id: uuid.UUID,
     owner: str,
+    actor_type: str = "WORKER",
 ) -> None:
     for target in (EvaluationRunState.PREPARING, EvaluationRunState.RUNNING):
         if run.state == target.value:
@@ -434,7 +438,7 @@ def _advance_run_to_running(
         append_audit(
             session,
             workspace_id=workspace_id,
-            actor_type="WORKER",
+            actor_type=actor_type,
             actor_id=owner,
             action="run.state_changed",
             entity_type="evaluation_run",
@@ -554,32 +558,14 @@ def _prepare_formal(
                     **summary,
                 },
             )
-            if (
-                summary["captured_case_count"] == summary["selected_case_count"]
-                and run.state == EvaluationRunState.RUNNING.value
-            ):
-                previous_run = EvaluationRunState(run.state)
-                run.state = transition_run(
-                    previous_run, EvaluationRunState.CHECKING
-                ).value
-                append_audit(
-                    session,
-                    workspace_id=job.workspace_id,
-                    actor_type="WORKER",
-                    actor_id=owner,
-                    action="run.capture_completed",
-                    entity_type="evaluation_run",
-                    entity_id=run.id,
-                    before_state=previous_run.value,
-                    after_state=run.state,
-                    details=summary,
-                )
-                append_run_event(
-                    session,
-                    run=run,
-                    event_type="run.capture_completed",
-                    data={"state": run.state, **summary},
-                )
+            dispatch_checkers_if_capture_complete(
+                session,
+                run=run,
+                workspace_id=job.workspace_id,
+                actor_type="WORKER",
+                actor_id=owner,
+                capture_summary=summary,
+            )
             return None
         _advance_run_to_running(
             session, run=run, workspace_id=job.workspace_id, owner=owner
@@ -1460,31 +1446,14 @@ def _persist_formal(
             _finish_cancelled_run(
                 session, run=run, workspace_id=job.workspace_id, owner=owner
             )
-        elif (
-            summary["captured_case_count"] == summary["selected_case_count"]
-            and run.state == EvaluationRunState.RUNNING.value
-        ):
-            previous_run = EvaluationRunState(run.state)
-            run.state = transition_run(
-                previous_run, EvaluationRunState.CHECKING
-            ).value
-            append_audit(
+        else:
+            dispatch_checkers_if_capture_complete(
                 session,
+                run=run,
                 workspace_id=job.workspace_id,
                 actor_type="WORKER",
                 actor_id=owner,
-                action="run.capture_completed",
-                entity_type="evaluation_run",
-                entity_id=run.id,
-                before_state=previous_run.value,
-                after_state=run.state,
-                details=summary,
-            )
-            append_run_event(
-                session,
-                run=run,
-                event_type="run.capture_completed",
-                data={"state": run.state, **summary},
+                capture_summary=summary,
             )
 
 
@@ -1586,6 +1555,19 @@ def mark_dead_runner_resource(session: Any, job: Job, actor_id: str) -> None:
     )
     if run is None:
         return
+    if run.state in {
+        EvaluationRunState.QUEUED.value,
+        EvaluationRunState.PREPARING.value,
+    }:
+        _advance_run_to_running(
+            session,
+            run=run,
+            workspace_id=job.workspace_id,
+            owner=actor_id,
+            actor_type=(
+                "WORKER" if actor_id.startswith("runner") else "SCHEDULER"
+            ),
+        )
     summary = _capture_summary(session, run.id)
     run.summary = {**dict(run.summary), "capture": summary}
     append_run_event(
@@ -1602,29 +1584,14 @@ def mark_dead_runner_resource(session: Any, job: Job, actor_id: str) -> None:
         _finish_cancelled_run(
             session, run=run, workspace_id=job.workspace_id, owner=actor_id
         )
-    elif (
-        summary["captured_case_count"] == summary["selected_case_count"]
-        and run.state == EvaluationRunState.RUNNING.value
-    ):
-        previous = EvaluationRunState(run.state)
-        run.state = transition_run(previous, EvaluationRunState.CHECKING).value
-        append_audit(
+    else:
+        dispatch_checkers_if_capture_complete(
             session,
+            run=run,
             workspace_id=job.workspace_id,
             actor_type="WORKER" if actor_id.startswith("runner") else "SCHEDULER",
             actor_id=actor_id,
-            action="run.capture_completed",
-            entity_type="evaluation_run",
-            entity_id=run.id,
-            before_state=previous.value,
-            after_state=run.state,
-            details=summary,
-        )
-        append_run_event(
-            session,
-            run=run,
-            event_type="run.capture_completed",
-            data={"state": run.state, **summary},
+            capture_summary=summary,
         )
 
 

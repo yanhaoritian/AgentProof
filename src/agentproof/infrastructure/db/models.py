@@ -9,6 +9,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -433,6 +434,565 @@ class RunEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("run_id", "event_no", name="uq_run_events_run_event_no"),
         CheckConstraint("event_no >= 1", name="event_no_positive"),
+    )
+
+
+class CheckerResult(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Append-only result from one allowlisted deterministic checker."""
+
+    __tablename__ = "checker_results"
+
+    case_execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("case_executions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    checker_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    checker_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    checker_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    score: Mapped[float | None] = mapped_column(Float)
+    reason_code: Mapped[str] = mapped_column(String(100), nullable=False)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    evidence_event_ids: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    evidence_source_ids: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "case_execution_id",
+            "checker_version",
+            "checker_key",
+            name="uq_checker_results_execution_version_key",
+        ),
+        CheckConstraint(
+            "status IN ('PASS','FAIL','INCONCLUSIVE')", name="status_allowed"
+        ),
+        CheckConstraint(
+            "severity IN ('CRITICAL','HIGH','MEDIUM','LOW')", name="severity_allowed"
+        ),
+        CheckConstraint(
+            "score IS NULL OR (score >= 0.0 AND score <= 1.0)", name="score_range"
+        ),
+        CheckConstraint("char_length(trim(checker_key)) > 0", name="checker_key_nonempty"),
+        CheckConstraint("char_length(trim(checker_type)) > 0", name="checker_type_nonempty"),
+        CheckConstraint(
+            "char_length(trim(checker_version)) > 0", name="checker_version_nonempty"
+        ),
+        CheckConstraint("char_length(trim(reason_code)) > 0", name="reason_code_nonempty"),
+        CheckConstraint("jsonb_typeof(metrics) = 'object'", name="metrics_object"),
+        CheckConstraint(
+            "jsonb_typeof(evidence_event_ids) = 'array'", name="evidence_event_ids_array"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evidence_source_ids) = 'array'", name="evidence_source_ids_array"
+        ),
+    )
+
+
+class JudgeResult(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Append-only semantic Judge result and its reproducibility metadata."""
+
+    __tablename__ = "judge_results"
+
+    case_execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("case_executions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    criterion_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    verdict: Mapped[str] = mapped_column(String(16), nullable=False)
+    score: Mapped[int] = mapped_column(Integer, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    reason_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_event_ids: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    evidence_source_ids: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    provider: Mapped[str] = mapped_column(String(80), nullable=False)
+    model: Mapped[str] = mapped_column(String(200), nullable=False)
+    model_parameters: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+    prompt_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    raw_result: Mapped[Any | None] = mapped_column(JSONB)
+    structured_result: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+    usage: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    evaluator_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    cache_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    cache_hit: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    requires_human_review: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    hard_rule_override: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    evaluator_error_code: Mapped[str | None] = mapped_column(String(100))
+    evaluator_error_detail: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "case_execution_id",
+            "criterion_id",
+            "evaluator_fingerprint",
+            name="uq_judge_results_execution_criterion_evaluator",
+        ),
+        UniqueConstraint(
+            "case_execution_id",
+            "cache_key",
+            name="uq_judge_results_execution_cache_key",
+        ),
+        CheckConstraint(
+            "status IN ('SUCCEEDED','EVALUATOR_ERROR')", name="status_allowed"
+        ),
+        CheckConstraint("verdict IN ('pass','fail','abstain')", name="verdict_allowed"),
+        CheckConstraint("score >= 0 AND score <= 4", name="score_range"),
+        CheckConstraint(
+            "confidence >= 0.0 AND confidence <= 1.0", name="confidence_range"
+        ),
+        CheckConstraint("attempts >= 0 AND attempts <= 2", name="attempts_range"),
+        CheckConstraint(
+            "verdict <> 'abstain' OR score = 0", name="abstain_score_zero"
+        ),
+        CheckConstraint(
+            "verdict = 'abstain' OR jsonb_array_length(evidence_event_ids) > 0 "
+            "OR jsonb_array_length(evidence_source_ids) > 0",
+            name="decision_has_evidence",
+        ),
+        CheckConstraint(
+            "(status = 'SUCCEEDED' AND evaluator_error_code IS NULL "
+            "AND evaluator_error_detail IS NULL) OR "
+            "(status = 'EVALUATOR_ERROR' AND verdict = 'abstain' "
+            "AND score = 0 AND evaluator_error_code IS NOT NULL)",
+            name="status_error_consistent",
+        ),
+        CheckConstraint(
+            "requires_human_review OR (status = 'SUCCEEDED' "
+            "AND verdict <> 'abstain' AND confidence >= 0.7)",
+            name="review_required_consistent",
+        ),
+        CheckConstraint("hard_rule_override = false", name="cannot_override_hard_rules"),
+        CheckConstraint("char_length(trim(criterion_id)) > 0", name="criterion_id_nonempty"),
+        CheckConstraint("char_length(trim(reason_summary)) > 0", name="reason_nonempty"),
+        CheckConstraint("char_length(trim(provider)) > 0", name="provider_nonempty"),
+        CheckConstraint("char_length(trim(model)) > 0", name="model_nonempty"),
+        CheckConstraint(
+            "prompt_sha256 ~ '^[0-9a-f]{64}$'", name="prompt_sha256_format"
+        ),
+        CheckConstraint(
+            "evaluator_fingerprint ~ '^[0-9a-f]{64}$'",
+            name="evaluator_fingerprint_format",
+        ),
+        CheckConstraint("cache_key ~ '^[0-9a-f]{64}$'", name="cache_key_format"),
+        CheckConstraint(
+            "jsonb_typeof(evidence_event_ids) = 'array'", name="evidence_event_ids_array"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evidence_source_ids) = 'array'", name="evidence_source_ids_array"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(model_parameters) = 'object'", name="model_parameters_object"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(structured_result) = 'object'", name="structured_result_object"
+        ),
+        CheckConstraint("jsonb_typeof(usage) = 'object'", name="usage_object"),
+        Index("ix_judge_results_cache_key", "cache_key"),
+    )
+
+
+class HumanReview(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Append-only human decision that preserves the automatic result snapshot."""
+
+    __tablename__ = "human_reviews"
+
+    case_execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("case_executions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    automatic_source: Mapped[str] = mapped_column(String(16), nullable=False)
+    original_verdict: Mapped[str] = mapped_column(String(24), nullable=False)
+    original_result: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    operator_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    reviewed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    review_round: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    evidence_event_ids: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    evidence_source_ids: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "case_execution_id",
+            "operator_id",
+            "review_round",
+            name="uq_human_reviews_execution_operator_round",
+        ),
+        CheckConstraint(
+            "automatic_source IN ('RULE','JUDGE','COMBINED')",
+            name="automatic_source_allowed",
+        ),
+        CheckConstraint(
+            "original_verdict IN ('PASS','FAIL','INCONCLUSIVE','ABSTAIN')",
+            name="original_verdict_allowed",
+        ),
+        CheckConstraint(
+            "decision IN ('AGREE','OVERRIDE_PASS','OVERRIDE_FAIL','UNCERTAIN')",
+            name="decision_allowed",
+        ),
+        CheckConstraint("review_round >= 1", name="review_round_positive"),
+        CheckConstraint("char_length(trim(operator_id)) > 0", name="operator_nonempty"),
+        CheckConstraint("char_length(trim(reason)) > 0", name="reason_nonempty"),
+        CheckConstraint(
+            "jsonb_typeof(original_result) = 'object'", name="original_result_object"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evidence_event_ids) = 'array'", name="evidence_event_ids_array"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evidence_source_ids) = 'array'", name="evidence_source_ids_array"
+        ),
+    )
+
+
+class Diagnosis(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Append-only evidence-backed diagnosis for one CaseExecution."""
+
+    __tablename__ = "diagnoses"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    case_execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("case_executions.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    reason_code: Mapped[str] = mapped_column(String(50), nullable=False)
+    owner: Mapped[str] = mapped_column(String(32), nullable=False)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    symptom: Mapped[str] = mapped_column(Text, nullable=False)
+    primary_cause: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    secondary_causes: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    evidence_event_ids: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    evidence_source_ids: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    recommendations: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    generation_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    generator_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    human_confirmed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "case_execution_id", name="uq_diagnoses_case_execution"
+        ),
+        CheckConstraint(
+            "reason_code IN ("
+            "'INVALID_GOLDEN_CASE','HARNESS_OR_TRANSPORT','EXTERNAL_DEPENDENCY',"
+            "'INPUT_OR_INTENT','RETRIEVAL_MISS','BAD_RANK_OR_CONTEXT',"
+            "'UNSUPPORTED_GENERATION','CITATION_MISMATCH','PLAN_ERROR','WRONG_TOOL',"
+            "'INVALID_ARGUMENT','TOOL_EXECUTION','APPROVAL_BYPASS','STATE_WRITE',"
+            "'MEMORY_SCOPE','RETRY_OR_LOOP','BUDGET_EXCEEDED','TRACE_GAP',"
+            "'JUDGE_UNCERTAIN')",
+            name="reason_code_allowed",
+        ),
+        CheckConstraint(
+            "owner IN ('TARGET_AGENT','TOOL','EXTERNAL_SERVICE','HARNESS','GOLDEN_CASE')",
+            name="owner_allowed",
+        ),
+        CheckConstraint(
+            "confidence IN ('high','medium','low')", name="confidence_allowed"
+        ),
+        CheckConstraint(
+            "severity IN ('CRITICAL','HIGH','MEDIUM','LOW')", name="severity_allowed"
+        ),
+        CheckConstraint(
+            "generation_method IN ("
+            "'RULE','HUMAN','RULE_WITH_LLM_SUMMARY','OUTCOME_FALLBACK')",
+            name="generation_method_allowed",
+        ),
+        CheckConstraint("char_length(trim(symptom)) > 0", name="symptom_nonempty"),
+        CheckConstraint(
+            "jsonb_typeof(primary_cause) = 'object' AND primary_cause <> '{}'::jsonb",
+            name="primary_cause_object",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(secondary_causes) = 'array'",
+            name="secondary_causes_array",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evidence_event_ids) = 'array'",
+            name="evidence_event_ids_array",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evidence_source_ids) = 'array'",
+            name="evidence_source_ids_array",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(recommendations) = 'array'", name="recommendations_array"
+        ),
+        CheckConstraint(
+            "generator_fingerprint IS NULL OR "
+            "generator_fingerprint ~ '^[0-9a-f]{64}$'",
+            name="generator_fingerprint_format",
+        ),
+        CheckConstraint(
+            "generation_method <> 'RULE_WITH_LLM_SUMMARY' "
+            "OR generator_fingerprint IS NOT NULL",
+            name="llm_summary_has_fingerprint",
+        ),
+        CheckConstraint(
+            "generation_method <> 'HUMAN' OR human_confirmed",
+            name="human_generation_confirmed",
+        ),
+        CheckConstraint(
+            "severity <> 'CRITICAL' OR ("
+            "(generation_method IN ('RULE','RULE_WITH_LLM_SUMMARY') "
+            "OR (generation_method = 'HUMAN' AND human_confirmed)) "
+            "AND (jsonb_array_length(evidence_event_ids) > 0 "
+            "OR jsonb_array_length(evidence_source_ids) > 0))",
+            name="critical_has_authoritative_evidence",
+        ),
+    )
+
+
+class Comparison(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Frozen baseline/candidate comparison, deduplicated by ordered Run pair."""
+
+    __tablename__ = "comparisons"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    baseline_run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    candidate_run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    comparison_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    strictly_comparable: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    baseline_frozen_hashes: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False
+    )
+    candidate_frozen_hashes: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False
+    )
+    comparability_reasons: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    paired_case_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    baseline_only_case_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    candidate_only_case_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    raw_pair_counts: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    categories: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    statistics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "baseline_run_id",
+            "candidate_run_id",
+            name="uq_comparisons_baseline_candidate",
+        ),
+        CheckConstraint(
+            "baseline_run_id <> candidate_run_id", name="distinct_runs"
+        ),
+        CheckConstraint(
+            "char_length(trim(comparison_version)) > 0",
+            name="comparison_version_nonempty",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(baseline_frozen_hashes) = 'object' "
+            "AND baseline_frozen_hashes <> '{}'::jsonb",
+            name="baseline_frozen_hashes_object",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(candidate_frozen_hashes) = 'object' "
+            "AND candidate_frozen_hashes <> '{}'::jsonb",
+            name="candidate_frozen_hashes_object",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(comparability_reasons) = 'array'",
+            name="comparability_reasons_array",
+        ),
+        CheckConstraint(
+            "(strictly_comparable AND jsonb_array_length(comparability_reasons) = 0) "
+            "OR (NOT strictly_comparable "
+            "AND jsonb_array_length(comparability_reasons) > 0)",
+            name="comparability_reasons_consistent",
+        ),
+        CheckConstraint(
+            "paired_case_count >= 0 AND baseline_only_case_count >= 0 "
+            "AND candidate_only_case_count >= 0",
+            name="case_counts_nonnegative",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(raw_pair_counts) = 'object'", name="raw_pair_counts_object"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(categories) = 'object'", name="categories_object"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(statistics) = 'object'", name="statistics_object"
+        ),
+    )
+
+
+class Report(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Append-only generated report and deterministic Gate decision snapshot."""
+
+    __tablename__ = "reports"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    comparison_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("comparisons.id", ondelete="RESTRICT"), index=True
+    )
+    decision: Mapped[str] = mapped_column(String(24), nullable=False)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    gate_reasons: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    scope: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    risk_summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    paired_changes: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    judge_calibration: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    methodology: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    limitations: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    artifact_hashes: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    json_artifact_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False
+    )
+    html_artifact_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False
+    )
+    csv_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="RESTRICT")
+    )
+    checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    report_version: Mapped[str] = mapped_column(String(40), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("run_id", name="uq_reports_run"),
+        CheckConstraint(
+            "decision IN ('GO','NO_GO','NEEDS_REVIEW')", name="decision_allowed"
+        ),
+        CheckConstraint(
+            "confidence IN ('HIGH','MEDIUM','LOW')", name="confidence_allowed"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(gate_reasons) = 'array'", name="gate_reasons_array"
+        ),
+        CheckConstraint(
+            "(decision = 'GO' AND jsonb_array_length(gate_reasons) = 0) "
+            "OR (decision <> 'GO' AND jsonb_array_length(gate_reasons) > 0)",
+            name="decision_reasons_consistent",
+        ),
+        CheckConstraint("jsonb_typeof(scope) = 'object'", name="scope_object"),
+        CheckConstraint("jsonb_typeof(metrics) = 'object'", name="metrics_object"),
+        CheckConstraint(
+            "jsonb_typeof(risk_summary) = 'object'", name="risk_summary_object"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(paired_changes) = 'object'", name="paired_changes_object"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(judge_calibration) = 'object'",
+            name="judge_calibration_object",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(methodology) = 'object'", name="methodology_object"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(limitations) = 'array'", name="limitations_array"
+        ),
+        CheckConstraint(
+            "jsonb_typeof(artifact_hashes) = 'object' "
+            "AND artifact_hashes <> '{}'::jsonb",
+            name="artifact_hashes_object",
+        ),
+        CheckConstraint("checksum ~ '^[0-9a-f]{64}$'", name="checksum_format"),
+        CheckConstraint(
+            "char_length(trim(report_version)) > 0", name="report_version_nonempty"
+        ),
+        CheckConstraint(
+            "json_artifact_id <> html_artifact_id "
+            "AND (csv_artifact_id IS NULL OR (csv_artifact_id <> json_artifact_id "
+            "AND csv_artifact_id <> html_artifact_id))",
+            name="artifact_ids_distinct",
+        ),
+    )
+
+
+class ReportShare(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Revocable report share; only a SHA-256 token digest is persisted."""
+
+    __tablename__ = "report_shares"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    report_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("reports.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    token_sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_request_id: Mapped[str | None] = mapped_column(String(200), index=True)
+    revoked_by: Mapped[str | None] = mapped_column(String(200))
+    revoke_reason: Mapped[str | None] = mapped_column(Text)
+    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    access_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    audit_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, default=dict
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "token_sha256 ~ '^[0-9a-f]{64}$'", name="token_sha256_format"
+        ),
+        CheckConstraint("expires_at > created_at", name="expiry_after_creation"),
+        CheckConstraint(
+            "(revoked_at IS NULL AND revoked_by IS NULL AND revoke_reason IS NULL) "
+            "OR (revoked_at IS NOT NULL AND revoked_at >= created_at "
+            "AND char_length(trim(revoked_by)) > 0 "
+            "AND char_length(trim(revoke_reason)) > 0)",
+            name="revocation_metadata_consistent",
+        ),
+        CheckConstraint(
+            "char_length(trim(created_by)) > 0", name="created_by_nonempty"
+        ),
+        CheckConstraint("access_count >= 0", name="access_count_nonnegative"),
+        CheckConstraint(
+            "jsonb_typeof(metadata) = 'object'", name="metadata_object"
+        ),
+        Index("ix_report_shares_expires_at", "expires_at"),
     )
 
 

@@ -440,6 +440,14 @@ def test_budget_exhaustion_skips_later_case_without_invocation(
                 )
             )
         )
+        checker_jobs = list(
+            session.scalars(
+                select(Job).where(
+                    Job.run_id == uuid.UUID(run["id"]),
+                    Job.kind == "run_checkers",
+                )
+            )
+        )
         assert first is not None and second is not None and evaluation_run is not None
         assert first.processing_state == "CAPTURED"
         assert first.usage["cost_units"] == 5
@@ -455,4 +463,9 @@ def test_budget_exhaustion_skips_later_case_without_invocation(
         }
         assert len(attempts) == 1
         assert attempts[0].case_execution_id == first_execution_id
+        assert len(checker_jobs) == 1
+        assert checker_jobs[0].state == "READY"
+        assert checker_jobs[0].payload_json["case_execution_id"] == str(
+            first_execution_id
+        )
     assert invocations == 1

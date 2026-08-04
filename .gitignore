@@ -10,7 +10,6 @@ htmlcov/
 dist/
 build/
 *.egg-info/
-artifacts/
+/artifacts/
 playwright-report/
 test-results/
-

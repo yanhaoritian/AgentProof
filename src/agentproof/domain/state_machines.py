@@ -16,6 +16,7 @@ from agentproof.domain.enums import (
     EvaluationRunState,
     GoldenSetState,
     JobState,
+    ReportShareState,
     RunFailureKind,
     SpecVersionState,
     TargetVersionState,
@@ -145,6 +146,13 @@ _JOB_TRANSITIONS: Mapping[JobState, frozenset[JobState]] = {
     JobState.RETRY_WAIT: frozenset({JobState.READY}),
     JobState.SUCCEEDED: frozenset(),
     JobState.DEAD: frozenset(),
+}
+
+_REPORT_SHARE_TRANSITIONS: Mapping[
+    ReportShareState, frozenset[ReportShareState]
+] = {
+    ReportShareState.ACTIVE: frozenset({ReportShareState.REVOKED}),
+    ReportShareState.REVOKED: frozenset(),
 }
 
 
@@ -472,3 +480,26 @@ def transition_job(
         is_current=False,
     )
     return _validated_edge("job", current, target, _JOB_TRANSITIONS)
+
+
+def transition_report_share(
+    current_state: ReportShareState | str,
+    target_state: ReportShareState | str,
+) -> ReportShareState:
+    """Validate the only mutable ReportShare lifecycle edge."""
+
+    current = _coerce_state(
+        current_state,
+        ReportShareState,
+        machine="report_share",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        ReportShareState,
+        machine="report_share",
+        other_state=current,
+        is_current=False,
+    )
+    return _validated_edge("report_share", current, target, _REPORT_SHARE_TRANSITIONS)

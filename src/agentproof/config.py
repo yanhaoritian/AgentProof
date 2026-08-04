@@ -1,8 +1,14 @@
 from functools import lru_cache
+from hmac import compare_digest
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+LOCAL_DEMO_SHARE_SIGNING_KEY = (
+    "agentproof-local-demo-share-signing-key-public-not-secret-v1"
+)
 
 
 class Settings(BaseSettings):
@@ -23,11 +29,15 @@ class Settings(BaseSettings):
 
     casegen_provider: str = "template"
     casegen_model: str = "gpt-5.6"
+    judge_provider: str = "template"
+    judge_model: str = "gpt-5.6"
     openai_api_key: SecretStr | None = None
+    share_signing_key: SecretStr = SecretStr(LOCAL_DEMO_SHARE_SIGNING_KEY)
 
     max_run_cases: int = Field(default=50, ge=1, le=50)
     max_run_concurrency: int = Field(default=5, ge=1, le=5)
     default_case_timeout_ms: int = Field(default=20_000, ge=1)
+    max_api_request_bytes: int = Field(default=67_108_864, ge=1)
     max_response_bytes: int = Field(default=2_097_152, ge=1)
     max_jsonl_bytes: int = Field(default=52_428_800, ge=1)
     run_budget_units: int = Field(default=200_000, ge=1)
@@ -38,9 +48,27 @@ class Settings(BaseSettings):
     content_retention_days: int = Field(default=30, ge=1)
     share_link_ttl_hours: int = Field(default=168, ge=1)
 
+    @model_validator(mode="after")
+    def validate_share_signing_key(self) -> "Settings":
+        raw_key = self.share_signing_key.get_secret_value()
+        if len(raw_key.encode("utf-8")) < 32:
+            raise ValueError("SHARE_SIGNING_KEY must contain at least 32 UTF-8 bytes")
+        if self.app_env.strip().lower() != "development" and compare_digest(
+            raw_key,
+            LOCAL_DEMO_SHARE_SIGNING_KEY,
+        ):
+            raise ValueError(
+                "the public local-demo SHARE_SIGNING_KEY is forbidden outside development"
+            )
+        return self
+
     @property
     def allowed_target_host_set(self) -> frozenset[str]:
-        return frozenset(item.strip().lower() for item in self.allowed_target_hosts.split(",") if item.strip())
+        return frozenset(
+            item.strip().lower()
+            for item in self.allowed_target_hosts.split(",")
+            if item.strip()
+        )
 
     @property
     def allowed_target_port_set(self) -> frozenset[int]:
