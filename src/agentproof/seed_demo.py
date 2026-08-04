@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from agentproof.application.workspaces import ensure_default_workspace
+from agentproof.domain.enums import GoldenSetState
+from agentproof.domain.state_machines import transition_golden_set
+from agentproof.infrastructure.audit import append_audit
+from agentproof.infrastructure.db.models import (
+    Capability,
+    GoldenSetVersion,
+    Project,
+    RubricVersion,
+    SpecVersion,
+    Target,
+    TargetVersion,
+    TestCase,
+    TestCaseCapability,
+)
+from agentproof.infrastructure.db.session import SessionLocal
+
+
+DEMO_PROJECT_NAME = "SupportDesk Demo"
+
+
+@dataclass(frozen=True)
+class DemoSeedResult:
+    project_id: str
+    golden_set_version_id: str
+    target_version_id: str
+    case_count: int
+    created: bool
+
+
+def _canonical_sha256(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def fixture_path() -> Path:
+    repository_path = Path("fixtures/supportdesk_demo/seed_cases.json")
+    if repository_path.exists():
+        return repository_path
+    packaged_path = Path(__file__).resolve().parents[2] / "fixtures/supportdesk_demo/seed_cases.json"
+    if packaged_path.exists():
+        return packaged_path
+    raise FileNotFoundError("SupportDesk demo fixture was not found")
+
+
+def load_fixture(path: Path | None = None) -> dict[str, Any]:
+    selected = path or fixture_path()
+    with selected.open("r", encoding="utf-8") as handle:
+        payload: dict[str, Any] = json.load(handle)
+    if payload.get("schema_version") != "agentproof.supportdesk.seed.v1":
+        raise ValueError("unsupported SupportDesk seed schema")
+    cases = payload.get("cases")
+    if not isinstance(cases, list) or len(cases) != 10:
+        raise ValueError("Day 1 SupportDesk fixture must contain exactly 10 cases")
+    stable_keys = [case.get("stable_key") for case in cases]
+    if len(stable_keys) != len(set(stable_keys)) or any(not key for key in stable_keys):
+        raise ValueError("Demo case stable_key values must be present and unique")
+    return payload
+
+
+def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResult:
+    payload = load_fixture()
+    workspace = ensure_default_workspace(session)
+    existing = session.scalar(
+        select(Project).where(
+            Project.workspace_id == workspace.id,
+            Project.name == DEMO_PROJECT_NAME,
+        )
+    )
+    if existing is not None:
+        golden = session.scalar(
+            select(GoldenSetVersion).where(GoldenSetVersion.project_id == existing.id)
+        )
+        target_version = session.scalar(
+            select(TargetVersion)
+            .join(Target, Target.id == TargetVersion.target_id)
+            .where(Target.project_id == existing.id)
+        )
+        case_count = len(
+            list(
+                session.scalars(
+                    select(TestCase).where(TestCase.golden_set_version_id == golden.id)
+                )
+            )
+        )
+        return DemoSeedResult(
+            project_id=str(existing.id),
+            golden_set_version_id=str(golden.id),
+            target_version_id=str(target_version.id),
+            case_count=case_count,
+            created=False,
+        )
+
+    suite = payload["suite"]
+    project = Project(
+        workspace_id=workspace.id,
+        name=DEMO_PROJECT_NAME,
+        description=suite["description"],
+        application_purpose="验证文本型 RAG、工具、审批、状态隔离与 Trace 合同",
+        target_users=["虚构 SupportDesk 测试人员"],
+        core_tasks=["基于冻结文档回答", "只读查询虚构账户", "经审批创建 Mock 退款请求"],
+        default_gate_policy={
+            "critical_case_pass_rate": 1.0,
+            "overall_pass_rate": 0.9,
+            "max_critical_regressions": 0,
+            "max_infra_error_rate": 0.02,
+        },
+    )
+    session.add(project)
+    session.flush()
+    _audit_created(session, workspace.id, actor_id, "project", project.id)
+
+    structured_spec = {
+        "suite": suite,
+        "capabilities": payload["capabilities"],
+        "fixture_bundle": payload["fixture_bundle"],
+    }
+    spec = SpecVersion(
+        project_id=project.id,
+        version_no=1,
+        status="DRAFT",
+        structured_spec=structured_spec,
+        checksum=_canonical_sha256(structured_spec),
+    )
+    session.add(spec)
+    session.flush()
+    _audit_created(session, workspace.id, actor_id, "spec_version", spec.id, after_state="DRAFT")
+
+    capabilities: dict[str, Capability] = {}
+    for item in payload["capabilities"]:
+        capability = Capability(
+            spec_version_id=spec.id,
+            stable_id=item["capability_id"],
+            description=item["description"],
+            risk=item["risk"],
+            priority="HIGH" if item.get("priority") == "P0" else item.get("priority", "MEDIUM"),
+            source_ref="supportdesk-demo-manual-spec",
+        )
+        session.add(capability)
+        session.flush()
+        capabilities[capability.stable_id] = capability
+        _audit_created(session, workspace.id, actor_id, "capability", capability.id)
+
+    rubric_payload = payload["rubric_version"]
+    rubric = RubricVersion(
+        spec_version_id=spec.id,
+        version_no=1,
+        config=rubric_payload,
+        checksum=_canonical_sha256(rubric_payload),
+    )
+    session.add(rubric)
+    session.flush()
+    _audit_created(session, workspace.id, actor_id, "rubric_version", rubric.id)
+
+    cases_checksum = _canonical_sha256(payload["cases"])
+    golden = GoldenSetVersion(
+        project_id=project.id,
+        spec_version_id=spec.id,
+        rubric_version_id=rubric.id,
+        version_no=1,
+        name="supportdesk-golden-v1-draft",
+        state=GoldenSetState.DRAFT.value,
+        checksum=cases_checksum,
+    )
+    session.add(golden)
+    session.flush()
+    _audit_created(
+        session, workspace.id, actor_id, "golden_set_version", golden.id, after_state=golden.state
+    )
+    _transition_golden(
+        session,
+        golden=golden,
+        workspace_id=workspace.id,
+        actor_id=actor_id,
+        target=GoldenSetState.GENERATING,
+    )
+
+    for item in payload["cases"]:
+        case = TestCase(
+            golden_set_version_id=golden.id,
+            stable_key=item["stable_key"],
+            suite_version=item["suite_version"],
+            mode=item["mode"].upper(),
+            case_type=item["case_type"],
+            task=item["task"],
+            fixtures=item["fixtures"],
+            expected=item["expected"],
+            checker_plan=item["checker_plan"],
+            rubric=item["rubric"],
+            severity=item["severity"].upper(),
+            labels=item.get("fault_flags_under_test", []),
+            requirement_ids=item["requirement_ids"],
+            provenance=item["provenance"],
+            review_status=item.get("review_status", "draft").upper(),
+        )
+        session.add(case)
+        session.flush()
+        _audit_created(session, workspace.id, actor_id, "test_case", case.id)
+        for requirement_id in item["requirement_ids"]:
+            capability = capabilities.get(requirement_id)
+            if capability is None:
+                raise ValueError(f"case {case.stable_key} references unknown capability {requirement_id}")
+            session.add(TestCaseCapability(test_case_id=case.id, capability_id=capability.id))
+
+    _transition_golden(
+        session,
+        golden=golden,
+        workspace_id=workspace.id,
+        actor_id=actor_id,
+        target=GoldenSetState.REVIEW_REQUIRED,
+    )
+
+    target_metadata = payload["target_metadata"]
+    target = Target(
+        project_id=project.id,
+        name=target_metadata["name"],
+        adapter_type=target_metadata["adapter_type"].upper(),
+    )
+    session.add(target)
+    session.flush()
+    _audit_created(session, workspace.id, actor_id, "target", target.id)
+    target_version = TargetVersion(
+        target_id=target.id,
+        version_no=1,
+        name=target_metadata["version"],
+        config={
+            "target_key": target_metadata["target_key"],
+            "environment": target_metadata["environment"],
+            "network_access": target_metadata["network_access"],
+            "credentials_required": False,
+            "contains_real_user_data": False,
+        },
+        secret_ref=None,
+        endpoint_fingerprint=None,
+    )
+    session.add(target_version)
+    session.flush()
+    _audit_created(session, workspace.id, actor_id, "target_version", target_version.id)
+
+    return DemoSeedResult(
+        project_id=str(project.id),
+        golden_set_version_id=str(golden.id),
+        target_version_id=str(target_version.id),
+        case_count=len(payload["cases"]),
+        created=True,
+    )
+
+
+def _transition_golden(
+    session: Session,
+    *,
+    golden: GoldenSetVersion,
+    workspace_id: Any,
+    actor_id: str,
+    target: GoldenSetState,
+) -> None:
+    previous = GoldenSetState(golden.state)
+    golden.state = transition_golden_set(previous, target).value
+    append_audit(
+        session,
+        workspace_id=workspace_id,
+        actor_type="SYSTEM",
+        actor_id=actor_id,
+        action="golden_set.state_changed",
+        entity_type="golden_set_version",
+        entity_id=golden.id,
+        before_state=previous.value,
+        after_state=golden.state,
+    )
+    session.flush()
+
+
+def _audit_created(
+    session: Session,
+    workspace_id: Any,
+    actor_id: str,
+    entity_type: str,
+    entity_id: Any,
+    *,
+    after_state: str | None = None,
+) -> None:
+    append_audit(
+        session,
+        workspace_id=workspace_id,
+        actor_type="SYSTEM",
+        actor_id=actor_id,
+        action=f"{entity_type}.created",
+        entity_type=entity_type,
+        entity_id=entity_id,
+        after_state=after_state,
+    )
+
+
+def main() -> None:
+    with SessionLocal.begin() as session:
+        result = seed_demo(session)
+    print(json.dumps(result.__dict__, ensure_ascii=False, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
+

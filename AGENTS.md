@@ -1,0 +1,11 @@
+- 开始工作前必须阅读 `SPEC.md` 和相关 ADR。
+- 不扩展 P0 范围，不提前实现 P1。
+- 领域状态只能通过 `state_machines.py` 迁移。
+- 版本化实体不可原位修改。
+- 不提交 Secret、真实用户数据或生产 Trace。
+- Target URL 必须通过统一 SSRF Validator。
+- Critical Gate 只能由确定性代码计算。
+- Judge 输出必须通过 Schema 并返回 Evidence IDs。
+- 每次数据库修改必须带 Alembic Migration。
+- 每个修复必须增加回归测试；最终交付更新 README 和评测报告。
+

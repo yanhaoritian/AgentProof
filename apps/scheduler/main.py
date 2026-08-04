@@ -1,0 +1,51 @@
+import asyncio
+import logging
+import signal
+import uuid
+
+from agentproof.config import get_settings
+from agentproof.infrastructure.db.session import SessionLocal
+from agentproof.infrastructure.jobs.postgres_queue import (
+    recover_expired_leases,
+    release_due_retries,
+)
+from agentproof.logging import configure_logging
+
+
+def scheduler_tick(scheduler_id: str) -> tuple[int, int]:
+    with SessionLocal.begin() as session:
+        expired = recover_expired_leases(session, scheduler_id=scheduler_id)
+        released = release_due_retries(session, scheduler_id=scheduler_id)
+    return expired, released
+
+
+async def run() -> None:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signal_name in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(signal_name, stop.set)
+
+    logger = logging.getLogger("agentproof.scheduler")
+    scheduler_id = f"scheduler-{uuid.uuid4()}"
+    logger.info("scheduler started")
+    while not stop.is_set():
+        try:
+            expired, released = await asyncio.to_thread(scheduler_tick, scheduler_id)
+            if expired or released:
+                logger.info("queue recovery tick expired=%d released=%d", expired, released)
+        except Exception:
+            logger.exception("queue recovery tick failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=2.0)
+        except TimeoutError:
+            pass
+    logger.info("scheduler stopped")
+
+
+def main() -> None:
+    configure_logging(get_settings().log_level)
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()

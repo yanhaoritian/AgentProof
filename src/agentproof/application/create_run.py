@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from agentproof.api.schemas.runs import RunCreate
+from agentproof.domain.enums import EvaluationRunState, GoldenSetState, JobState
+from agentproof.domain.state_machines import transition_run
+from agentproof.infrastructure.audit import append_audit
+from agentproof.infrastructure.db.models import (
+    EvaluationRun,
+    GoldenSetVersion,
+    Job,
+    Project,
+    SpecVersion,
+    Target,
+    TargetVersion,
+    TestCase,
+)
+from agentproof.infrastructure.idempotency import (
+    canonical_request_hash,
+    find_stored_response,
+    save_response,
+)
+
+
+class RunPreconditionError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class CreateRunResult:
+    response: dict[str, object]
+    replayed: bool
+
+
+def _sha256(value: object) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def create_run(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    command: RunCreate,
+    idempotency_key: str,
+    actor_id: str,
+    request_id: str | None,
+) -> CreateRunResult:
+    project = session.get(Project, project_id)
+    if project is None:
+        raise RunPreconditionError("project not found")
+
+    payload = command.model_dump(mode="json")
+    request_hash = canonical_request_hash(payload)
+    route_key = f"POST /v1/projects/{project_id}/runs"
+    stored = find_stored_response(
+        session,
+        workspace_id=project.workspace_id,
+        route_key=route_key,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+    )
+    if stored is not None:
+        return CreateRunResult(response=stored.body, replayed=True)
+
+    golden = session.scalar(
+        select(GoldenSetVersion)
+        .where(GoldenSetVersion.id == command.golden_set_version_id)
+        .with_for_update()
+    )
+    if golden is None or golden.project_id != project.id:
+        raise RunPreconditionError("golden set version does not belong to project")
+    if golden.state != GoldenSetState.APPROVED.value:
+        raise RunPreconditionError("only an APPROVED Golden Set can start a formal run")
+
+    target_version = session.get(TargetVersion, command.target_version_id)
+    target = session.get(Target, target_version.target_id) if target_version else None
+    if target_version is None or target is None or target.project_id != project.id:
+        raise RunPreconditionError("target version does not belong to project")
+    if command.mode == "DEMO" and target.adapter_type != "DEMO":
+        raise RunPreconditionError("DEMO mode requires a bundled Demo target")
+    if command.mode != "DEMO":
+        raise RunPreconditionError(f"{command.mode} execution is not implemented until Day 3")
+
+    baseline = None
+    if command.baseline_run_id is not None:
+        baseline = session.get(EvaluationRun, command.baseline_run_id)
+        if baseline is None or baseline.project_id != project.id:
+            raise RunPreconditionError("baseline run does not belong to project")
+
+    cases = list(
+        session.scalars(
+            select(TestCase)
+            .where(TestCase.golden_set_version_id == golden.id)
+            .order_by(TestCase.stable_key.asc())
+            .limit(command.limits.max_cases)
+        )
+    )
+    if not cases:
+        raise RunPreconditionError("approved Golden Set contains no test cases")
+
+    spec = session.get(SpecVersion, golden.spec_version_id)
+    limits = command.limits.model_dump(mode="json")
+    gate_policy = command.gate_policy.model_dump(mode="json")
+    frozen_snapshot = {
+        "golden_set_checksum": golden.checksum,
+        "spec_checksum": spec.checksum if spec else None,
+        "target_version_id": str(target_version.id),
+        "target_config_sha256": _sha256(target_version.config),
+        "selected_case_stable_keys": [case.stable_key for case in cases],
+        "stage_version": "execute_case-day1-v1",
+    }
+    run = EvaluationRun(
+        project_id=project.id,
+        golden_set_version_id=golden.id,
+        target_version_id=target_version.id,
+        baseline_run_id=baseline.id if baseline else None,
+        state=EvaluationRunState.CREATED.value,
+        mode=command.mode,
+        limits=limits,
+        gate_policy=gate_policy,
+        frozen_snapshot=frozen_snapshot,
+        summary={},
+    )
+    session.add(run)
+    session.flush()
+    append_audit(
+        session,
+        workspace_id=project.workspace_id,
+        actor_type="USER",
+        actor_id=actor_id,
+        action="run.created",
+        entity_type="evaluation_run",
+        entity_id=run.id,
+        after_state=run.state,
+        request_id=request_id,
+        details={
+            "golden_set_version_id": str(golden.id),
+            "target_version_id": str(target_version.id),
+            "selected_case_count": len(cases),
+        },
+    )
+
+    previous = EvaluationRunState(run.state)
+    run.state = transition_run(previous, EvaluationRunState.QUEUED).value
+    run.enqueued_at = datetime.now(UTC)
+    append_audit(
+        session,
+        workspace_id=project.workspace_id,
+        actor_type="USER",
+        actor_id=actor_id,
+        action="run.queued",
+        entity_type="evaluation_run",
+        entity_id=run.id,
+        before_state=previous.value,
+        after_state=run.state,
+        request_id=request_id,
+    )
+
+    jobs: list[Job] = []
+    for case in cases:
+        stage_version = "execute_case-day1-v1"
+        dedupe_key = hashlib.sha256(
+            f"{run.id}:{case.id}:execute_case:{stage_version}".encode("utf-8")
+        ).hexdigest()
+        job = Job(
+            workspace_id=project.workspace_id,
+            run_id=run.id,
+            kind="execute_case",
+            payload_json={
+                "run_id": str(run.id),
+                "test_case_id": str(case.id),
+                "stable_key": case.stable_key,
+                "stage_version": stage_version,
+            },
+            state=JobState.READY.value,
+            dedupe_key=dedupe_key,
+            priority=100,
+            attempt_count=0,
+            max_attempts=2,
+        )
+        session.add(job)
+        session.flush()
+        jobs.append(job)
+        append_audit(
+            session,
+            workspace_id=project.workspace_id,
+            actor_type="SYSTEM",
+            actor_id="run-dispatcher",
+            action="job.created",
+            entity_type="job",
+            entity_id=job.id,
+            after_state=job.state,
+            request_id=request_id,
+            details={"kind": job.kind, "run_id": str(run.id)},
+        )
+
+    session.flush()
+    response = {
+        "id": str(run.id),
+        "state": run.state,
+        "project_id": str(run.project_id),
+        "golden_set_version_id": str(run.golden_set_version_id),
+        "target_version_id": str(run.target_version_id),
+        "job_ids": [str(job.id) for job in jobs],
+        "created_at": run.created_at.isoformat(),
+    }
+    save_response(
+        session,
+        workspace_id=project.workspace_id,
+        route_key=route_key,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+        status_code=202,
+        body=response,
+    )
+    return CreateRunResult(response=response, replayed=False)
+

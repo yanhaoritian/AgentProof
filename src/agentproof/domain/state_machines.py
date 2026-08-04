@@ -1,0 +1,295 @@
+"""Explicit, side-effect-free state transitions for Day 1 entities.
+
+Application and persistence code must call these functions before issuing a
+conditional database update. The functions return the validated target state;
+they never mutate an entity themselves.
+"""
+
+from collections.abc import Mapping
+from enum import StrEnum
+from hmac import compare_digest
+from typing import TypeVar
+
+from agentproof.domain.enums import (
+    EvaluationRunState,
+    GoldenSetState,
+    JobState,
+    RunFailureKind,
+)
+from agentproof.domain.errors import InvalidStateTransition
+
+StateT = TypeVar("StateT", bound=StrEnum)
+
+
+_GOLDEN_SET_TRANSITIONS: Mapping[GoldenSetState, frozenset[GoldenSetState]] = {
+    GoldenSetState.DRAFT: frozenset({GoldenSetState.GENERATING}),
+    GoldenSetState.GENERATING: frozenset(
+        {GoldenSetState.REVIEW_REQUIRED, GoldenSetState.GENERATION_FAILED}
+    ),
+    GoldenSetState.GENERATION_FAILED: frozenset({GoldenSetState.DRAFT}),
+    GoldenSetState.REVIEW_REQUIRED: frozenset(
+        {
+            GoldenSetState.REVIEW_REQUIRED,
+            GoldenSetState.DRAFT,
+            GoldenSetState.APPROVED,
+        }
+    ),
+    GoldenSetState.APPROVED: frozenset({GoldenSetState.SUPERSEDED}),
+    GoldenSetState.SUPERSEDED: frozenset(),
+}
+
+_RUN_FORWARD_TRANSITIONS: Mapping[EvaluationRunState, frozenset[EvaluationRunState]] = {
+    EvaluationRunState.CREATED: frozenset(
+        {EvaluationRunState.QUEUED, EvaluationRunState.CANCELLED}
+    ),
+    EvaluationRunState.QUEUED: frozenset(
+        {EvaluationRunState.PREPARING, EvaluationRunState.CANCEL_REQUESTED}
+    ),
+    EvaluationRunState.PREPARING: frozenset(
+        {EvaluationRunState.RUNNING, EvaluationRunState.CANCEL_REQUESTED}
+    ),
+    EvaluationRunState.RUNNING: frozenset(
+        {EvaluationRunState.CHECKING, EvaluationRunState.CANCEL_REQUESTED}
+    ),
+    EvaluationRunState.CHECKING: frozenset(
+        {EvaluationRunState.JUDGING, EvaluationRunState.CANCEL_REQUESTED}
+    ),
+    EvaluationRunState.JUDGING: frozenset(
+        {EvaluationRunState.DIAGNOSING, EvaluationRunState.CANCEL_REQUESTED}
+    ),
+    EvaluationRunState.DIAGNOSING: frozenset(
+        {EvaluationRunState.COMPARING, EvaluationRunState.REPORTING}
+    ),
+    EvaluationRunState.COMPARING: frozenset({EvaluationRunState.REPORTING}),
+    EvaluationRunState.REPORTING: frozenset({EvaluationRunState.COMPLETED}),
+    EvaluationRunState.CANCEL_REQUESTED: frozenset({EvaluationRunState.CANCELLED}),
+    EvaluationRunState.COMPLETED: frozenset(),
+    EvaluationRunState.CANCELLED: frozenset(),
+    EvaluationRunState.FAILED: frozenset(),
+}
+
+_RUN_FAILURE_SOURCE_STATES = frozenset(
+    {
+        EvaluationRunState.QUEUED,
+        EvaluationRunState.PREPARING,
+        EvaluationRunState.RUNNING,
+        EvaluationRunState.CHECKING,
+        EvaluationRunState.JUDGING,
+        EvaluationRunState.DIAGNOSING,
+        EvaluationRunState.COMPARING,
+        EvaluationRunState.REPORTING,
+    }
+)
+
+_JOB_TRANSITIONS: Mapping[JobState, frozenset[JobState]] = {
+    JobState.READY: frozenset({JobState.LEASED}),
+    JobState.LEASED: frozenset(
+        {JobState.SUCCEEDED, JobState.RETRY_WAIT, JobState.DEAD}
+    ),
+    JobState.RETRY_WAIT: frozenset({JobState.READY}),
+    JobState.SUCCEEDED: frozenset(),
+    JobState.DEAD: frozenset(),
+}
+
+
+def _coerce_state(
+    state: StateT | str,
+    enum_type: type[StateT],
+    *,
+    machine: str,
+    other_state: object,
+    is_current: bool,
+) -> StateT:
+    try:
+        return state if isinstance(state, enum_type) else enum_type(state)
+    except (TypeError, ValueError) as exc:
+        current = state if is_current else other_state
+        target = other_state if is_current else state
+        raise InvalidStateTransition(
+            machine,
+            current,
+            target,
+            reason="unknown state value",
+        ) from exc
+
+
+def _validated_edge(
+    machine: str,
+    current: StateT,
+    target: StateT,
+    transitions: Mapping[StateT, frozenset[StateT]],
+) -> StateT:
+    if target not in transitions[current]:
+        raise InvalidStateTransition(machine, current, target)
+    return target
+
+
+def transition_golden_set(
+    current_state: GoldenSetState | str,
+    target_state: GoldenSetState | str,
+    *,
+    current_checksum: str | None = None,
+    submitted_checksum: str | None = None,
+) -> GoldenSetState:
+    """Validate a Golden Set transition, including checksum-bound approval.
+
+    Approval is deliberately impossible without both checksums. This prevents a
+    stale review from approving content that changed after it was displayed.
+    """
+
+    current = _coerce_state(
+        current_state,
+        GoldenSetState,
+        machine="golden_set",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        GoldenSetState,
+        machine="golden_set",
+        other_state=current,
+        is_current=False,
+    )
+    _validated_edge("golden_set", current, target, _GOLDEN_SET_TRANSITIONS)
+
+    if target is GoldenSetState.APPROVED:
+        if not current_checksum or not submitted_checksum:
+            raise InvalidStateTransition(
+                "golden_set",
+                current,
+                target,
+                reason="approval requires current and submitted checksums",
+            )
+        if not compare_digest(current_checksum, submitted_checksum):
+            raise InvalidStateTransition(
+                "golden_set",
+                current,
+                target,
+                reason="approval checksum does not match current content",
+            )
+
+    return target
+
+
+def transition_run(
+    current_state: EvaluationRunState | str,
+    target_state: EvaluationRunState | str,
+    *,
+    has_baseline: bool | None = None,
+    report_artifact_persisted: bool = False,
+    failure_kind: RunFailureKind | str | None = None,
+) -> EvaluationRunState:
+    """Validate an Evaluation Run transition and its contract guards.
+
+    Active orchestration states may enter ``FAILED`` only with an explicit
+    unrecoverable orchestration/data-contract category. Ordinary Case outcomes,
+    a merely created Run, and cooperative cancellation must never use that edge.
+    """
+
+    current = _coerce_state(
+        current_state,
+        EvaluationRunState,
+        machine="evaluation_run",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        EvaluationRunState,
+        machine="evaluation_run",
+        other_state=current,
+        is_current=False,
+    )
+
+    if target is EvaluationRunState.FAILED:
+        if current not in _RUN_FAILURE_SOURCE_STATES:
+            raise InvalidStateTransition(
+                "evaluation_run",
+                current,
+                target,
+                reason="FAILED is only available from active orchestration states",
+            )
+        if failure_kind is None:
+            raise InvalidStateTransition(
+                "evaluation_run",
+                current,
+                target,
+                reason="FAILED requires an unrecoverable failure_kind",
+            )
+        try:
+            RunFailureKind(failure_kind)
+        except (TypeError, ValueError) as exc:
+            raise InvalidStateTransition(
+                "evaluation_run",
+                current,
+                target,
+                reason="failure_kind must be ORCHESTRATION or DATA_CONTRACT",
+            ) from exc
+        return target
+
+    if failure_kind is not None:
+        raise InvalidStateTransition(
+            "evaluation_run",
+            current,
+            target,
+            reason="failure_kind is only valid when entering FAILED",
+        )
+
+    _validated_edge("evaluation_run", current, target, _RUN_FORWARD_TRANSITIONS)
+
+    if current is EvaluationRunState.DIAGNOSING:
+        if has_baseline is None:
+            raise InvalidStateTransition(
+                "evaluation_run",
+                current,
+                target,
+                reason="diagnosis exit requires the frozen baseline presence",
+            )
+        expected_target = (
+            EvaluationRunState.COMPARING if has_baseline else EvaluationRunState.REPORTING
+        )
+        if target is not expected_target:
+            raise InvalidStateTransition(
+                "evaluation_run",
+                current,
+                target,
+                reason="target conflicts with the frozen baseline presence",
+            )
+
+    if (
+        current is EvaluationRunState.REPORTING
+        and target is EvaluationRunState.COMPLETED
+        and not report_artifact_persisted
+    ):
+        raise InvalidStateTransition(
+            "evaluation_run",
+            current,
+            target,
+            reason="report artifact and SHA-256 must be persisted before completion",
+        )
+
+    return target
+
+
+def transition_job(
+    current_state: JobState | str,
+    target_state: JobState | str,
+) -> JobState:
+    """Validate a PostgreSQL lease-queue Job transition."""
+
+    current = _coerce_state(
+        current_state,
+        JobState,
+        machine="job",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        JobState,
+        machine="job",
+        other_state=current,
+        is_current=False,
+    )
+    return _validated_edge("job", current, target, _JOB_TRANSITIONS)

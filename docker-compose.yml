@@ -1,0 +1,101 @@
+name: agentproof
+
+x-app: &app
+  build:
+    context: .
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://agentproof:agentproof@postgres:5432/agentproof}
+    ARTIFACT_ROOT: ${ARTIFACT_ROOT:-/data/artifacts}
+    APP_ENV: ${APP_ENV:-development}
+  volumes:
+    - artifact-data:/data/artifacts
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16.9-alpine
+    environment:
+      POSTGRES_DB: agentproof
+      POSTGRES_USER: agentproof
+      POSTGRES_PASSWORD: agentproof
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentproof -d agentproof"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    restart: unless-stopped
+    networks: [data]
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks: [data]
+
+  api:
+    <<: *app
+    command: ["uvicorn", "apps.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [control, data]
+
+  worker-control:
+    <<: *app
+    command: ["python", "-m", "apps.worker.main", "--role", "control"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [data]
+
+  worker-runner:
+    <<: *app
+    command: ["python", "-m", "apps.worker.main", "--role", "runner"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [data, runner-egress]
+
+  scheduler:
+    <<: *app
+    command: ["python", "-m", "apps.scheduler.main"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [data]
+
+  gateway:
+    image: caddy:2.10.0-alpine
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+    restart: unless-stopped
+    networks: [control]
+
+volumes:
+  postgres-data:
+  artifact-data:
+
+networks:
+  control:
+  data:
+    internal: true
+  runner-egress:
+
