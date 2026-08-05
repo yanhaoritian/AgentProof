@@ -19,6 +19,29 @@ function Get-CleanHeadSha {
     return $headSha
 }
 
+function Assert-ComposeArtifactVolume {
+    $volumeLabelsJson = (
+        docker volume inspect `
+            --format '{{json .Labels}}' `
+            agentproof_artifact-data 2>$null |
+            Out-String
+    ).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($volumeLabelsJson)) {
+        throw "The trusted agentproof_artifact-data Compose volume is missing or has unexpected provenance. Start the local stack first."
+    }
+    try {
+        $volumeLabels = $volumeLabelsJson | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "The trusted agentproof_artifact-data Compose volume has unreadable provenance labels."
+    }
+    if (
+        $volumeLabels.'com.docker.compose.project' -ne "agentproof" -or
+        $volumeLabels.'com.docker.compose.volume' -ne "artifact-data"
+    ) {
+        throw "The trusted agentproof_artifact-data Compose volume is missing or has unexpected provenance. Start the local stack first."
+    }
+}
+
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath ".."))
 $composeArgs = @("-p", "agentproof", "-f", (Join-Path $repoRoot "docker-compose.yml"))
 $previousCodeSha = [Environment]::GetEnvironmentVariable("AGENTPROOF_CODE_SHA", "Process")
@@ -49,11 +72,22 @@ try {
     }
     $env:AGENTPROOF_IMAGE_DIGEST = $actualImageId
     $generationId = "self-test-$codeSha-$($actualImageId.Substring(7))"
+    Assert-ComposeArtifactVolume
 
-    docker compose @composeArgs run --rm --no-deps `
+    # The evaluator self-test is intentionally database- and network-independent.
+    # Running it through `docker compose run` can make Compose reconcile shared
+    # networks while the development stack is already live.  Execute the exact
+    # image directly instead, with only the immutable-evidence volume writable.
+    docker run --rm `
+        --network none `
+        --read-only `
+        --cap-drop ALL `
+        --security-opt no-new-privileges:true `
+        --tmpfs /tmp:rw,noexec,nosuid,size=16m `
+        --mount type=volume,src=agentproof_artifact-data,dst=/data/artifacts `
         -e "AGENTPROOF_CODE_SHA=$codeSha" `
         -e "AGENTPROOF_IMAGE_DIGEST=$actualImageId" `
-        api python -m agentproof.day7_self_test `
+        $actualImageId python -m agentproof.day7_self_test `
         --code-sha $codeSha `
         --image-digest $actualImageId `
         --generation-id $generationId `

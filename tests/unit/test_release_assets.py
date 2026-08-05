@@ -129,6 +129,19 @@ def test_revision_bound_evidence_entrypoints_reject_dirty_worktrees() -> None:
     assert "--generation-id $generationId" in self_test_script
     assert "--image-digest $actualImageId" in self_test_script
     assert "--output /data/artifacts/public/day7-demo/evaluator-self-test.json" not in self_test_script
+    assert "docker run --rm" in self_test_script
+    assert "--network none" in self_test_script
+    assert "--read-only" in self_test_script
+    assert "--cap-drop ALL" in self_test_script
+    assert "--security-opt no-new-privileges:true" in self_test_script
+    assert "--mount type=volume,src=agentproof_artifact-data,dst=/data/artifacts" in self_test_script
+    assert "com.docker.compose.project" in self_test_script
+    assert "com.docker.compose.volume" in self_test_script
+    assert "ConvertFrom-Json -ErrorAction Stop" in self_test_script
+    assert "volumeLabels.'com.docker.compose.project'" in self_test_script
+    assert "$actualImageId python -m agentproof.day7_self_test" in self_test_script
+    assert "$appImage python -m agentproof.day7_self_test" not in self_test_script
+    assert "docker compose @composeArgs run" not in self_test_script
 
     makefile = _read("Makefile")
     assert "git status --porcelain=v1 --untracked-files=all" in makefile
@@ -145,6 +158,11 @@ def test_revision_bound_evidence_entrypoints_reject_dirty_worktrees() -> None:
     assert "--generation-id $$generation_id" in makefile
     assert "--output-root /data/artifacts/public/day7-self-test" in makefile
     assert "--output /data/artifacts/public/day7-demo/evaluator-self-test.json" not in makefile
+    assert "docker run --rm --network none --read-only --cap-drop ALL" in makefile
+    assert "volume_identity" in makefile
+    assert "'agentproof|artifact-data'" in makefile
+    assert "$$image_id python -m agentproof.day7_self_test" in makefile
+    assert "$$app_image python -m agentproof.day7_self_test" not in makefile
 
 
 def test_compose_entrypoints_pin_project_and_files() -> None:

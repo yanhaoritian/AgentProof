@@ -52,7 +52,9 @@ self-test: ensure-clean ensure-compose-isolation
 	image_id=$$(docker image inspect --format '{{.Id}}' "$$app_image"); \
 	printf '%s\n' "$$image_id" | grep -Eq '^sha256:[0-9a-f]{64}$$'; \
 	generation_id=self-test-$$code_sha-$${image_id#sha256:}; \
-	AGENTPROOF_CODE_SHA=$$code_sha AGENTPROOF_IMAGE_DIGEST=$$image_id AGENTPROOF_APP_IMAGE=$$app_image $(AP_COMPOSE) run --rm --no-deps -e AGENTPROOF_CODE_SHA=$$code_sha -e AGENTPROOF_IMAGE_DIGEST=$$image_id api python -m agentproof.day7_self_test --code-sha $$code_sha --image-digest $$image_id --generation-id $$generation_id --output-root /data/artifacts/public/day7-self-test
+	volume_identity=$$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}' agentproof_artifact-data 2>/dev/null || true); \
+	test "$$volume_identity" = 'agentproof|artifact-data' || { printf '%s\n' 'The trusted agentproof_artifact-data Compose volume is missing or has unexpected provenance. Run make up first.' >&2; exit 1; }; \
+	docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,noexec,nosuid,size=16m --mount type=volume,src=agentproof_artifact-data,dst=/data/artifacts -e AGENTPROOF_CODE_SHA=$$code_sha -e AGENTPROOF_IMAGE_DIGEST=$$image_id $$image_id python -m agentproof.day7_self_test --code-sha $$code_sha --image-digest $$image_id --generation-id $$generation_id --output-root /data/artifacts/public/day7-self-test
 
 test-unit:
 	python -m pytest -q tests/unit
