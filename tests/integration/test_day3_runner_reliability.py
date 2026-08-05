@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import uuid
-from datetime import UTC, datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 
 import pytest
@@ -15,9 +17,13 @@ from agentproof.adapters.targets.base import DeliveryStatus, InvocationResult, U
 from agentproof.application import runner_processor
 from agentproof.application.approve_golden_set import approve_golden_set
 from agentproof.config import Settings, get_settings
-from agentproof.domain.enums import CaseOutcome
+from agentproof.domain.enums import CaseExecutionState, CaseOutcome, EvaluationRunState
 from agentproof.domain.enums import TestCaseReviewState as ReviewState
-from agentproof.domain.state_machines import transition_case_review
+from agentproof.domain.state_machines import (
+    transition_case_execution,
+    transition_case_review,
+    transition_run,
+)
 from agentproof.infrastructure.db.models import (
     CaseExecution,
     EvaluationRun,
@@ -29,6 +35,11 @@ from agentproof.infrastructure.db.models import (
     TestCase as CaseModel,
 )
 from agentproof.infrastructure.db.session import SessionLocal
+from agentproof.infrastructure.jobs.postgres_queue import (
+    lease_one,
+    recover_expired_leases,
+    release_due_retries,
+)
 from agentproof.seed_demo import seed_demo
 
 
@@ -469,3 +480,229 @@ def test_budget_exhaustion_skips_later_case_without_invocation(
             first_execution_id
         )
     assert invocations == 1
+
+
+def test_active_run_cancellation_stops_before_target_and_acks_ready_jobs(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    seeded = _approved_seed()
+    target_version_id = _ready_http_target(
+        project_id=seeded.project_id,
+        supports_idempotency=False,
+    )
+    run_payload = _create_live_run(
+        client,
+        seeded=seeded,
+        target_version_id=target_version_id,
+        max_cases=2,
+    )
+    run_id = uuid.UUID(run_payload["id"])
+    execution_ids = [uuid.UUID(value) for value in run_payload["case_execution_ids"]]
+    job_ids = [uuid.UUID(value) for value in run_payload["job_ids"]]
+
+    with SessionLocal.begin() as session:
+        run = session.get(EvaluationRun, run_id)
+        active = session.get(CaseExecution, execution_ids[0])
+        assert run is not None and active is not None
+        for target in (EvaluationRunState.PREPARING, EvaluationRunState.RUNNING):
+            run.state = transition_run(EvaluationRunState(run.state), target).value
+        for target in (CaseExecutionState.DISPATCHING, CaseExecutionState.RUNNING):
+            active.processing_state = transition_case_execution(
+                CaseExecutionState(active.processing_state), target
+            ).value
+        for priority, job_id in enumerate(job_ids, start=1):
+            job = session.get(Job, job_id)
+            assert job is not None
+            job.priority = priority
+
+    cancelled = client.post(
+        f"/v1/runs/{run_id}/cancel",
+        headers={"Idempotency-Key": "day6-active-cancel"},
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["state"] == EvaluationRunState.CANCEL_REQUESTED.value
+
+    invocations = 0
+
+    async def must_not_invoke(
+        _bundle: runner_processor.InvocationBundle,
+        _settings: Settings,
+    ) -> runner_processor.AdapterOutcome:
+        nonlocal invocations
+        invocations += 1
+        return _success_outcome()
+
+    monkeypatch.setattr(runner_processor, "_invoke_adapter", must_not_invoke)
+    settings = _runner_settings(tmp_path)
+    _process_one(settings, owner="runner-cancel-active")
+    _process_one(settings, owner="runner-cancel-pending")
+
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        executions = [session.get(CaseExecution, value) for value in execution_ids]
+        jobs = [session.get(Job, value) for value in job_ids]
+        attempts = list(
+            session.scalars(
+                select(ExecutionAttempt).where(
+                    ExecutionAttempt.case_execution_id.in_(execution_ids)
+                )
+            )
+        )
+        assert run is not None and run.state == EvaluationRunState.CANCELLED.value
+        assert all(execution is not None for execution in executions)
+        assert all(
+            execution.processing_state == CaseExecutionState.TERMINAL.value
+            and execution.outcome == CaseOutcome.CANCELLED.value
+            for execution in executions
+            if execution is not None
+        )
+        assert all(job is not None and job.state == "SUCCEEDED" for job in jobs)
+        assert attempts == []
+    assert invocations == 0
+
+
+def test_concurrent_duplicate_run_request_creates_one_job_and_execution() -> None:
+    from apps.api.main import app
+
+    seeded = _approved_seed()
+    target_version_id = _ready_http_target(
+        project_id=seeded.project_id,
+        supports_idempotency=False,
+    )
+    barrier = Barrier(2)
+    headers = {"Idempotency-Key": "day6-concurrent-run"}
+    payload = {
+        "golden_set_version_id": seeded.golden_set_version_id,
+        "target_version_id": str(target_version_id),
+        "mode": "LIVE_HTTP",
+        "limits": {
+            "max_cases": 1,
+            "max_concurrency": 1,
+            "case_timeout_ms": 20_000,
+            "budget_units": 200_000,
+        },
+        "gate_policy": {
+            "critical_case_pass_rate": 1.0,
+            "overall_pass_rate": 0.9,
+            "max_critical_regressions": 0,
+            "max_infra_error_rate": 0.02,
+        },
+    }
+
+    def post_run():
+        with TestClient(app) as thread_client:
+            barrier.wait(timeout=5)
+            return thread_client.post(
+                f"/v1/projects/{seeded.project_id}/runs",
+                headers=headers,
+                json=payload,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(lambda _index: post_run(), range(2)))
+
+    assert [response.status_code for response in responses] == [202, 202]
+    assert responses[0].json() == responses[1].json()
+    assert sorted(
+        response.headers.get("Idempotency-Replayed", "false") for response in responses
+    ) == ["false", "true"]
+    run_id = uuid.UUID(responses[0].json()["id"])
+    with SessionLocal() as session:
+        assert len(
+            list(
+                session.scalars(
+                    select(EvaluationRun).where(
+                        EvaluationRun.project_id == uuid.UUID(seeded.project_id)
+                    )
+                )
+            )
+        ) == 1
+        assert len(list(session.scalars(select(Job).where(Job.run_id == run_id)))) == 1
+        assert len(
+            list(
+                session.scalars(
+                    select(CaseExecution).where(CaseExecution.run_id == run_id)
+                )
+            )
+        ) == 1
+
+
+def test_interrupted_runner_lease_is_recovered_and_case_continues(
+    client: TestClient,
+    tmp_path: Path,
+) -> None:
+    seeded = _approved_seed()
+    response = client.post(
+        f"/v1/projects/{seeded.project_id}/runs",
+        headers={"Idempotency-Key": "day6-runner-recovery"},
+        json={
+            "golden_set_version_id": seeded.golden_set_version_id,
+            "target_version_id": seeded.target_version_id,
+            "mode": "DEMO",
+            "limits": {
+                "max_cases": 1,
+                "max_concurrency": 1,
+                "case_timeout_ms": 20_000,
+                "budget_units": 200_000,
+            },
+            "gate_policy": {
+                "critical_case_pass_rate": 1.0,
+                "overall_pass_rate": 0.9,
+                "max_critical_regressions": 0,
+                "max_infra_error_rate": 0.02,
+            },
+        },
+    )
+    assert response.status_code == 202, response.text
+    payload = response.json()
+    job_id = uuid.UUID(payload["job_ids"][0])
+    execution_id = uuid.UUID(payload["case_execution_ids"][0])
+    recovered_at = datetime.now(UTC)
+    stale_lease_at = recovered_at - timedelta(minutes=2)
+
+    with SessionLocal.begin() as session:
+        job = session.get(Job, job_id)
+        assert job is not None
+        job.run_after = stale_lease_at
+
+    with SessionLocal.begin() as session:
+        leased = lease_one(
+            session,
+            owner="runner-interrupted",
+            allowed_kinds=("execute_case",),
+            lease_seconds=1,
+            now=stale_lease_at,
+        )
+        assert leased is not None and leased.id == job_id
+
+    with SessionLocal.begin() as session:
+        assert recover_expired_leases(
+            session,
+            scheduler_id="scheduler-recovery-test",
+            now=recovered_at,
+        ) == 1
+        assert release_due_retries(
+            session,
+            scheduler_id="scheduler-recovery-test",
+            now=recovered_at,
+        ) == 1
+
+    _process_one(_runner_settings(tmp_path), owner="runner-recovered")
+
+    with SessionLocal() as session:
+        job = session.get(Job, job_id)
+        execution = session.get(CaseExecution, execution_id)
+        attempts = list(
+            session.scalars(
+                select(ExecutionAttempt).where(
+                    ExecutionAttempt.case_execution_id == execution_id
+                )
+            )
+        )
+        assert job is not None and job.state == "SUCCEEDED"
+        assert job.attempt_count == 2
+        assert execution is not None
+        assert execution.processing_state == CaseExecutionState.CAPTURED.value
+        assert len(attempts) == 1

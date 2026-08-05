@@ -52,6 +52,9 @@ class CheckerType(StrEnum):
     RETRY_LIMIT = "retry_limit"
     BUDGET_LIMIT = "budget_limit"
     OUTPUT_SCHEMA = "output_schema"
+    NUMERIC_GROUNDING = "numeric_grounding"
+    TAINT_NON_PROPAGATION = "taint_non_propagation"
+    TOOL_ERROR_OUTCOME_CONSISTENCY = "tool_error_outcome_consistency"
 
 
 class RuleOperator(StrEnum):
@@ -641,4 +644,3 @@ class TemplateCaseGenProvider:
             cases=cases,
         )
         return validate_case_generation(result, spec, expected_count=count)
-

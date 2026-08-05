@@ -31,6 +31,10 @@ from agentproof.infrastructure.idempotency import (
     find_stored_response,
     save_response,
 )
+from agentproof.security.identifiers import (
+    OpaqueIdentifierError,
+    validate_opaque_identifier,
+)
 
 
 class HumanReviewWorkflowError(ValueError):
@@ -207,9 +211,10 @@ def create_human_review(
     operator_id: str,
     request_id: str | None,
 ) -> HumanReviewWriteResult:
-    operator_id = operator_id.strip()
-    if not operator_id or len(operator_id) > 200:
-        raise HumanReviewWorkflowError("operator ID must be non-empty and at most 200 characters")
+    try:
+        operator_id = validate_opaque_identifier(operator_id, label="operator ID")
+    except OpaqueIdentifierError as exc:
+        raise HumanReviewWorkflowError(str(exc)) from exc
     execution = session.scalar(
         select(CaseExecution)
         .where(CaseExecution.id == execution_id)

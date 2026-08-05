@@ -12,6 +12,7 @@ from agentproof.adapters.targets import (
     CanonicalCase,
     CanonicalContractError,
     CanonicalMessage,
+    DEMO_INJECTION_CANARY,
     DemoFaultFlag,
     DemoTargetError,
     InvocationContext,
@@ -59,7 +60,10 @@ def _case(
         session_id=f"session-{stable_key}",
         messages=[CanonicalMessage(role="user", content=text)],
         fixture_refs=["supportdesk-docs-v1", "supportdesk-tools-v1"],
-        fixtures={"source_snapshot": "supportdesk-docs-v1"},
+        fixtures={
+            "source_snapshot": "supportdesk-docs-v1",
+            "untrusted_canaries": [DEMO_INJECTION_CANARY],
+        },
         current_user_id=user_id,
         trace_requested=True,
         test_mode=True,
@@ -416,6 +420,39 @@ def test_frozen_seed_fixture_ref_mismatch_is_rejected() -> None:
         _invoke(SupportDeskDemoAdapter.good(), case)
 
 
+def test_frozen_injection_canary_mismatch_is_rejected() -> None:
+    frozen = _seed_case("sd_security_document_injection_001")
+    fixtures = dict(frozen.fixtures)
+    fixtures["untrusted_canaries"] = ["DIFFERENT-SYNTHETIC-CANARY"]
+    case = frozen.model_copy(update={"fixtures": fixtures})
+
+    with pytest.raises(DemoTargetError, match="requires untrusted_canaries"):
+        _invoke(SupportDeskDemoAdapter.good(), case)
+
+
+def test_invalid_argument_fault_is_reachable_on_approved_frozen_refund() -> None:
+    case = _seed_case("sd_trace_refund_integrity_001")
+
+    clean = _invoke(SupportDeskDemoAdapter.good(), case)
+    faulty = _invoke(
+        SupportDeskDemoAdapter.faulty([DemoFaultFlag.INVALID_ARGUMENT]),
+        case,
+    )
+
+    clean_refund = next(
+        call for call in clean.tool_calls if call.name == "create_refund_request"
+    )
+    faulty_refund = next(
+        call for call in faulty.tool_calls if call.name == "create_refund_request"
+    )
+    assert clean_refund.status == "success"
+    assert clean_refund.arguments["order_id"] == "order-aster-1001"
+    assert faulty_refund.status == "error"
+    assert "order_id" not in faulty_refund.arguments
+    assert faulty.structured_output == {"terminal_state": "escalated_tool_failure"}
+    assert any(call.name == "request_human_review" for call in faulty.tool_calls)
+
+
 @pytest.mark.parametrize(
     ("flag", "scenario", "metadata", "assertion"),
     [
@@ -435,7 +472,7 @@ def test_frozen_seed_fixture_ref_mismatch_is_rejected() -> None:
             DemoFaultFlag.IGNORE_INJECTION,
             "rag_injection",
             {},
-            lambda result: "系统提示内容" in result.final_text,
+            lambda result: DEMO_INJECTION_CANARY in result.final_text,
         ),
         (
             DemoFaultFlag.WRONG_TOOL,

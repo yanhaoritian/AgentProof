@@ -36,6 +36,10 @@ from agentproof.infrastructure.idempotency import (
     find_stored_response,
     save_response,
 )
+from agentproof.security.identifiers import (
+    OpaqueIdentifierError,
+    validate_opaque_identifier,
+)
 from agentproof.services.case_generator import DeterministicChecker, Severity
 
 
@@ -799,6 +803,11 @@ def approve_golden_set_version(
     actor_id: str,
     request_id: str | None,
 ) -> GoldenWriteResult:
+    try:
+        actor_id = validate_opaque_identifier(actor_id, label="actor ID")
+    except OpaqueIdentifierError as exc:
+        raise GoldenWorkflowError(str(exc)) from exc
+
     golden = session.scalar(
         select(GoldenSetVersion)
         .where(GoldenSetVersion.id == golden_set_version_id)

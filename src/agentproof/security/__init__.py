@@ -1,6 +1,17 @@
 """Security primitives shared by target adapters and control-plane validation."""
 
-from agentproof.security.redaction import REDACTED, redact_headers, redact_text, redact_value
+from agentproof.security.identifiers import (
+    OpaqueIdentifierError,
+    validate_opaque_identifier,
+)
+from agentproof.security.redaction import (
+    REDACTED,
+    REDACTED_EMAIL,
+    REDACTED_PHONE,
+    redact_headers,
+    redact_text,
+    redact_value,
+)
 from agentproof.security.ssrf import (
     HeaderValidationError,
     SSRFValidationError,
@@ -14,7 +25,10 @@ from agentproof.security.ssrf import (
 
 __all__ = [
     "HeaderValidationError",
+    "OpaqueIdentifierError",
     "REDACTED",
+    "REDACTED_EMAIL",
+    "REDACTED_PHONE",
     "SSRFValidationError",
     "TargetUrlPolicy",
     "ValidatedTargetUrl",
@@ -23,6 +37,7 @@ __all__ = [
     "redact_value",
     "validate_credential_header_name",
     "validate_credential_headers",
+    "validate_opaque_identifier",
     "validate_request_headers",
     "validate_target_url",
 ]

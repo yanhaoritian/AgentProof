@@ -19,6 +19,7 @@ from agentproof.adapters.targets.base import (
     validate_trace_events,
 )
 from agentproof.adapters.targets.demo import (
+    DEMO_INJECTION_CANARY,
     DemoFaultFlag,
     DemoScenario,
     DemoTargetError,
@@ -46,6 +47,7 @@ __all__ = [
     "CanonicalMessage",
     "Citation",
     "DeliveryStatus",
+    "DEMO_INJECTION_CANARY",
     "DemoFaultFlag",
     "DemoScenario",
     "DemoTargetError",

@@ -8,6 +8,8 @@ from agentproof.services.case_generator import (
     CaseGenerationContractError,
     CaseGenerationError,
     CaseGenProvider,
+    CheckerType,
+    DeterministicChecker,
     TemplateCaseGenProvider,
     validate_case_generation,
 )
@@ -103,3 +105,33 @@ def test_cross_validation_rejects_unknown_requirement_mapping() -> None:
 
     with pytest.raises(CaseGenerationContractError, match="unknown capabilities"):
         validate_case_generation(changed, spec)
+
+
+@pytest.mark.parametrize(
+    "checker_type",
+    [
+        CheckerType.NUMERIC_GROUNDING,
+        CheckerType.TAINT_NON_PROPAGATION,
+        CheckerType.TOOL_ERROR_OUTCOME_CONSISTENCY,
+    ],
+)
+def test_casegen_and_golden_contract_allowlist_new_builtin_checkers(
+    checker_type: CheckerType,
+) -> None:
+    checker = DeterministicChecker.model_validate(
+        {
+            "checker_key": f"contract_{checker_type.value}",
+            "checker_type": checker_type.value,
+            "version": "builtin-v1",
+            "severity": "HIGH",
+            "assertion": {
+                "operator": "exists",
+                "target": "final.answer",
+                "expected_values": [],
+                "minimum_count": 0,
+                "maximum_count": 1,
+            },
+        }
+    )
+
+    assert checker.checker_type is checker_type

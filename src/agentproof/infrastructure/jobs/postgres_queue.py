@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import uuid
-from datetime import UTC, datetime, timedelta
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Iterable
 
 from sqlalchemy import Select, select
@@ -12,6 +13,11 @@ from agentproof.domain.enums import JobState
 from agentproof.domain.state_machines import transition_job
 from agentproof.infrastructure.audit import append_audit
 from agentproof.infrastructure.db.models import Job
+from agentproof.security.identifiers import (
+    OpaqueIdentifierError,
+    validate_opaque_identifier,
+)
+from agentproof.security.redaction import redact_text, redact_value
 
 
 class JobLeaseLostError(RuntimeError):
@@ -22,6 +28,22 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _redact_error_detail(value: str) -> str:
+    text = str(value)
+    try:
+        decoded = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return redact_text(text)
+    if not isinstance(decoded, (dict, list)):
+        return redact_text(text)
+    return json.dumps(
+        redact_value(decoded),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def lease_one(
     session: Session,
     *,
@@ -30,6 +52,12 @@ def lease_one(
     lease_seconds: int = 90,
     now: datetime | None = None,
 ) -> Job | None:
+    try:
+        owner = validate_opaque_identifier(owner, label="lease owner")
+    except OpaqueIdentifierError as exc:
+        raise ValueError(str(exc)) from exc
+    if lease_seconds <= 0:
+        raise ValueError("lease_seconds must be positive")
     kinds = tuple(allowed_kinds)
     if not kinds:
         return None
@@ -80,9 +108,14 @@ def heartbeat(
     now: datetime | None = None,
 ) -> Job:
     timestamp = now or _now()
-    job = session.scalar(select(Job).where(Job.id == job_id).with_for_update())
-    if job is None or job.state != JobState.LEASED.value or job.lease_owner != owner:
-        raise JobLeaseLostError(f"worker {owner!r} does not own active lease for {job_id}")
+    if lease_seconds <= 0:
+        raise ValueError("lease_seconds must be positive")
+    job = _owned_leased_job(
+        session,
+        job_id=job_id,
+        owner=owner,
+        now=timestamp,
+    )
     job.heartbeat_at = timestamp
     job.lease_until = timestamp + timedelta(seconds=lease_seconds)
     append_audit(
@@ -101,8 +134,14 @@ def heartbeat(
     return job
 
 
-def mark_succeeded(session: Session, *, job_id: uuid.UUID, owner: str) -> Job:
-    job = _owned_leased_job(session, job_id=job_id, owner=owner)
+def mark_succeeded(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    owner: str,
+    now: datetime | None = None,
+) -> Job:
+    job = _owned_leased_job(session, job_id=job_id, owner=owner, now=now)
     previous = JobState(job.state)
     job.state = transition_job(previous, JobState.SUCCEEDED).value
     _clear_lease(job)
@@ -129,15 +168,22 @@ def mark_failed(
     error_code: str,
     error_detail: str,
     retry_delay_seconds: int = 5,
+    now: datetime | None = None,
 ) -> Job:
-    job = _owned_leased_job(session, job_id=job_id, owner=owner)
+    timestamp = now or _now()
+    job = _owned_leased_job(
+        session,
+        job_id=job_id,
+        owner=owner,
+        now=timestamp,
+    )
     previous = JobState(job.state)
     terminal = job.attempt_count >= job.max_attempts
     target = JobState.DEAD if terminal else JobState.RETRY_WAIT
     job.state = transition_job(previous, target).value
-    job.last_error_code = error_code[:100]
-    job.last_error_detail = error_detail[:4_000]
-    job.run_after = _now() + timedelta(seconds=max(retry_delay_seconds, 0))
+    job.last_error_code = redact_text(str(error_code))[:100]
+    job.last_error_detail = _redact_error_detail(error_detail)[:4_000]
+    job.run_after = timestamp + timedelta(seconds=max(retry_delay_seconds, 0))
     _clear_lease(job)
     append_audit(
         session,
@@ -167,7 +213,7 @@ def recover_expired_leases(
     jobs = list(
         session.scalars(
             select(Job)
-            .where(Job.state == JobState.LEASED.value, Job.lease_until < timestamp)
+            .where(Job.state == JobState.LEASED.value, Job.lease_until <= timestamp)
             .order_by(Job.lease_until.asc())
             .with_for_update(skip_locked=True)
             .limit(limit)
@@ -230,10 +276,23 @@ def release_due_retries(
     return len(jobs)
 
 
-def _owned_leased_job(session: Session, *, job_id: uuid.UUID, owner: str) -> Job:
+def _owned_leased_job(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    owner: str,
+    now: datetime | None = None,
+) -> Job:
+    timestamp = now or _now()
     job = session.scalar(select(Job).where(Job.id == job_id).with_for_update())
-    if job is None or job.state != JobState.LEASED.value or job.lease_owner != owner:
-        raise JobLeaseLostError(f"worker {owner!r} does not own active lease for {job_id}")
+    if (
+        job is None
+        or job.state != JobState.LEASED.value
+        or job.lease_owner != owner
+        or job.lease_until is None
+        or job.lease_until <= timestamp
+    ):
+        raise JobLeaseLostError(f"worker does not own active lease for job {job_id}")
     return job
 
 

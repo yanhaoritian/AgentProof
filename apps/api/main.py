@@ -5,7 +5,9 @@ from fastapi.exceptions import RequestValidationError
 
 from fastapi.staticfiles import StaticFiles
 
+from agentproof.api.payload_limit import RequestBodyLimitMiddleware
 from agentproof.api.routes import (
+    calibration,
     golden_sets,
     health,
     evaluations,
@@ -18,6 +20,7 @@ from agentproof.api.routes import (
     ui,
     ui_day3,
 )
+from agentproof.config import get_settings
 from agentproof.api.security import (
     ShareCapabilityAccessLogMiddleware,
     redacted_validation_error_handler,
@@ -31,11 +34,16 @@ def create_app() -> FastAPI:
         description="Control plane for AI application acceptance and regression evaluation.",
     )
     application.add_middleware(ShareCapabilityAccessLogMiddleware)
+    application.add_middleware(
+        RequestBodyLimitMiddleware,
+        max_bytes=get_settings().max_api_request_bytes,
+    )
     application.add_exception_handler(
         RequestValidationError,
         redacted_validation_error_handler,
     )
     application.include_router(health.router)
+    application.include_router(calibration.router)
     application.include_router(evaluations.router)
     application.include_router(projects.router)
     application.include_router(reports.router)

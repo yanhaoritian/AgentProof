@@ -30,6 +30,12 @@ _HOST_BLOCKLIST = frozenset(
         "metadata.azure.internal",
     }
 )
+_METADATA_HOST_SUFFIXES = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.azure.internal",
+    }
+)
 _METADATA_ADDRESSES = frozenset(
     {
         ipaddress.ip_address("169.254.169.254"),
@@ -262,7 +268,9 @@ async def validate_target_url(
         raise SSRFValidationError("fragment_forbidden", "Target URL cannot contain a fragment")
 
     host = _normalize_host(parsed.hostname)
-    if host in _HOST_BLOCKLIST:
+    if host in _HOST_BLOCKLIST or any(
+        host.endswith(f".{suffix}") for suffix in _METADATA_HOST_SUFFIXES
+    ):
         raise SSRFValidationError("metadata_host", "Target host is a metadata service")
     if host not in policy.allowed_hosts:
         raise SSRFValidationError("host_not_allowed", "Target host is not allowlisted")

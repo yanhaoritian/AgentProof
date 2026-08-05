@@ -15,6 +15,11 @@ from agentproof.adapters.judges import (
     build_judge_runtime,
 )
 from agentproof.api.schemas.runs import RunCreate
+from agentproof.application.judge_calibration import (
+    JudgeCalibrationError,
+    disabled_project_calibration_snapshot,
+    load_project_calibration_snapshot,
+)
 from agentproof.application.run_events import append_run_event
 from agentproof.config import get_settings
 from agentproof.domain.enums import (
@@ -139,7 +144,14 @@ def create_run(
     if command.enable_judge:
         try:
             judge_runtime = build_judge_runtime(settings)
+            calibration = load_project_calibration_snapshot(
+                session,
+                project_id=project.id,
+                evaluator_fingerprint=judge_runtime.provider.evaluator_fingerprint,
+            )
         except JudgeConfigurationError as exc:
+            raise RunPreconditionError(str(exc)) from exc
+        except JudgeCalibrationError as exc:
             raise RunPreconditionError(str(exc)) from exc
         judge_snapshot = {
             "enabled": True,
@@ -148,8 +160,10 @@ def create_run(
             "prompt_version": JUDGE_PROMPT_VERSION,
             "prompt_sha256": judge_runtime.provider.prompt_sha256,
             "evaluator_fingerprint": judge_runtime.provider.evaluator_fingerprint,
+            "calibration": calibration.model_dump(mode="json"),
         }
     else:
+        calibration = disabled_project_calibration_snapshot(project.id)
         judge_snapshot = {
             "enabled": False,
             "provider": None,
@@ -157,6 +171,7 @@ def create_run(
             "prompt_version": None,
             "prompt_sha256": None,
             "evaluator_fingerprint": None,
+            "calibration": calibration.model_dump(mode="json"),
         }
     limits = command.limits.model_dump(mode="json")
     gate_policy = command.gate_policy.model_dump(mode="json")
@@ -233,6 +248,8 @@ def create_run(
             "golden_set_version_id": str(golden.id),
             "target_version_id": str(target_version.id),
             "selected_case_count": len(cases),
+            "judge_calibration_status": calibration.metrics.status.value,
+            "judge_calibration_sha256": calibration.calibration_sha256,
         },
     )
 

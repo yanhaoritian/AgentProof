@@ -19,6 +19,10 @@ from agentproof.infrastructure.db.models import (
     TestCase,
     TestCaseCapability,
 )
+from agentproof.security.identifiers import (
+    OpaqueIdentifierError,
+    validate_opaque_identifier,
+)
 
 
 class GoldenSetApprovalError(ValueError):
@@ -33,6 +37,11 @@ def approve_golden_set(
     actor_id: str,
     request_id: str | None = None,
 ) -> GoldenSetVersion:
+    try:
+        actor_id = validate_opaque_identifier(actor_id, label="actor ID")
+    except OpaqueIdentifierError as exc:
+        raise GoldenSetApprovalError(str(exc)) from exc
+
     golden = session.scalar(
         select(GoldenSetVersion)
         .where(GoldenSetVersion.id == golden_set_version_id)

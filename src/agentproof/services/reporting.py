@@ -104,7 +104,12 @@ class ReportPairedChanges(_FrozenModel):
 
 
 class JudgeCalibration(_FrozenModel):
-    status: str = Field(pattern=r"^(MEASURED|INSUFFICIENT_SAMPLE|NOT_MEASURED)$")
+    status: str = Field(
+        pattern=(
+            r"^(MEASURED|INSUFFICIENT_SAMPLE|NOT_MEASURED|INSUFFICIENT|"
+            r"DISABLED|NEEDS_REVIEW|SUFFICIENT)$"
+        )
+    )
     labelled_cases: int = Field(default=0, ge=0)
     agreement: ReportRate | None = None
     reliability_sufficient: bool = False
@@ -112,11 +117,15 @@ class JudgeCalibration(_FrozenModel):
 
     @model_validator(mode="after")
     def measured_status_has_rate(self) -> Self:
+        if self.labelled_cases > 0 and self.agreement is None:
+            raise ValueError("labelled Judge calibration requires an agreement rate")
         if self.status == "MEASURED" and self.agreement is None:
             raise ValueError("measured Judge calibration requires an agreement rate")
         if self.agreement is not None and self.agreement.denominator != self.labelled_cases:
             raise ValueError("Judge agreement denominator must equal labelled_cases")
-        if self.status != "MEASURED" and self.reliability_sufficient:
+        if self.status == "NOT_MEASURED" and self.labelled_cases:
+            raise ValueError("unmeasured Judge calibration cannot contain labelled cases")
+        if self.status not in {"MEASURED", "SUFFICIENT"} and self.reliability_sufficient:
             raise ValueError("unmeasured Judge reliability cannot be sufficient")
         return self
 

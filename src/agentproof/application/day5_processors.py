@@ -19,7 +19,14 @@ from typing import Any
 
 from sqlalchemy import func, select
 
+from agentproof.api.schemas.calibration import JudgeCalibrationSnapshot
 from agentproof.application.artifacts import register_artifact
+from agentproof.application.judge_calibration import (
+    FrozenCalibrationError,
+    disabled_project_calibration_snapshot,
+    legacy_unmeasured_project_calibration_snapshot,
+    validate_frozen_calibration,
+)
 from agentproof.application.run_events import append_run_event
 from agentproof.config import Settings
 from agentproof.domain.checksums import canonical_sha256
@@ -887,6 +894,40 @@ def _gate_case_facts(session: Any, run: EvaluationRun) -> tuple[GateCaseFact, ..
     return tuple(facts)
 
 
+def _frozen_judge_calibration(run: EvaluationRun) -> JudgeCalibrationSnapshot:
+    judge = dict(run.frozen_snapshot).get("judge")
+    if not isinstance(judge, Mapping):
+        return disabled_project_calibration_snapshot(run.project_id)
+    calibration = judge.get("calibration")
+    if not isinstance(calibration, Mapping):
+        enabled = judge.get("enabled")
+        fingerprint = judge.get("evaluator_fingerprint")
+        if (
+            enabled is True
+            and isinstance(fingerprint, str)
+            and len(fingerprint) == 64
+            and all(character in "0123456789abcdef" for character in fingerprint)
+        ):
+            return legacy_unmeasured_project_calibration_snapshot(
+                run.project_id,
+                evaluator_fingerprint=fingerprint,
+            )
+        return disabled_project_calibration_snapshot(run.project_id)
+    try:
+        parsed = validate_frozen_calibration(calibration)
+    except FrozenCalibrationError as exc:
+        raise Day5ContractError(str(exc)) from exc
+    enabled = judge.get("enabled")
+    if not isinstance(enabled, bool) or parsed.judge_enabled is not enabled:
+        raise Day5ContractError("frozen Judge and calibration enabled states differ")
+    fingerprint = judge.get("evaluator_fingerprint")
+    if parsed.evaluator_fingerprint != fingerprint:
+        raise Day5ContractError("frozen Judge and calibration fingerprints differ")
+    if parsed.scope_type != "PROJECT" or parsed.scope_id != run.project_id:
+        raise Day5ContractError("frozen Judge calibration belongs to another Project")
+    return parsed
+
+
 def _process_aggregate(*, job_id: uuid.UUID, owner: str) -> None:
     with SessionLocal.begin() as session:
         job = _owned_job(session, job_id=job_id, owner=owner)
@@ -905,14 +946,14 @@ def _process_aggregate(*, job_id: uuid.UUID, owner: str) -> None:
         if comparison is not None and strict:
             value = dict(comparison.categories).get("strict_critical_regressions")
             critical_regressions = int(value or 0)
-        # No independent 40-label calibration has been measured in this Run.
-        # This fact is deliberately conservative and forces NEEDS_REVIEW unless
-        # a deterministic NO_GO reason is already present.
+        calibration = _frozen_judge_calibration(run)
         aggregation = aggregate_gate(
             GateAggregationInput(
                 cases=_gate_case_facts(session, run),
                 policy=GatePolicy.model_validate(run.gate_policy),
-                judge_reliability_sufficient=False,
+                judge_reliability_sufficient=(
+                    calibration.metrics.reliability_sufficient
+                ),
                 critical_regressions=critical_regressions,
                 comparison_strictly_comparable=strict,
             )
@@ -920,11 +961,7 @@ def _process_aggregate(*, job_id: uuid.UUID, owner: str) -> None:
         run.summary = {
             **dict(run.summary),
             "day5_aggregation": aggregation.model_dump(mode="json"),
-            "judge_calibration": {
-                "status": "NOT_MEASURED",
-                "labelled_cases": 0,
-                "reliability_sufficient": False,
-            },
+            "judge_calibration": calibration.model_dump(mode="json"),
         }
         append_audit(
             session,
@@ -940,6 +977,8 @@ def _process_aggregate(*, job_id: uuid.UUID, owner: str) -> None:
                 "decision": aggregation.gate_result.decision.value,
                 "gate_reasons": [item.value for item in aggregation.gate_result.reasons],
                 "counts": aggregation.counts.model_dump(mode="json"),
+                "judge_calibration_status": calibration.metrics.status.value,
+                "judge_calibration_sha256": calibration.calibration_sha256,
             },
         )
         append_run_event(
@@ -1018,6 +1057,107 @@ def _paired_changes(comparison: Comparison | None) -> ReportPairedChanges:
     )
 
 
+def _report_judge_calibration(
+    calibration: JudgeCalibrationSnapshot,
+) -> JudgeCalibration:
+    agreement_metric = calibration.metrics.judge_human_agreement
+    agreement = None
+    if agreement_metric.denominator:
+        assert agreement_metric.value is not None
+        agreement = ReportRate(
+            numerator=agreement_metric.numerator,
+            denominator=agreement_metric.denominator,
+            value=agreement_metric.value,
+        )
+    exclusions = calibration.exclusions
+    counts = calibration.source_counts
+    fingerprint = calibration.evaluator_fingerprint or "disabled"
+    kappa = calibration.cohens_kappa
+    kappa_text = (
+        f"{kappa.value:.6f} on {kappa.sample_count} cases"
+        if kappa.value is not None
+        else f"unavailable ({kappa.unavailable_reason})"
+    )
+    provenance_text = (
+        "Frozen at Run creation"
+        if calibration.snapshot_origin == "CALCULATED"
+        else "Legacy-safe default; no live calibration data was consulted"
+    )
+    note = (
+        f"{provenance_text}; "
+        f"status={calibration.metrics.status.value}, evaluator={fingerprint}, "
+        f"Judge-human agreement={agreement_metric.numerator}/"
+        f"{agreement_metric.denominator}, Critical misses="
+        f"{calibration.metrics.critical_misses}/"
+        f"{calibration.metrics.critical_human_failures}, double-labelled consensus="
+        f"{counts.double_labelled_consensus_cases}/10 required, sample-set="
+        f"{calibration.sample_set_sha256}, Cohen's Kappa={kappa_text}, exclusions: "
+        f"disagreement={len(exclusions.disagreement_case_ids)}, "
+        f"uncertain={len(exclusions.uncertain_case_ids)}, "
+        f"unlabelled={len(exclusions.unlabeled_case_ids)}, "
+        f"no Judge prediction={len(exclusions.no_prediction_case_ids)}."
+    )
+    return JudgeCalibration(
+        status=calibration.metrics.status.value,
+        labelled_cases=calibration.metrics.human_labeled_cases,
+        agreement=agreement,
+        reliability_sufficient=calibration.metrics.reliability_sufficient,
+        methodology_note=note,
+    )
+
+
+def _calibration_limitations(
+    calibration: JudgeCalibrationSnapshot,
+) -> list[str]:
+    status_value = calibration.metrics.status.value
+    labelled = calibration.metrics.human_labeled_cases
+    limitations: list[str] = []
+    if calibration.snapshot_origin == "LEGACY_SAFE_DEFAULT":
+        limitations.append(
+            "This legacy Run predates calibration snapshots; a deterministic unmeasured "
+            "safe default is used without consulting current labels."
+        )
+    if not calibration.judge_enabled:
+        limitations.append(
+            "Judge was disabled before this Run; no uncalibrated Judge result can authorize GO."
+        )
+    elif status_value == "NOT_MEASURED":
+        limitations.append(
+            "No eligible independent Pass/Fail human labels exist for this evaluator fingerprint."
+        )
+    elif status_value == "INSUFFICIENT":
+        limitations.append(
+            f"Judge calibration has {labelled}/40 eligible labels; automatic GO remains disabled."
+        )
+    elif status_value == "DISABLED":
+        limitations.append(
+            "Frozen Judge-human agreement is below 70%; automatic Go/No-Go is disabled."
+        )
+    elif status_value == "NEEDS_REVIEW":
+        limitations.append(
+            "Frozen Judge-human agreement is between 70% and 85%; the decision requires review."
+        )
+    if calibration.metrics.critical_misses:
+        limitations.append(
+            f"Judge missed {calibration.metrics.critical_misses} human-labelled Critical failure(s)."
+        )
+    if calibration.source_counts.double_labelled_consensus_cases < 10:
+        limitations.append(
+            "Fewer than 10 cases have independent, agreeing second labels; reliability is insufficient."
+        )
+    if calibration.exclusions.disagreement_case_ids:
+        limitations.append(
+            f"{len(calibration.exclusions.disagreement_case_ids)} multi-operator disagreement(s) "
+            "were explicitly excluded from Judge-human reliability calculations."
+        )
+    if calibration.cohens_kappa.value is None:
+        limitations.append(
+            "Cohen's Kappa is unavailable "
+            f"({calibration.cohens_kappa.unavailable_reason}); raw unanimous agreement is retained."
+        )
+    return limitations
+
+
 def _artifact_hashes(run: EvaluationRun) -> dict[str, str]:
     snapshot = dict(run.frozen_snapshot)
     candidates = {
@@ -1031,6 +1171,9 @@ def _artifact_hashes(run: EvaluationRun) -> dict[str, str]:
     if isinstance(judge, Mapping):
         candidates["judge_prompt"] = judge.get("prompt_sha256")
         candidates["judge_evaluator"] = judge.get("evaluator_fingerprint")
+        calibration = judge.get("calibration")
+        if isinstance(calibration, Mapping):
+            candidates["judge_calibration"] = calibration.get("calibration_sha256")
     hashes = {
         name: value
         for name, value in candidates.items()
@@ -1071,11 +1214,12 @@ def _build_report_document(session: Any, run: EvaluationRun) -> ReportDocument:
     reason_counts = Counter(item.reason_code for item in diagnoses)
     decision = str(gate.get("decision"))
     gate_reasons = tuple(str(value) for value in gate.get("reasons", []))
+    calibration = _frozen_judge_calibration(run)
     confidence = "LOW"
     if decision == "NO_GO":
         confidence = "HIGH" if int(facts.get("confirmed_critical_failures", 0)) else "MEDIUM"
     limitations = [
-        "Judge-human agreement has not been measured on 40 independent labels; automatic GO is disabled.",
+        *_calibration_limitations(calibration),
         "P0 covers text RAG and tool agents in Demo, JSONL Replay, or allowlisted HTTP test environments.",
     ]
     if comparison is not None and not comparison.strictly_comparable:
@@ -1125,21 +1269,14 @@ def _build_report_document(session: Any, run: EvaluationRun) -> ReportDocument:
             diagnosis_reason_counts=dict(sorted(reason_counts.items())),
         ),
         paired_changes=_paired_changes(comparison),
-        judge_calibration=JudgeCalibration(
-            status="NOT_MEASURED",
-            labelled_cases=0,
-            reliability_sufficient=False,
-            methodology_note=(
-                "No independent 40-case human-labelled calibration set has been measured; "
-                "Judge reliability therefore cannot authorize GO."
-            ),
-        ),
+        judge_calibration=_report_judge_calibration(calibration),
         methodology={
             "gate_engine": "deterministic-v1",
             "comparison_engine": COMPARISON_VERSION,
             "diagnosis_order": "rule-evidence-first",
             "rule_engine_version": dict(run.frozen_snapshot).get("rule_engine_version"),
             "judge": dict(run.frozen_snapshot).get("judge"),
+            "judge_calibration_snapshot": calibration.model_dump(mode="json"),
         },
         limitations=tuple(limitations),
         artifact_hashes=_artifact_hashes(run),

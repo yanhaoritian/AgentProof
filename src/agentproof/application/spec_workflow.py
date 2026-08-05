@@ -34,6 +34,10 @@ from agentproof.infrastructure.idempotency import (
     find_stored_response,
     save_response,
 )
+from agentproof.security.identifiers import (
+    OpaqueIdentifierError,
+    validate_opaque_identifier,
+)
 
 
 class SpecWorkflowError(ValueError):
@@ -335,6 +339,11 @@ def confirm_spec_version(
     actor_id: str,
     request_id: str | None,
 ) -> WriteResult:
+    try:
+        actor_id = validate_opaque_identifier(actor_id, label="actor ID")
+    except OpaqueIdentifierError as exc:
+        raise SpecWorkflowError(str(exc)) from exc
+
     spec = session.scalar(
         select(SpecVersion).where(SpecVersion.id == spec_version_id).with_for_update()
     )
