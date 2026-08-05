@@ -26,9 +26,11 @@ Compose 会让宿主机环境变量覆盖 `.env`。启动前先检查 `DATABASE_
   -FixtureReviewerActorId maintainer-opaque-id
 ```
 
-这两个入口把共享应用镜像标记为 `agentproof-app:git-<clean SHA>`，只通过 `api` 构建一次并读取实际 Docker image ID；完整 Demo 还会核验 Migrate、API、Control Worker、Runner Worker 和 Scheduler 的 image reference、实际 ID 与 provenance 完全相同，再生成证据。`-AcknowledgeSyntheticFixtureReview` 会记录 Human Gate，并要求同时传入不含姓名、邮箱或凭据的显式 `-FixtureReviewerActorId`；自动化或 Agent 不得代签。Bundled Demo 使用确定性的 `template` Judge，不调用外部 LLM，也不产生 Judge-human 校准标签。不要用手写版本字符串替代脚本推导值。
+完整 Demo 把共享发布镜像标记为 `agentproof-app:git-<clean SHA>`；self-test 使用隔离的 `agentproof-app:self-test-git-<clean SHA>` 标签，避免重建自测镜像时改变正在运行栈所引用的发布标签。两个入口都只通过 `api` 构建一次并读取实际 Docker image ID；完整 Demo 还会核验 Migrate、API、Control Worker、Runner Worker 和 Scheduler 的 image reference、实际 ID 与 provenance 完全相同，再生成证据。`-AcknowledgeSyntheticFixtureReview` 会记录 Human Gate，并要求同时传入不含姓名、邮箱或凭据的显式 `-FixtureReviewerActorId`；自动化或 Agent 不得代签。Bundled Demo 使用确定性的 `template` Judge，不调用外部 LLM，也不产生 Judge-human 校准标签。不要用手写版本字符串替代脚本推导值。
 
 服务：Gateway、API、Control Worker、Runner Worker、Scheduler、PostgreSQL、Artifact volume。Migration 是启动前 one-shot 服务。API/Worker 不依赖容器本地文件系统状态。
+
+Python 应用基础镜像、PostgreSQL 与 Caddy 均以 `版本标签@sha256 manifest digest` 固定，应用构建所需的 setuptools/wheel 也使用精确版本；本地 Demo、浏览器 E2E 和公开启动脚本还会把运行容器的 image reference 与实际 image ID 对照该固定值。升级基础镜像或构建工具必须作为显式、可审阅的源码变更完成。
 
 结构化日志输出到 stdout/stderr；不要开启包含 Authorization/Cookie/Key/PII 的调试日志。`GET /v1/ops/metrics` 只返回聚合计数和分子/分母，不返回输入、输出、ID 或用户字段。
 

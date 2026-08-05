@@ -83,6 +83,11 @@ class GenericHTTPTargetConfig(_StrictModel):
         )
         if self.secret_header is not None:
             validate_credential_header_name(self.secret_header)
+            ordinary_names = {name.casefold() for name in self.headers}
+            if self.secret_header.casefold() in ordinary_names:
+                raise ValueError(
+                    "secret_header conflicts with a configured non-secret header"
+                )
         return self
 
 

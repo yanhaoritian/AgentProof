@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from agentproof.adapters.judges import build_judge_runtime
@@ -163,6 +165,52 @@ def _drain_run(run_id: uuid.UUID, *, artifact_root: Path) -> None:
             "summary": dict(run.summary) if run is not None else None,
             "jobs": jobs,
         }
+
+
+def _advance_candidate_to_comparing(
+    run_id: uuid.UUID,
+    *,
+    artifact_root: Path,
+) -> None:
+    """Drain a one-case candidate only through its compare Job barrier."""
+
+    settings = Settings(
+        database_url=os.environ["DATABASE_URL"],
+        artifact_root=artifact_root,
+    )
+    runtime = build_judge_runtime(get_settings())
+
+    async def advance() -> None:
+        for index in range(20):
+            if not await process_one_runner_job(
+                owner=f"comparison-api-runner-{run_id}-{index}",
+                settings=settings,
+            ):
+                break
+        for index in range(40):
+            if not await process_one_evaluation_job(
+                owner=f"comparison-api-evaluator-{run_id}-{index}",
+                judge_runtime=runtime,
+            ):
+                break
+        assert await process_one_day5_job(
+            owner=f"comparison-api-control-{run_id}",
+            settings=settings,
+        )
+
+    asyncio.run(advance())
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        compare_jobs = list(
+            session.scalars(
+                select(Job).where(
+                    Job.run_id == run_id,
+                    Job.kind == "compare_versions",
+                )
+            )
+        )
+        assert run is not None and run.state == "COMPARING"
+        assert len(compare_jobs) == 1 and compare_jobs[0].state == "READY"
 
 
 def _completed_run_without_workflow_rows(
@@ -566,3 +614,180 @@ def test_completed_baseline_without_checksum_valid_v02_report_is_rejected_before
     with SessionLocal() as session:
         assert int(session.scalar(select(func.count(EvaluationRun.id))) or 0) == run_count
         assert int(session.scalar(select(func.count(Job.id))) or 0) == job_count
+
+
+def test_comparison_post_exposes_only_the_worker_job_and_strictly_validates_evidence(
+    client: TestClient,
+    tmp_path: Path,
+) -> None:
+    seeded = _approved_seed()
+    assert seeded.faulty_target_version_id is not None
+    baseline_id = _create_run(
+        client,
+        seeded=seeded,
+        target_version_id=seeded.faulty_target_version_id,
+        key="comparison-api-baseline",
+        max_cases=1,
+    )
+    _drain_run(baseline_id, artifact_root=tmp_path)
+    candidate_id = _create_run(
+        client,
+        seeded=seeded,
+        target_version_id=seeded.target_version_id,
+        baseline_run_id=baseline_id,
+        key="comparison-api-candidate",
+        max_cases=1,
+    )
+    _advance_candidate_to_comparing(candidate_id, artifact_root=tmp_path)
+
+    payload = {
+        "baseline_run_id": str(baseline_id),
+        "candidate_run_id": str(candidate_id),
+    }
+
+    # The worker owns Job -> candidate Run locks. The API must wait on the Job
+    # before touching the candidate, otherwise the opposite order deadlocks.
+    with SessionLocal() as worker_session, ThreadPoolExecutor(max_workers=2) as pool:
+        with worker_session.begin():
+            worker_session.execute(text("SET LOCAL lock_timeout = '750ms'"))
+            locked_job = worker_session.scalar(
+                select(Job)
+                .where(
+                    Job.run_id == candidate_id,
+                    Job.kind == "compare_versions",
+                )
+                .with_for_update()
+            )
+            assert locked_job is not None
+            futures = [
+                pool.submit(
+                    client.post,
+                    "/v1/comparisons",
+                    headers={"Idempotency-Key": "comparison-lock-order"},
+                    json=payload,
+                )
+                for _ in range(2)
+            ]
+            for _ in range(200):
+                with SessionLocal() as observer:
+                    waiting = int(
+                        observer.scalar(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity "
+                                "WHERE datname = current_database() "
+                                "AND wait_event_type = 'Lock' "
+                                "AND query LIKE '%FROM jobs%'"
+                            )
+                        )
+                        or 0
+                    )
+                if waiting:
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError("comparison API did not wait on the locked Job")
+            # This succeeds only when the waiting API has not already locked
+            # the candidate in the reverse order.
+            assert worker_session.scalar(
+                select(EvaluationRun)
+                .where(EvaluationRun.id == candidate_id)
+                .with_for_update()
+            ) is not None
+        lock_order_responses = [future.result(timeout=5) for future in futures]
+    assert all(item.status_code == 202 for item in lock_order_responses)
+    assert lock_order_responses[0].json() == lock_order_responses[1].json()
+    assert lock_order_responses[0].json()["operation_status"] == "PENDING"
+    assert sorted(
+        item.headers.get("idempotency-replayed", "false")
+        for item in lock_order_responses
+    ) == ["false", "true"]
+
+    mismatched_pair = client.post(
+        "/v1/comparisons",
+        headers={"Idempotency-Key": "comparison-mismatched-pair"},
+        json={
+            "baseline_run_id": str(candidate_id),
+            "candidate_run_id": str(baseline_id),
+        },
+    )
+    assert mismatched_pair.status_code == 409, mismatched_pair.text
+    assert "does not freeze" in mismatched_pair.json()["detail"]
+
+    pending = client.post(
+        "/v1/comparisons",
+        headers={
+            "Idempotency-Key": "comparison-pending",
+            "X-Actor-Id": "comparison-reviewer",
+            "X-Request-Id": "comparison-request-pending",
+        },
+        json=payload,
+    )
+    assert pending.status_code == 202, pending.text
+    assert pending.headers["cache-control"] == "no-store"
+    pending_body = pending.json()
+    assert pending_body["operation_status"] == "PENDING"
+    assert pending_body["job_state"] == "READY"
+    assert pending_body["operation_id"] == pending_body["job_id"]
+    assert pending_body["comparison_id"] is None
+
+    with SessionLocal() as session:
+        candidate = session.get(EvaluationRun, candidate_id)
+        assert candidate is not None and candidate.state == "COMPARING"
+        assert session.scalar(
+            select(Comparison).where(Comparison.candidate_run_id == candidate_id)
+        ) is None
+
+    replay = client.post(
+        "/v1/comparisons",
+        headers={"Idempotency-Key": "comparison-pending"},
+        json=payload,
+    )
+    assert replay.status_code == 202, replay.text
+    assert replay.headers["idempotency-replayed"] == "true"
+    assert replay.json() == pending_body
+
+    conflicting_reuse = client.post(
+        "/v1/comparisons",
+        headers={"Idempotency-Key": "comparison-pending"},
+        json={
+            "baseline_run_id": str(candidate_id),
+            "candidate_run_id": str(baseline_id),
+        },
+    )
+    assert conflicting_reuse.status_code == 409, conflicting_reuse.text
+    assert "different body" in conflicting_reuse.json()["detail"]
+
+    _drain_run(candidate_id, artifact_root=tmp_path)
+    succeeded = client.post(
+        "/v1/comparisons",
+        headers={"Idempotency-Key": "comparison-succeeded"},
+        json=payload,
+    )
+    assert succeeded.status_code == 202, succeeded.text
+    succeeded_body = succeeded.json()
+    assert succeeded_body["operation_status"] == "SUCCEEDED"
+    assert succeeded_body["job_state"] == "SUCCEEDED"
+    assert succeeded_body["comparison_id"] is not None
+    assert succeeded_body["job_id"] == pending_body["job_id"]
+
+    comparison_read = client.get(
+        f"/v1/comparisons/{succeeded_body['comparison_id']}"
+    )
+    assert comparison_read.status_code == 200, comparison_read.text
+    assert comparison_read.json()["baseline_run_id"] == str(baseline_id)
+    assert comparison_read.json()["candidate_run_id"] == str(candidate_id)
+
+    with SessionLocal() as session:
+        audits = list(
+            session.scalars(
+                select(AuditLog).where(
+                    AuditLog.action == "comparison.operation_ensured",
+                    AuditLog.entity_id == uuid.UUID(succeeded_body["job_id"]),
+                )
+            )
+        )
+        assert len(audits) == 3
+        assert {item.actor_id for item in audits} == {
+            "comparison-reviewer",
+            "local-user",
+        }

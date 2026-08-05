@@ -38,6 +38,8 @@ docker compose -p agentproof -f docker-compose.yml run --rm --no-deps api `
 - API 文档：<http://127.0.0.1:8000/docs>
 - 健康检查：<http://127.0.0.1:8000/health/live>、<http://127.0.0.1:8000/health/ready>
 
+浏览器纵向回归使用独立的显式选择加入入口；安装、合成数据边界和失败语义见 [Local browser E2E](docs/e2e.md)。
+
 也可使用 Make：
 
 ```text

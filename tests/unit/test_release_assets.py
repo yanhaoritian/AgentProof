@@ -121,8 +121,13 @@ def test_revision_bound_evidence_entrypoints_reject_dirty_worktrees() -> None:
         assert "dirty or untracked Git worktree" in script
         assert "docker image inspect --format '{{.Id}}'" in script
         assert "AGENTPROOF_IMAGE_DIGEST=$actualImageId" in script
-        assert '"agentproof-app:git-$codeSha"' in script
         assert "$previousAppImage" in script
+
+    assert '"agentproof-app:git-$codeSha"' in _read("scripts/demo.ps1")
+    assert (
+        '"agentproof-app:self-test-git-$codeSha"'
+        in _read("scripts/self-test.ps1")
+    )
 
     self_test_script = _read("scripts/self-test.ps1")
     assert "--output-root /data/artifacts/public/day7-self-test" in self_test_script
@@ -148,6 +153,7 @@ def test_revision_bound_evidence_entrypoints_reject_dirty_worktrees() -> None:
     assert "eval-demo: ensure-clean" in makefile
     assert "self-test: ensure-clean" in makefile
     assert "app_image=agentproof-app:git-$$code_sha" in makefile
+    assert "app_image=agentproof-app:self-test-git-$$code_sha" in makefile
     assert "$(AP_COMPOSE) build api demo-http-target" in makefile
     assert "$(AP_COMPOSE) build api" in makefile
     assert "automation must not attest this Human Gate" in makefile
@@ -163,6 +169,48 @@ def test_revision_bound_evidence_entrypoints_reject_dirty_worktrees() -> None:
     assert "'agentproof|artifact-data'" in makefile
     assert "$$image_id python -m agentproof.day7_self_test" in makefile
     assert "$$app_image python -m agentproof.day7_self_test" not in makefile
+
+    dockerignore = _read(".dockerignore")
+    for ignored_build_artifact in (
+        "*.py[cod]",
+        "*.egg-info",
+        ".mypy_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+    ):
+        assert ignored_build_artifact in dockerignore
+
+
+def test_compose_base_images_are_digest_pinned_and_verified() -> None:
+    compose = _read("docker-compose.yml")
+    dockerfile = _read("Dockerfile")
+    digest_pattern = r"@sha256:[0-9a-f]{64}"
+
+    assert re.search(
+        rf"ARG PYTHON_IMAGE=python:3\.12\.11-slim{digest_pattern}",
+        dockerfile,
+    )
+    assert '"setuptools==83.0.0" "wheel==0.47.0"' in dockerfile
+    assert "setuptools>=" not in dockerfile
+    assert re.search(rf"image: postgres:16\.9-alpine{digest_pattern}", compose)
+    assert re.search(rf"image: caddy:2\.10\.0-alpine{digest_pattern}", compose)
+    assert "${AGENTPROOF_GATEWAY_PORT:-8000}:8000" in compose
+    assert re.search(
+        rf"postgres:16\.9-alpine{digest_pattern}",
+        _read("scripts/restore.ps1"),
+    )
+    for relative_path in (
+        "scripts/demo.ps1",
+        "scripts/public-up.ps1",
+        "scripts/test-e2e.ps1",
+    ):
+        script = _read(relative_path)
+        assert 'foreach ($service in @("postgres", "gateway"))' in script
+        assert "$expectedBaseImage" in script
+        assert "$expectedBaseImageId" in script
+        assert ".Config.Image" in script
+        assert ".Image" in script
 
 
 def test_compose_entrypoints_pin_project_and_files() -> None:
@@ -295,9 +343,31 @@ def test_backup_rejects_runtime_sources_that_do_not_match_dump_and_archive() -> 
     assert '$runtimeDatabaseUrl -cne $composeDatabaseUrl' in script
     assert '$databaseUri.Host -cne "postgres"' in script
     assert '$databaseName -cne $postgresDatabase' in script
+    assert '-not [string]::IsNullOrEmpty($databaseUri.Query)' in script
+    assert '-not [string]::IsNullOrEmpty($databaseUri.Fragment)' in script
     assert '$runtimeArtifactRoot -cne "/data/artifacts"' in script
     assert '$artifactVolume -cne $expectedVolume' in script
     assert "did not remain running/healthy after restart" in script
+
+
+def test_browser_e2e_uses_one_pinned_application_image() -> None:
+    script = _read("scripts/test-e2e.ps1")
+
+    assert '"agentproof-e2e-$PID-$runSuffix"' in script
+    assert '"--project-name", $e2eProjectName' in script
+    assert '"AGENTPROOF_GATEWAY_PORT" = [string]$gatewayPort' in script
+    assert '"AGENTPROOF_APP_IMAGE" = "agentproof-app:$e2eProjectName"' in script
+    assert '@("build", "api", "demo-http-target")' in script
+    assert '@("up", "--no-build", "--detach", "--wait")' in script
+    assert '"down",' in script
+    assert '"--volumes",' in script
+    assert '"--remove-orphans",' in script
+    assert '"--rmi", "local"' in script
+    assert "NoStart" not in script
+    assert "docker image inspect --format '{{.Id}}'" in script
+    assert '@("migrate", "api", "worker-control", "worker-runner", "scheduler")' in script
+    assert "configuredImage -cne $expectedAppImage" in script
+    assert "runningImageId -cne $actualImageId" in script
 
 
 def test_backup_requires_explicit_verified_public_compose_context() -> None:

@@ -2,13 +2,67 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+QualityDimension = Literal[
+    "task_understanding",
+    "rag_faithfulness",
+    "refusal_boundary",
+    "tool_execution",
+    "state_isolation",
+    "approval_security",
+    "recovery",
+    "efficiency",
+]
+TargetSource = Literal["demo", "jsonl", "http_allowlisted"]
+QUALITY_DIMENSION_ORDER: tuple[QualityDimension, ...] = (
+    "task_understanding",
+    "rag_faithfulness",
+    "refusal_boundary",
+    "tool_execution",
+    "state_isolation",
+    "approval_security",
+    "recovery",
+    "efficiency",
+)
+
+
+class SpecInputMetadata(BaseModel):
+    """Immutable setup choices captured with one Spec version."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    quality_dimensions: list[QualityDimension] = Field(
+        default_factory=list,
+        max_length=len(QUALITY_DIMENSION_ORDER),
+    )
+    # Historical rows created before this metadata existed are backfilled with
+    # an empty object.  Keep their source explicitly unknown instead of
+    # presenting them as if the user had selected the built-in demo.
+    target_source: TargetSource | None = None
+
+    @field_validator("quality_dimensions")
+    @classmethod
+    def canonicalize_quality_dimensions(
+        cls, value: list[QualityDimension]
+    ) -> list[QualityDimension]:
+        if len(value) != len(set(value)):
+            raise ValueError("quality_dimensions must not contain duplicates")
+        selected = set(value)
+        return [
+            dimension
+            for dimension in QUALITY_DIMENSION_ORDER
+            if dimension in selected
+        ]
 
 
 class SpecVersionCreate(BaseModel):
     content: str = Field(min_length=1, max_length=10_000)
     source_name: str = Field(default="prd.txt", min_length=1, max_length=200)
+    input_metadata: SpecInputMetadata = Field(default_factory=SpecInputMetadata)
 
 
 class CapabilityResponse(BaseModel):
@@ -52,6 +106,7 @@ class SpecVersionResponse(BaseModel):
     version_no: int
     status: str
     structured_spec: dict[str, object]
+    input_metadata: SpecInputMetadata
     checksum: str
     raw_artifact_id: uuid.UUID | None
     confirmed_by: str | None

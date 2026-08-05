@@ -1,4 +1,4 @@
-ARG PYTHON_IMAGE=python:3.12.11-slim
+ARG PYTHON_IMAGE=python:3.12.11-slim@sha256:47ae396f09c1303b8653019811a8498470603d7ffefc29cb07c88f1f8cb3d19f
 FROM ${PYTHON_IMAGE}
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements.txt requirements-dev.txt /app/
-RUN pip install --no-cache-dir -r requirements-dev.txt "setuptools>=75" wheel
+RUN pip install --no-cache-dir -r requirements-dev.txt "setuptools==83.0.0" "wheel==0.47.0"
 
 COPY pyproject.toml README.md /app/
 COPY src /app/src

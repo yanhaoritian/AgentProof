@@ -74,7 +74,7 @@ Assert-LastExitCode "validating artifact archive structure"
 $tocLines = @(
     docker run --rm `
         --volume "${resolvedBackup}:/backup:ro" `
-        postgres:16.9-alpine `
+        postgres:16.9-alpine@sha256:7c688148e5e156d0e86df7ba8ae5a05a2386aaec1e2ad8e6d11bdf10504b1fb7 `
         pg_restore --list /backup/database.dump
 )
 Assert-LastExitCode "validating PostgreSQL archive structure"

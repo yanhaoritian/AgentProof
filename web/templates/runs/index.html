@@ -6,6 +6,7 @@
   {% set runs = runs|default([], true) %}
   {% set golden_sets = golden_sets|default([], true) %}
   {% set target_versions = target_versions|default([], true) %}
+  {% set baseline_runs = baseline_runs|default([], true) %}
   {% set form_errors = form_errors|default([], true) %}
 
   <nav class="breadcrumb" aria-label="面包屑">
@@ -52,6 +53,19 @@
                 {% endfor %}
               </select>
               <span class="field-hint">运行模式由服务端根据 Adapter 类型推导，不接受任意状态或模式覆盖。</span>
+            </div>
+            <div class="field field--full">
+              <label for="run-baseline">Baseline Run（可选）</label>
+              <select id="run-baseline" name="baseline_run_id">
+                <option value="">不进行版本比较</option>
+                {% for baseline in baseline_runs %}
+                  <option value="{{ baseline.id|e }}">{{ baseline.id|e }} · {{ baseline.decision|e }} / {{ baseline.confidence|e }} · {{ baseline.created_at|e }}</option>
+                {% endfor %}
+              </select>
+              <span class="field-hint">
+                这里只展示同项目、COMPLETED 且具有 checksum 有效 Report v0.2 的 Run。选定后基线会被冻结，不能原位替换。
+                {% if not baseline_runs %}当前没有可选基线，仍可创建单 Run 报告。{% endif %}
+              </span>
             </div>
 
             <div class="field">
@@ -138,6 +152,11 @@
             <a href="{{ run.detail_url|e }}"><strong>Run {{ run.id|e }}</strong></a>
             <span class="status-badge status-badge--{{ run.state|lower|replace('_', '-')|e }}">{{ run.state|e }}</span>
             <p class="muted">模式：{{ run.mode|e }} · 创建：{{ run.created_at|e }}</p>
+            {% if run.retry_of_run_id %}<p class="muted">失败项重试来源：<code>{{ run.retry_of_run_id|e }}</code></p>{% endif %}
+            {% if run.baseline_run_id %}<p class="muted">比较基线：<code>{{ run.baseline_run_id|e }}</code></p>{% endif %}
+            {% if run.report %}
+              <p><a href="{{ run.report.detail_url|e }}">查看已生成报告（{{ run.report.decision|e }}）</a></p>
+            {% endif %}
           </li>
         {% endfor %}
       </ul>

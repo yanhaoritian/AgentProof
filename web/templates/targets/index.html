@@ -5,6 +5,8 @@
 {% block content %}
   {% set targets = targets|default([], true) %}
   {% set values = values|default({}, true) %}
+  {% set http_values = http_values|default({}, true) %}
+  {% set http_policy = http_policy|default({}, true) %}
   {% set form_errors = form_errors|default([], true) %}
 
   <nav class="breadcrumb" aria-label="面包屑">
@@ -17,7 +19,7 @@
   <header class="page-heading">
     <div>
       <h1>Target 与版本</h1>
-      <p>先使用完全可控的内置 Demo 或合成 JSONL 回放。版本创建后必须通过单例 Dry Run，才能进入正式 Run。</p>
+      <p>优先使用完全可控的内置 Demo 或合成 JSONL 回放；也可配置维护者白名单内的只读测试 HTTP Target。所有版本都必须先通过单例 Dry Run。</p>
     </div>
     <a class="button button--secondary" href="{{ runs_url|e }}">查看 Runs</a>
   </header>
@@ -182,9 +184,148 @@
 
     <aside class="card" aria-labelledby="http-api-title">
       <h2 id="http-api-title">白名单 HTTP Target</h2>
-      <p>Day 3 UI 不提供任意 URL 输入。维护者应使用 API，并确保 URL 通过统一 SSRF Validator：</p>
-      <code class="checksum">POST {{ http_target_api_url|e }}</code>
-      <p class="muted">先创建 <code>GENERIC_HTTP</code> Target，再通过 <code>/v1/targets/{id}/versions</code> 提交声明式 Mapping。数据库只保存 <code>secret_ref</code>，不保存明文密钥。</p>
+      <p>表单只接受当前部署白名单内的 Endpoint；保存前和每次请求前都会复用统一 SSRF Validator。</p>
+      <dl>
+        <dt>允许 Host</dt>
+        <dd>{% if http_policy.allowed_hosts %}<code>{{ http_policy.allowed_hosts|join(', ')|e }}</code>{% else %}未配置{% endif %}</dd>
+        <dt>允许 Port</dt>
+        <dd>{% if http_policy.allowed_ports %}<code>{{ http_policy.allowed_ports|join(', ')|e }}</code>{% else %}未配置{% endif %}</dd>
+        <dt>开发环境 HTTP Host</dt>
+        <dd>
+          {% if http_policy.allow_http %}
+            全局开发开关已启用；全部白名单 Host 可使用 HTTP
+          {% elif http_policy.http_hosts %}
+            <code>{{ http_policy.http_hosts|join(', ')|e }}</code>
+          {% else %}
+            无；默认仅 HTTPS
+          {% endif %}
+        </dd>
+      </dl>
+      <p class="muted">数据库只保存形如 <code>env:AGENTPROOF_TARGET_SECRET_*</code> 的 Secret Ref；此 UI 没有明文 Secret 输入框。</p>
+      <p class="muted">对应 JSON API：<code class="checksum">POST {{ http_target_api_url|e }}</code></p>
     </aside>
   </div>
+
+  <div class="section-gap"></div>
+
+  <section class="card" aria-labelledby="http-target-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="http-target-title">创建只读测试 HTTP Target</h2>
+        <p>声明式 JSON Mapping 只接受有限字段、JSON Pointer 与受限 JSONPath，不执行模板、表达式或任意代码。</p>
+      </div>
+      <span class="tag">GENERIC_HTTP</span>
+    </div>
+
+    {% if http_policy.allowed_hosts %}
+      <form method="post" action="{{ create_http_url|e }}">
+        <div class="form-grid">
+          <div class="field">
+            <label for="http-target-name">Target 名称 <span class="required-mark" aria-hidden="true">*</span></label>
+            <input id="http-target-name" name="target_name" type="text" maxlength="200" value="{{ http_values.get('target_name', 'allowlisted-http-test')|e }}" required>
+          </div>
+          <div class="field">
+            <label for="http-version-name">版本名称 <span class="required-mark" aria-hidden="true">*</span></label>
+            <input id="http-version-name" name="version_name" type="text" maxlength="120" value="{{ http_values.get('version_name', 'http-v1')|e }}" required>
+          </div>
+          <div class="field field--full">
+            <label for="http-endpoint">Endpoint URL <span class="required-mark" aria-hidden="true">*</span></label>
+            <input id="http-endpoint" class="mono" name="endpoint_url" type="url" maxlength="2000" value="{{ http_values.get('endpoint_url', '')|e }}" placeholder="https://allowlisted-host.example/invoke" required aria-describedby="http-endpoint-hint">
+            <span id="http-endpoint-hint" class="field-hint">禁止 userinfo、query、fragment、非白名单 Host/Port 与未授权私网地址；保存后 URL 不可原位修改。</span>
+          </div>
+          <div class="field">
+            <label for="http-method">Method</label>
+            {% set selected_method = http_values.get('method', 'POST') %}
+            <select id="http-method" name="method">
+              <option value="POST" {% if selected_method == 'POST' %}selected{% endif %}>POST（JSON body）</option>
+              <option value="GET" {% if selected_method == 'GET' %}selected{% endif %}>GET（扁平 query mapping）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="http-preset">Mapping preset</label>
+            {% set selected_preset = http_values.get('preset', 'agentproof_canonical') %}
+            <select id="http-preset" name="preset">
+              <option value="agentproof_canonical" {% if selected_preset == 'agentproof_canonical' %}selected{% endif %}>AgentProof canonical</option>
+              <option value="generic_answer" {% if selected_preset == 'generic_answer' %}selected{% endif %}>Generic answer</option>
+              <option value="openai_chat" {% if selected_preset == 'openai_chat' %}selected{% endif %}>OpenAI-compatible chat</option>
+            </select>
+          </div>
+          <div class="field field--full">
+            <label for="http-description">说明</label>
+            <textarea id="http-description" name="description" rows="3" maxlength="2000">{{ http_values.get('description', '仅用于授权测试环境的只读验收 Target')|e }}</textarea>
+          </div>
+          <div class="field">
+            <label for="http-model-name">Model name</label>
+            <input id="http-model-name" name="model_name" type="text" maxlength="200" value="{{ http_values.get('model_name', '')|e }}">
+          </div>
+          <div class="field">
+            <label for="http-prompt-version">Prompt version</label>
+            <input id="http-prompt-version" name="prompt_version" type="text" maxlength="200" value="{{ http_values.get('prompt_version', '')|e }}">
+          </div>
+          <div class="field">
+            <label for="http-build-sha">Build SHA</label>
+            <input id="http-build-sha" class="mono" name="build_sha" type="text" minlength="7" maxlength="64" pattern="[0-9a-f]{7,64}" value="{{ http_values.get('build_sha', '')|e }}">
+          </div>
+          <div class="field">
+            <label for="http-data-version">Data version</label>
+            <input id="http-data-version" name="data_version" type="text" maxlength="200" value="{{ http_values.get('data_version', '')|e }}">
+          </div>
+          <div class="field field--full">
+            <label for="http-release-notes">Release notes</label>
+            <textarea id="http-release-notes" name="release_notes" rows="3" maxlength="4000">{{ http_values.get('release_notes', '')|e }}</textarea>
+          </div>
+
+          <div class="field">
+            <label for="http-secret-ref">Secret Ref（可选）</label>
+            <input id="http-secret-ref" class="mono" name="secret_ref" type="text" maxlength="200" pattern="env:AGENTPROOF_TARGET_SECRET_[A-Z0-9_]+" value="{{ http_values.get('secret_ref', '')|e }}" placeholder="env:AGENTPROOF_TARGET_SECRET_DEMO">
+            <span class="field-hint">这里只填写服务端环境变量引用；不要粘贴 Secret 值。</span>
+          </div>
+          <div class="field">
+            <label for="http-secret-header">Secret header（可选）</label>
+            <input id="http-secret-header" class="mono" name="secret_header" type="text" maxlength="100" value="{{ http_values.get('secret_header', '')|e }}" placeholder="Authorization">
+            <span class="field-hint">留空时使用 Authorization；名称由 credential Header Validator 校验。</span>
+          </div>
+          <div class="field field--full">
+            <label for="http-headers">非敏感 Headers JSON</label>
+            <textarea id="http-headers" class="mono" name="headers_json" rows="4" maxlength="20000" aria-describedby="http-headers-hint">{{ http_values.get('headers_json', '{}')|e }}</textarea>
+            <span id="http-headers-hint" class="field-hint">例如 <code>{"X-Client-Version":"synthetic-v1"}</code>。Authorization、Cookie、API key、Host 与 framing headers 会被统一 Validator 拒绝。</span>
+          </div>
+          <div class="field field--full">
+            <label for="http-request-mapping">Request Mapping JSON（可选覆盖）</label>
+            <textarea id="http-request-mapping" class="mono" name="request_mapping_json" rows="5" maxlength="20000" aria-describedby="http-request-mapping-hint">{{ http_values.get('request_mapping_json', '')|e }}</textarea>
+            <span id="http-request-mapping-hint" class="field-hint">留空使用 preset。例如 <code>{"/messages":"case.messages","/session_id":"context.session_id"}</code>。</span>
+          </div>
+          <div class="field field--full">
+            <label for="http-response-mapping">Response Mapping JSON（可选覆盖）</label>
+            <textarea id="http-response-mapping" class="mono" name="response_mapping_json" rows="5" maxlength="20000" aria-describedby="http-response-mapping-hint">{{ http_values.get('response_mapping_json', '')|e }}</textarea>
+            <span id="http-response-mapping-hint" class="field-hint">留空使用 preset；覆盖时必须含 answer。例如 <code>{"answer":"/answer","trace":"/trace"}</code>。</span>
+          </div>
+        </div>
+
+        <div class="subtle-card">
+          <label class="check-line">
+            <input type="checkbox" name="supports_idempotency" value="true">
+            <span>Target 明确支持 AgentProof Idempotency-Key；仅在确有服务端合同保证时勾选。</span>
+          </label>
+          <label class="check-line confirmation-check">
+            <input type="checkbox" name="declared_read_only" value="true" required>
+            <span>我确认此 Endpoint 为只读或 Mock，不会产生不可逆外部副作用。</span>
+          </label>
+          <label class="check-line confirmation-check">
+            <input type="checkbox" name="test_environment" value="true" required>
+            <span>我确认这是经授权的测试环境，不包含真实用户数据或生产 Trace。</span>
+          </label>
+        </div>
+        <div class="notice notice--warning">
+          <strong>证据边界：</strong>
+          <span>Dry Run 只确认连通性、响应 Mapping 和实际捕获到的能力；缺少 Trace、Tool Call、Retrieval、Model 或 Usage 时会明确降级证据等级，不会补造成功证据。</span>
+        </div>
+        <div class="button-row">
+          <button class="button" type="submit">校验白名单并创建不可变版本</button>
+        </div>
+      </form>
+    {% else %}
+      <div class="notice notice--warning"><strong>未配置 Target allowlist。</strong><span>维护者配置 ALLOWED_TARGET_HOSTS/PORTS 后，表单才会启用。</span></div>
+    {% endif %}
+  </section>
 {% endblock %}

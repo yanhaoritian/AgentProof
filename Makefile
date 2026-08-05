@@ -46,7 +46,7 @@ eval-demo: ensure-clean ensure-compose-isolation ensure-human-gate
 self-test: ensure-clean ensure-compose-isolation
 	@set -eu; \
 	code_sha=$$(git rev-parse HEAD); \
-	app_image=agentproof-app:git-$$code_sha; \
+	app_image=agentproof-app:self-test-git-$$code_sha; \
 	pending_image_id=sha256:$$(printf '%064d' 0); \
 	AGENTPROOF_CODE_SHA=$$code_sha AGENTPROOF_IMAGE_DIGEST=$$pending_image_id AGENTPROOF_APP_IMAGE=$$app_image $(AP_COMPOSE) build api; \
 	image_id=$$(docker image inspect --format '{{.Id}}' "$$app_image"); \

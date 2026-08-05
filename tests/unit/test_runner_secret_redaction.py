@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
 
 from agentproof.adapters.targets.base import (
+    CanonicalCase,
+    CanonicalMessage,
     Citation,
     DeliveryStatus,
+    InvocationContext,
     InvocationResult,
     RetrievedDocument,
     ToolCall,
@@ -15,7 +19,14 @@ from agentproof.adapters.targets.base import (
     Usage,
     payload_sha256,
 )
-from agentproof.application.runner_processor import _redact_exact_text, _sanitize_result
+from agentproof.application.runner_processor import (
+    InvocationBundle,
+    _invoke_adapter,
+    _redact_exact_text,
+    _sanitize_result,
+)
+from agentproof.config import Settings
+from agentproof.domain.enums import CaseOutcome
 
 
 def test_active_target_secret_is_exactly_redacted_from_every_persisted_surface() -> None:
@@ -118,3 +129,59 @@ def test_embedded_pattern_secret_is_removed_before_recursive_redaction() -> None
     assert secret not in serialized
     assert "prefix-" not in serialized
     assert "-suffix" not in serialized
+
+
+def test_persisted_http_header_collision_fails_closed_before_send(monkeypatch) -> None:
+    secret_name = "AGENTPROOF_TARGET_SECRET_COLLISION_TEST"
+    monkeypatch.setenv(secret_name, "synthetic-secret-value")
+    run_id = uuid.uuid4()
+    bundle = InvocationBundle(
+        job_id=uuid.uuid4(),
+        workspace_id=uuid.uuid4(),
+        target_version_id=uuid.uuid4(),
+        adapter_type="GENERIC_HTTP",
+        target_config={
+            "url": "https://target.example/invoke",
+            "method": "POST",
+            "preset": "agentproof_canonical",
+            "headers": {"X-Client-Version": "synthetic-v1"},
+            "secret_header": "x-client-version",
+        },
+        secret_ref=f"env:{secret_name}",
+        case=CanonicalCase(
+            stable_key="synthetic-case",
+            session_id="synthetic-session",
+            messages=[CanonicalMessage(role="user", content="Synthetic question")],
+        ),
+        context=InvocationContext(
+            run_id=run_id,
+            case_id="synthetic-case",
+            session_id="synthetic-session",
+            idempotency_key=uuid.uuid4(),
+            trace_id=uuid.uuid4(),
+        ),
+        run_id=run_id,
+        case_execution_id=uuid.uuid4(),
+        case_timeout_ms=20_000,
+        jsonl_content=None,
+        jsonl_sha256=None,
+        jsonl_artifact_id=None,
+        replay_cases=(),
+    )
+
+    outcome = asyncio.run(
+        _invoke_adapter(
+            bundle,
+            Settings(
+                allowed_target_hosts="target.example",
+                allowed_target_ports="443",
+            ),
+        )
+    )
+
+    assert outcome.provisional_outcome is CaseOutcome.TARGET_ERROR
+    assert outcome.result.delivery_status is DeliveryStatus.FAILED_BEFORE_SEND
+    assert outcome.result.http_status is None
+    assert outcome.result.trace_events[-1].payload["error_code"] == (
+        "TARGET_CONFIGURATION_INVALID"
+    )

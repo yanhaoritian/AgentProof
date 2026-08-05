@@ -8,7 +8,8 @@ from sqlalchemy import select
 
 from agentproof.application.day2_processors import process_one_control_job
 from agentproof.config import Settings
-from agentproof.infrastructure.db.models import Project, SpecVersion
+from agentproof.domain.checksums import spec_content_checksum
+from agentproof.infrastructure.db.models import Artifact, AuditLog, Project, SpecVersion
 from agentproof.infrastructure.db.session import SessionLocal
 from agentproof.services.case_generator import TemplateCaseGenProvider
 
@@ -42,6 +43,10 @@ def test_ui_creates_and_restores_spec_with_escaped_untrusted_text(
     )
     assert created_project.status_code == 200, created_project.text
     assert "录入产品 Spec" in created_project.text
+    assert "请先保存草稿；保存后才能提取能力与风险。" in created_project.text
+    assert "保存草稿" in created_project.text
+    assert "提取能力与风险</span>" not in created_project.text
+    assert "/ui/spec-versions//normalize" not in created_project.text
 
     with SessionLocal() as session:
         project = session.scalar(select(Project).where(Project.name == "UI Synthetic Project"))
@@ -57,17 +62,55 @@ def test_ui_creates_and_restores_spec_with_escaped_untrusted_text(
 """
     created_spec = client.post(
         f"/ui/projects/{project_id}/spec-versions",
-        data={"prd_text": untrusted_prd, "idempotency_key": "ui-spec-test"},
+        data={
+            "prd_text": untrusted_prd,
+            "quality_dimensions": ["approval_security", "task_understanding"],
+            "target_source": "jsonl",
+            "idempotency_key": "ui-spec-test",
+        },
     )
     assert created_spec.status_code == 200, created_spec.text
     assert "&lt;script&gt;" in created_spec.text
     assert "<script>alert('not executable')</script>" not in created_spec.text
+    assert 'value="task_understanding" checked' in created_spec.text
+    assert 'value="approval_security" checked' in created_spec.text
+    assert 'value="jsonl" checked' in created_spec.text
+    assert 'value="task_understanding" checked disabled' in created_spec.text
+    assert 'value="approval_security" checked disabled' in created_spec.text
+    assert 'value="jsonl" checked disabled' in created_spec.text
+    assert "Spec 输入已版本化冻结" in created_spec.text
+    assert "readonly" in created_spec.text
+    assert "保存草稿" not in created_spec.text
+    assert "提取能力与风险" in created_spec.text
 
     with SessionLocal() as session:
         spec = session.scalar(
             select(SpecVersion).where(SpecVersion.project_id == project_id)
         )
+        artifact = session.get(Artifact, spec.raw_artifact_id)
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.entity_id == spec.id,
+                AuditLog.action == "spec_version.created",
+            )
+        )
         spec_id = spec.id
+        expected_metadata = {
+            "quality_dimensions": ["task_understanding", "approval_security"],
+            "target_source": "jsonl",
+        }
+        assert spec.input_metadata == expected_metadata
+        assert spec.checksum == spec_content_checksum(
+            spec.structured_spec,
+            [],
+            raw_artifact_sha256=artifact.sha256,
+            input_metadata=expected_metadata,
+        )
+        assert audit.details["input_metadata"] == expected_metadata
+        assert audit.details["checksum"] == spec.checksum
+
+    api_payload = client.get(f"/v1/spec-versions/{spec_id}").json()
+    assert api_payload["input_metadata"] == expected_metadata
 
     queued = client.post(
         f"/ui/spec-versions/{spec_id}/normalize",
@@ -89,4 +132,28 @@ def test_ui_creates_and_restores_spec_with_escaped_untrusted_text(
     assert "待人工确认" in restored.text
     assert "CAP-" in restored.text
     assert "&lt;script&gt;" in restored.text
+    assert 'value="task_understanding" checked' in restored.text
+    assert 'value="approval_security" checked' in restored.text
+    assert 'value="jsonl" checked' in restored.text
+    assert 'value="task_understanding" checked disabled' in restored.text
+    assert 'value="approval_security" checked disabled' in restored.text
+    assert 'value="jsonl" checked disabled' in restored.text
+    assert "Spec 输入已版本化冻结" in restored.text
+    assert "保存草稿" not in restored.text
 
+    # The migration deliberately preserves pre-metadata rows as an empty
+    # object.  Neither the API nor UI may reinterpret that absence as a Demo
+    # selection the user never made.
+    with SessionLocal.begin() as session:
+        legacy_spec = session.get(SpecVersion, spec_id)
+        legacy_spec.input_metadata = {}
+
+    legacy_api_payload = client.get(f"/v1/spec-versions/{spec_id}").json()
+    assert legacy_api_payload["input_metadata"] == {
+        "quality_dimensions": [],
+        "target_source": None,
+    }
+    legacy_page = client.get(f"/ui/spec-versions/{spec_id}")
+    assert legacy_page.status_code == 200
+    assert "该历史版本未记录目标来源" in legacy_page.text
+    assert 'value="demo" checked' not in legacy_page.text

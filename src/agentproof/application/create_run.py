@@ -4,6 +4,7 @@ import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -29,6 +30,7 @@ from agentproof.domain.checksums import canonical_sha256, case_contract_checksum
 from agentproof.domain.demo_provenance import BundledDemoProvenance
 from agentproof.domain.enums import (
     CaseExecutionState,
+    CaseOutcome,
     DeliveryStatus,
     EvaluationRunState,
     GoldenSetState,
@@ -61,10 +63,64 @@ class RunPreconditionError(ValueError):
     pass
 
 
+class RunNotFoundError(LookupError):
+    """The run addressed by a run-scoped command does not exist."""
+
+
 @dataclass(frozen=True)
 class CreateRunResult:
     response: dict[str, object]
     replayed: bool
+
+
+RETRYABLE_CASE_OUTCOMES = frozenset(
+    {
+        CaseOutcome.FAIL.value,
+        CaseOutcome.TARGET_ERROR.value,
+        CaseOutcome.TARGET_TIMEOUT.value,
+        CaseOutcome.EVALUATOR_ERROR.value,
+        CaseOutcome.INCONCLUSIVE_TRACE.value,
+    }
+)
+RETRYABLE_EFFECTIVE_OUTCOMES = frozenset(
+    {*RETRYABLE_CASE_OUTCOMES, "INCONCLUSIVE"}
+)
+
+
+@dataclass(frozen=True)
+class RunCreationOverrides:
+    """Trusted inputs used only by the manual failed-item retry workflow."""
+
+    route_key: str
+    request_payload: dict[str, Any]
+    selected_case_ids: tuple[uuid.UUID, ...]
+    retry_of_run_id: uuid.UUID
+
+
+def load_retryable_case_stable_keys(
+    session: Session,
+    source: EvaluationRun,
+) -> frozenset[str]:
+    """Select retry-safe Cases from the verdicts frozen into the source report."""
+
+    # Imported lazily to keep Run creation independent from worker startup and
+    # to reuse the exact aggregation cutoff/HumanReview resolution contract.
+    from agentproof.application.day5_processors import (
+        Day5ContractError,
+        load_frozen_gate_case_facts,
+    )
+
+    try:
+        facts = load_frozen_gate_case_facts(session, source)
+    except Day5ContractError as exc:
+        raise RunPreconditionError(
+            "source Run effective verdict evidence does not match its frozen report"
+        ) from exc
+    return frozenset(
+        fact.stable_key
+        for fact in facts
+        if fact.effective_outcome.value in RETRYABLE_EFFECTIVE_OUTCOMES
+    )
 
 
 def _validate_baseline_report_evidence(
@@ -112,18 +168,27 @@ def create_run(
     request_id: str | None,
     bundled_demo_provenance: BundledDemoProvenance | None = None,
     runtime_settings: Settings | None = None,
+    creation_overrides: RunCreationOverrides | None = None,
 ) -> CreateRunResult:
     project = session.get(Project, project_id)
     if project is None:
         raise RunPreconditionError("project not found")
 
-    payload = command.model_dump(mode="json")
+    payload = (
+        dict(creation_overrides.request_payload)
+        if creation_overrides is not None
+        else command.model_dump(mode="json")
+    )
     if bundled_demo_provenance is not None:
         payload["_trusted_bundled_demo_provenance"] = (
             bundled_demo_provenance.model_dump(mode="json")
         )
     request_hash = canonical_request_hash(payload)
-    route_key = f"POST /v1/projects/{project_id}/runs"
+    route_key = (
+        creation_overrides.route_key
+        if creation_overrides is not None
+        else f"POST /v1/projects/{project_id}/runs"
+    )
     stored = find_stored_response(
         session,
         workspace_id=project.workspace_id,
@@ -173,16 +238,25 @@ def create_run(
             project=project,
         )
 
-    cases = list(
-        session.scalars(
-            select(TestCase)
-            .where(TestCase.golden_set_version_id == golden.id)
-            .order_by(TestCase.stable_key.asc())
-            .limit(command.limits.max_cases)
+    case_query = select(TestCase).where(TestCase.golden_set_version_id == golden.id)
+    if creation_overrides is None:
+        case_query = case_query.order_by(TestCase.stable_key.asc()).limit(
+            command.limits.max_cases
         )
-    )
+    else:
+        selected_case_ids = set(creation_overrides.selected_case_ids)
+        if not selected_case_ids:
+            raise RunPreconditionError("retry contains no eligible failed cases")
+        case_query = case_query.where(TestCase.id.in_(selected_case_ids)).order_by(
+            TestCase.stable_key.asc()
+        )
+    cases = list(session.scalars(case_query))
     if not cases:
         raise RunPreconditionError("approved Golden Set contains no test cases")
+    if creation_overrides is not None and {
+        case.id for case in cases
+    } != set(creation_overrides.selected_case_ids):
+        raise RunPreconditionError("retry cases do not match the frozen Golden Set")
 
     spec = session.get(SpecVersion, golden.spec_version_id)
     rubric = session.get(RubricVersion, golden.rubric_version_id)
@@ -209,6 +283,8 @@ def create_run(
             "evaluator_fingerprint": judge_runtime.provider.evaluator_fingerprint,
             "calibration": calibration.model_dump(mode="json"),
         }
+        calibration_status = calibration.metrics.status.value
+        calibration_sha256 = calibration.calibration_sha256
     else:
         calibration = disabled_project_calibration_snapshot(project.id)
         judge_snapshot = {
@@ -220,6 +296,8 @@ def create_run(
             "evaluator_fingerprint": None,
             "calibration": calibration.model_dump(mode="json"),
         }
+        calibration_status = calibration.metrics.status.value
+        calibration_sha256 = calibration.calibration_sha256
     limits = command.limits.model_dump(mode="json")
     gate_policy = command.gate_policy.model_dump(mode="json")
     frozen_snapshot = {
@@ -277,11 +355,24 @@ def create_run(
         "target_evidence_level": frozen_snapshot["target_evidence_level"],
         "bundled_demo_provenance": frozen_snapshot.get("bundled_demo_provenance"),
     }
+    if creation_overrides is not None:
+        frozen_snapshot["manual_retry"] = {
+            "schema_version": "agentproof.manual-retry.v1",
+            "source_run_id": str(creation_overrides.retry_of_run_id),
+            "selection_basis": "frozen_effective_verdict",
+            "eligible_effective_outcomes": sorted(RETRYABLE_EFFECTIVE_OUTCOMES),
+            "selected_case_count": len(cases),
+        }
     run = EvaluationRun(
         project_id=project.id,
         golden_set_version_id=golden.id,
         target_version_id=target_version.id,
         baseline_run_id=baseline.id if baseline else None,
+        retry_of_run_id=(
+            creation_overrides.retry_of_run_id
+            if creation_overrides is not None
+            else None
+        ),
         state=EvaluationRunState.CREATED.value,
         mode=command.mode,
         limits=limits,
@@ -296,7 +387,9 @@ def create_run(
         workspace_id=project.workspace_id,
         actor_type="USER",
         actor_id=actor_id,
-        action="run.created",
+        action=(
+            "run.retry_created" if creation_overrides is not None else "run.created"
+        ),
         entity_type="evaluation_run",
         entity_id=run.id,
         after_state=run.state,
@@ -305,8 +398,13 @@ def create_run(
             "golden_set_version_id": str(golden.id),
             "target_version_id": str(target_version.id),
             "selected_case_count": len(cases),
-            "judge_calibration_status": calibration.metrics.status.value,
-            "judge_calibration_sha256": calibration.calibration_sha256,
+            "judge_calibration_status": calibration_status,
+            "judge_calibration_sha256": calibration_sha256,
+            "retry_of_run_id": (
+                str(creation_overrides.retry_of_run_id)
+                if creation_overrides is not None
+                else None
+            ),
         },
     )
 
@@ -411,6 +509,8 @@ def create_run(
         "project_id": str(run.project_id),
         "golden_set_version_id": str(run.golden_set_version_id),
         "target_version_id": str(run.target_version_id),
+        "baseline_run_id": str(run.baseline_run_id) if run.baseline_run_id else None,
+        "retry_of_run_id": str(run.retry_of_run_id) if run.retry_of_run_id else None,
         "job_ids": [str(job.id) for job in jobs],
         "case_execution_ids": [str(execution.id) for execution in executions],
         "created_at": run.created_at.isoformat(),
@@ -425,3 +525,110 @@ def create_run(
         body=response,
     )
     return CreateRunResult(response=response, replayed=False)
+
+
+def retry_failed_run(
+    session: Session,
+    *,
+    run_id: uuid.UUID,
+    idempotency_key: str,
+    actor_id: str,
+    request_id: str | None,
+    runtime_settings: Settings | None = None,
+) -> CreateRunResult:
+    """Create one immutable child Run for retry-safe failed source cases.
+
+    A manual retry never reopens or mutates the completed source Run. It reuses
+    the immutable Golden/Target versions while freezing the runtime that will
+    actually execute the child Run. Outcomes with ambiguous delivery are
+    deliberately excluded because replaying a possibly delivered side effect
+    would be unsafe.
+    """
+
+    source = session.scalar(
+        select(EvaluationRun)
+        .where(EvaluationRun.id == run_id)
+        .with_for_update()
+    )
+    if source is None:
+        raise RunNotFoundError("run not found")
+    project = session.get(Project, source.project_id)
+    if project is None:
+        raise RunPreconditionError("run project not found")
+
+    route_key = f"POST /v1/runs/{source.id}/retry"
+    payload: dict[str, Any] = {}
+    request_hash = canonical_request_hash(payload)
+    stored = find_stored_response(
+        session,
+        workspace_id=project.workspace_id,
+        route_key=route_key,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+    )
+    if stored is not None:
+        return CreateRunResult(response=stored.body, replayed=True)
+
+    if source.state != EvaluationRunState.COMPLETED.value:
+        raise RunPreconditionError("only a COMPLETED Run can retry failed cases")
+    if source.retry_of_run_id is not None:
+        raise RunPreconditionError("a manual retry Run cannot be retried again")
+    if session.scalar(
+        select(EvaluationRun.id).where(EvaluationRun.retry_of_run_id == source.id)
+    ) is not None:
+        raise RunPreconditionError("this Run already has a manual retry")
+
+    _validate_baseline_report_evidence(
+        session,
+        baseline=source,
+        project=project,
+    )
+    eligible_keys = load_retryable_case_stable_keys(session, source)
+    eligible_case_ids = tuple(
+        row.test_case_id
+        for row in session.execute(
+            select(CaseExecution.test_case_id, TestCase.stable_key)
+            .join(TestCase, TestCase.id == CaseExecution.test_case_id)
+            .where(
+                CaseExecution.run_id == source.id,
+                CaseExecution.processing_state == CaseExecutionState.TERMINAL.value,
+            )
+            .order_by(TestCase.stable_key)
+        )
+        if row.stable_key in eligible_keys
+    )
+    if not eligible_case_ids:
+        raise RunPreconditionError("Run has no retry-safe failed cases")
+
+    judge_value = source.frozen_snapshot.get("judge")
+    judge_enabled = (
+        bool(judge_value.get("enabled")) if isinstance(judge_value, dict) else False
+    )
+    try:
+        command = RunCreate(
+            golden_set_version_id=source.golden_set_version_id,
+            target_version_id=source.target_version_id,
+            baseline_run_id=source.id,
+            mode=source.mode,
+            enable_judge=judge_enabled,
+            limits=dict(source.limits),
+            gate_policy=dict(source.gate_policy),
+        )
+    except ValueError as exc:
+        raise RunPreconditionError("source Run has an invalid frozen command") from exc
+
+    return create_run(
+        session,
+        project_id=project.id,
+        command=command,
+        idempotency_key=idempotency_key,
+        actor_id=actor_id,
+        request_id=request_id,
+        runtime_settings=runtime_settings,
+        creation_overrides=RunCreationOverrides(
+            route_key=route_key,
+            request_payload=payload,
+            selected_case_ids=eligible_case_ids,
+            retry_of_run_id=source.id,
+        ),
+    )

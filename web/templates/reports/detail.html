@@ -1,0 +1,230 @@
+{% extends "layout.html" %}
+
+{% block title %}Report {{ (report|default({}, true)).get('id', '')|e }} · AgentProof{% endblock %}
+
+{% block content %}
+  {% set report = report|default({}, true) %}
+  {% set failed_cases = failed_cases|default([], true) %}
+  {% set human_reviews = human_reviews|default([], true) %}
+  {% set shares = shares|default([], true) %}
+  {% set downloads = downloads|default([], true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ runs_url|e }}">{{ project_name|e }} · Runs</a></li>
+      <li><a href="{{ run_url|e }}">Run {{ report.run_id|e }}</a></li>
+      <li aria-current="page">Report {{ report.id|e }}</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <div class="inline-actions">
+        <h1>验收报告</h1>
+        <span class="status-badge status-badge--{{ report.decision|lower|replace('_', '-')|e }}">{{ report.decision|e }}</span>
+        <span class="status-badge">{{ report.confidence|e }} confidence</span>
+      </div>
+      <p><code>{{ report.id|e }}</code> · Report v{{ report.report_version|e }} · checksum {{ report.checksum[:12]|e }}…</p>
+    </div>
+    <a class="button button--secondary" href="{{ run_url|e }}">返回 Run</a>
+  </header>
+
+  <div class="notice" role="status">
+    <strong>内部报告视图。</strong>
+    <span>访问控制由部署入口负责；本页校验 Report checksum 与 workspace/project 归属，且禁止缓存。公开访问只能使用可撤销的分享链接。</span>
+  </div>
+
+  <nav class="report-tabs" aria-label="报告内容" role="tablist" data-report-tabs>
+    <a id="tab-overview" href="#overview" role="tab" aria-controls="overview" aria-selected="true">概览</a>
+    <a id="tab-failures" href="#failures" role="tab" aria-controls="failures" aria-selected="false">失败详情 <span>{{ failed_cases|length }}</span></a>
+    <a id="tab-reviews" href="#reviews" role="tab" aria-controls="reviews" aria-selected="false">人工抽检 <span>{{ human_reviews|length }}</span></a>
+    <a id="tab-comparison" href="#comparison" role="tab" aria-controls="comparison" aria-selected="false">版本对比</a>
+    <a id="tab-sharing" href="#sharing" role="tab" aria-controls="sharing" aria-selected="false">分享与导出</a>
+  </nav>
+
+  <section id="overview" class="card report-panel" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+    <div class="section-heading">
+      <div>
+        <h2 id="overview-title">概览</h2>
+        <p>结论来自已冻结的确定性 Gate；Judge 只提供受约束的辅助证据。</p>
+      </div>
+    </div>
+    {% if report.gate_reasons %}
+      <h3>Gate reasons</h3>
+      <ul>{% for reason in report.gate_reasons %}<li>{{ reason|e }}</li>{% endfor %}</ul>
+    {% else %}
+      <p class="muted">报告未记录 Gate reason。</p>
+    {% endif %}
+
+    <div class="layout-sidebar">
+      <div>
+        <h3>已测量指标</h3>
+        <pre class="subtle-card mono report-json">{{ metrics_json|e }}</pre>
+      </div>
+      <div>
+        <h3>风险摘要</h3>
+        <pre class="subtle-card mono report-json">{{ risk_summary_json|e }}</pre>
+      </div>
+    </div>
+
+    <details><summary>评测范围</summary><pre class="subtle-card mono report-json">{{ scope_json|e }}</pre></details>
+    <details><summary>版本快照</summary><pre class="subtle-card mono report-json">{{ version_snapshot_json|e }}</pre></details>
+    {% if report.baseline_version_snapshot %}<details><summary>Baseline 版本快照</summary><pre class="subtle-card mono report-json">{{ baseline_version_snapshot_json|e }}</pre></details>{% endif %}
+    <details><summary>资源统计</summary><pre class="subtle-card mono report-json">{{ resource_statistics_json|e }}</pre></details>
+    <details><summary>Judge calibration</summary><pre class="subtle-card mono report-json">{{ judge_calibration_json|e }}</pre></details>
+    <details><summary>方法</summary><pre class="subtle-card mono report-json">{{ methodology_json|e }}</pre></details>
+    <h3>限制</h3>
+    {% if report.limitations %}
+      <ul>{% for limitation in report.limitations %}<li>{{ limitation|e }}</li>{% endfor %}</ul>
+    {% else %}
+      <p class="muted">报告未记录额外限制。</p>
+    {% endif %}
+  </section>
+
+  <section id="failures" class="card report-panel" role="tabpanel" aria-labelledby="tab-failures" tabindex="0">
+    <div class="section-heading">
+      <div><h2 id="failures-title">失败详情</h2><p>只列出实际持久化的非 PASS Case，不推断缺失结果。</p></div>
+    </div>
+    {% if failed_cases %}
+      <div role="region" aria-label="失败 Case 列表" tabindex="0">
+        <table>
+          <thead><tr><th scope="col">Stable key</th><th scope="col">Outcome</th><th scope="col">Delivery</th><th scope="col">错误</th><th scope="col">证据</th></tr></thead>
+          <tbody>
+            {% for case in failed_cases %}
+              <tr>
+                <th scope="row"><code>{{ case.stable_key|e }}</code></th>
+                <td>{{ case.outcome|e }}</td>
+                <td>{{ case.delivery_status|e }}</td>
+                <td>
+                  {{ case.error_code|default('—', true)|e }}
+                  {% if case.error_detail %}<details><summary>脱敏详情</summary><p>{{ case.error_detail|e }}</p></details>{% endif %}
+                </td>
+                <td><a href="{{ case.detail_url|e }}">查看 Case 证据</a></td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state"><p>此报告对应的 Run 没有已持久化的非 PASS Case。</p></div>
+    {% endif %}
+  </section>
+
+  <section id="reviews" class="card report-panel" role="tabpanel" aria-labelledby="tab-reviews" tabindex="0">
+    <div class="section-heading">
+      <div><h2 id="reviews-title">人工抽检</h2><p>展示 append-only HumanReview；人工决定不会覆盖原始自动结果。</p></div>
+    </div>
+    {% if human_reviews %}
+      <div role="region" aria-label="人工抽检列表" tabindex="0">
+        <table>
+          <thead><tr><th scope="col">Case</th><th scope="col">原始判定</th><th scope="col">人工决定</th><th scope="col">审阅者 / 时间</th><th scope="col">理由</th></tr></thead>
+          <tbody>
+            {% for review in human_reviews %}
+              <tr>
+                <th scope="row"><a href="{{ review.detail_url|e }}"><code>{{ review.stable_key|e }}</code></a></th>
+                <td>{{ review.automatic_source|e }} · {{ review.original_verdict|e }}</td>
+                <td>{{ review.decision|e }} · round {{ review.review_round|e }}</td>
+                <td>{{ review.operator_id|e }}<br><small>{{ review.reviewed_at|e }}</small></td>
+                <td>{{ review.reason|e }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state"><p>此 Run 尚无人工抽检记录；页面不会把“无记录”解释为人工确认通过。</p></div>
+    {% endif %}
+  </section>
+
+  <section id="comparison" class="card report-panel" role="tabpanel" aria-labelledby="tab-comparison" tabindex="0">
+    <div class="section-heading">
+      <div><h2 id="comparison-title">版本对比</h2><p>只展示按 stable key 配对并持久化的 Comparison。</p></div>
+    </div>
+    {% if comparison %}
+      <p>
+        <span class="status-badge">{{ 'STRICTLY COMPARABLE' if comparison.strictly_comparable else 'LIMITED COMPARABILITY' }}</span>
+        · Comparison <code>{{ comparison.id|e }}</code>
+        · Baseline <a href="{{ baseline_run_url|e }}"><code>{{ comparison.baseline_run_id|e }}</code></a>
+        · Candidate <code>{{ comparison.candidate_run_id|e }}</code>
+      </p>
+      <dl>
+        <dt>配对 Case</dt><dd>{{ comparison.paired_case_count|e }}</dd>
+        <dt>仅 Baseline</dt><dd>{{ comparison.baseline_only_case_count|e }}</dd>
+        <dt>仅 Candidate</dt><dd>{{ comparison.candidate_only_case_count|e }}</dd>
+      </dl>
+      {% if comparison.comparability_reasons %}
+        <h3>可比性限制</h3>
+        <ul>{% for reason in comparison.comparability_reasons %}<li>{{ reason|e }}</li>{% endfor %}</ul>
+      {% endif %}
+      <details open><summary>配对变化</summary><pre class="subtle-card mono report-json">{{ paired_changes_json|e }}</pre></details>
+      <details><summary>Raw pair counts</summary><pre class="subtle-card mono report-json">{{ comparison_raw_pairs_json|e }}</pre></details>
+      <details><summary>Categories</summary><pre class="subtle-card mono report-json">{{ comparison_categories_json|e }}</pre></details>
+      <details><summary>Statistics</summary><pre class="subtle-card mono report-json">{{ comparison_statistics_json|e }}</pre></details>
+    {% elif comparison_problem %}
+      <div class="notice notice--danger" role="status"><strong>Comparison 不可用。</strong><span>{{ comparison_problem|e }}</span></div>
+    {% elif baseline_run_id %}
+      <div class="empty-state"><p>Run 已记录 Baseline，但当前没有可展示的 Comparison。</p></div>
+    {% else %}
+      <div class="empty-state"><p>此 Run 未选择 Baseline，因此没有版本比较。</p></div>
+    {% endif %}
+  </section>
+
+  <section id="sharing" class="card report-panel" role="tabpanel" aria-labelledby="tab-sharing" tabindex="0">
+    <div class="section-heading">
+      <div><h2 id="sharing-title">分享与导出</h2><p>导出内容来自 checksum 校验后的不可变 Artifact；分享 token 仅在创建响应中显示。</p></div>
+    </div>
+
+    <h3>导出</h3>
+    <div class="inline-actions">
+      {% for download in downloads %}
+        <a class="button button--secondary" href="{{ download.url|e }}">下载 {{ download.format|upper|e }}</a>
+      {% endfor %}
+    </div>
+
+    <h3>创建可撤销分享</h3>
+    {% if share_ttl_valid %}
+      <form method="post"
+            action="{{ share_create_url|e }}"
+            data-report-share
+            data-idempotency-key="{{ share_idempotency_key|e }}">
+        <div class="field">
+          <label for="share-ttl">有效期（小时，最大 {{ share_ttl_hours|e }}）</label>
+          <input id="share-ttl" name="ttl_hours" type="number" min="1" max="{{ share_ttl_hours|e }}" value="{{ share_ttl_hours|e }}" required>
+        </div>
+        <div class="button-row"><button class="button" type="submit">创建分享链接</button></div>
+        <div class="notice" data-share-result role="status" aria-live="polite" hidden></div>
+      </form>
+      <noscript><p class="notice notice--warning">创建分享需要浏览器脚本为 JSON API 请求添加 Idempotency-Key。</p></noscript>
+    {% else %}
+      <div class="notice notice--danger"><strong>分享配置不可用。</strong><span>TTL 配置不在允许范围内，未提供创建入口。</span></div>
+    {% endif %}
+
+    <h3>已有分享</h3>
+    {% if share_problem %}<div class="notice notice--danger"><strong>部分记录已隐藏。</strong><span>检测到 workspace 归属不一致。</span></div>{% endif %}
+    {% if shares %}
+      <ul class="plain-list">
+        {% for share in shares %}
+          <li class="subtle-card">
+            <p><code>{{ share.id|e }}</code> <span class="status-badge">{{ share.state|e }}</span></p>
+            <p class="muted">创建：{{ share.created_at|e }} · 到期：{{ share.expires_at|e }} · 访问：{{ share.access_count|e }}</p>
+            {% if share.state == 'ACTIVE' %}
+              <form method="post"
+                    action="{{ share.revoke_url|e }}"
+                    data-share-revoke
+                    data-idempotency-key="{{ share.revoke_idempotency_key|e }}">
+                <div class="field">
+                  <label for="revoke-reason-{{ loop.index }}">撤销理由</label>
+                  <input id="revoke-reason-{{ loop.index }}" name="reason" type="text" minlength="3" maxlength="1000" required>
+                </div>
+                <button class="button button--danger" type="submit">撤销分享</button>
+                <p class="field-hint" data-command-status role="status" aria-live="polite"></p>
+              </form>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <div class="empty-state"><p>尚未创建分享链接。</p></div>
+    {% endif %}
+  </section>
+{% endblock %}

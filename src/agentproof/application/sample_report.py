@@ -1898,6 +1898,7 @@ def _validate_builtin_golden_provenance(
         expected_structured_spec,
         capabilities,
         rubric_checksum=rubric.checksum,
+        input_metadata=spec.input_metadata,
     )
     if spec.checksum != expected_spec_checksum:
         raise SampleReportPublicationError(

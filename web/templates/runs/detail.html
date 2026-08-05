@@ -25,11 +25,15 @@
       </div>
       <p><code>{{ run.id|e }}</code> · {{ run.mode|e }} · {{ target_name|e }} / {{ target_version_name|e }}</p>
     </div>
-    {% if cancel_allowed %}
-      <form method="post" action="{{ cancel_url|e }}" hx-post="{{ cancel_url|e }}" hx-confirm="取消只会协作式停止未完成工作。确定继续吗？" hx-disabled-elt="button[type='submit']">
-        <button class="button button--danger" type="submit">取消 Run</button>
-      </form>
-    {% endif %}
+    <div class="inline-actions">
+      {% if report %}<a class="button" href="{{ report.detail_url|e }}">查看报告</a>{% endif %}
+      {% if comparison and comparison.detail_url %}<a class="button button--secondary" href="{{ comparison.detail_url|e }}">查看版本比较</a>{% endif %}
+      {% if cancel_allowed %}
+        <form method="post" action="{{ cancel_url|e }}" hx-post="{{ cancel_url|e }}" hx-confirm="取消只会协作式停止未完成工作。确定继续吗？" hx-disabled-elt="button[type='submit']">
+          <button class="button button--danger" type="submit">取消 Run</button>
+        </form>
+      {% endif %}
+    </div>
   </header>
 
   {% if form_errors %}
@@ -38,6 +42,67 @@
       <ul>{% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
     </section>
   {% endif %}
+
+  <div class="layout-sidebar">
+    <section class="card" aria-labelledby="report-entry-title">
+      <h2 id="report-entry-title">报告与版本比较</h2>
+      {% if report %}
+        <p>
+          <span class="status-badge">{{ report.decision|e }}</span>
+          <strong>Report v{{ report.report_version|e }}</strong> · {{ report.confidence|e }} confidence
+        </p>
+        <p><a href="{{ report.detail_url|e }}">打开报告概览、失败详情、人工抽检、分享与导出</a></p>
+      {% elif report_problem %}
+        <div class="notice notice--danger" role="status"><strong>报告不可用。</strong><span>{{ report_problem|e }}</span></div>
+      {% else %}
+        <div class="empty-state"><p>当前尚无已生成报告；页面不会用占位数字冒充测量结果。</p></div>
+      {% endif %}
+
+      {% if comparison %}
+        <p>
+          版本比较：
+          <span class="status-badge">{{ 'STRICT' if comparison.strictly_comparable else 'LIMITED' }}</span>
+          · <code>{{ comparison.id|e }}</code>
+          · 已配对 {{ comparison.paired_case_count|e }} 条
+          {% if comparison.detail_url %}· <a href="{{ comparison.detail_url|e }}">查看比较证据</a>{% endif %}
+        </p>
+      {% elif comparison_problem %}
+        <div class="notice notice--danger" role="status"><strong>比较不可用。</strong><span>{{ comparison_problem|e }}</span></div>
+      {% elif comparison_pending %}
+        <p class="muted">已冻结 Baseline；Comparison 尚未生成或仍在处理。</p>
+      {% else %}
+        <p class="muted">此 Run 未选择 Baseline，不会生成版本比较。</p>
+      {% endif %}
+    </section>
+
+    <aside class="card" aria-labelledby="retry-title">
+      <h2 id="retry-title">失败项重试</h2>
+      {% if retry_child_url %}
+        <p>此 Run 已有一个不可变的失败项重试 Run。</p>
+        <a href="{{ retry_child_url|e }}">查看失败项重试 Run</a>
+      {% elif retry_allowed %}
+        <p>将只复制 {{ retryable_cases|length }} 条由冻结 cutoff 与 HumanReview effective verdict 判定为可安全重试的失败项，源 Run 与结果不会被修改。</p>
+        <ul>
+          {% for case in retryable_cases %}
+            <li><code>{{ case.stable_key|e }}</code></li>
+          {% endfor %}
+        </ul>
+        <form method="post"
+              action="{{ retry_url|e }}"
+              data-run-retry
+              data-idempotency-key="{{ retry_idempotency_key|e }}"
+              data-redirect-base="/ui/runs/">
+          <button class="button" type="submit">创建失败项重试 Run</button>
+          <p class="field-hint" data-command-status role="status" aria-live="polite">请求会携带唯一 Idempotency-Key。</p>
+        </form>
+        <noscript><p class="notice notice--warning">此操作需要浏览器脚本为 API 请求添加 Idempotency-Key。</p></noscript>
+      {% else %}
+        <p class="muted">{{ retry_unavailable_reason|e }}</p>
+      {% endif %}
+    </aside>
+  </div>
+
+  <div class="section-gap"></div>
 
   <section class="card" aria-labelledby="run-progress-title">
     <div class="section-heading">
@@ -58,6 +123,8 @@
       <dl>
         <dt>Golden Set</dt><dd>{{ golden_set_name|e }}</dd>
         <dt>TargetVersion</dt><dd>{{ target_name|e }} / {{ target_version_name|e }}</dd>
+        {% if baseline_run_url %}<dt>Baseline Run</dt><dd><a href="{{ baseline_run_url|e }}">{{ run.baseline_run_id|e }}</a></dd>{% endif %}
+        {% if retry_source_url %}<dt>失败项重试来源</dt><dd><a href="{{ retry_source_url|e }}">{{ run.retry_of_run_id|e }}</a></dd>{% endif %}
         <dt>创建时间</dt><dd>{{ run.created_at|e }}</dd>
         <dt>更新时间</dt><dd>{{ run.updated_at|e }}</dd>
       </dl>

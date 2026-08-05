@@ -8,6 +8,7 @@
   {% set field_errors = field_errors|default({}, true) %}
   {% set selected_dimensions = values.get('quality_dimensions', []) %}
   {% set selected_source = values.get('target_source', 'demo') %}
+  {% set inputs_locked = spec_version_id|default('', true) %}
   {% set project_name = project_name|default('当前项目', true) %}
 
   <nav class="breadcrumb" aria-label="面包屑">
@@ -43,6 +44,18 @@
     </section>
   {% endif %}
 
+  {% if inputs_locked %}
+    <div class="notice" role="status">
+      <strong>Spec 输入已版本化冻结。</strong>
+      <span>本页只允许继续提取和审核能力点；PRD、质量维度或目标来源的修改必须创建新的 SpecVersion，当前版本不会静默改写。</span>
+      {% if selected_source is none %}<span>该历史版本未记录目标来源，界面不会推断或代填来源。</span>{% endif %}
+    </div>
+  {% else %}
+    <div class="notice" role="status">
+      <span>请先保存草稿；保存后才能提取能力与风险。</span>
+    </div>
+  {% endif %}
+
   <form class="card"
         method="post"
         action="{{ save_spec_url|default('/ui/spec-versions', true)|e }}"
@@ -65,6 +78,7 @@
                   rows="14"
                   maxlength="10000"
                   required
+                  {% if inputs_locked %}readonly{% endif %}
                   data-character-count="prd-text-count"
                   {% if field_errors.get('prd_text') %}aria-invalid="true" aria-describedby="prd-text-error"{% else %}aria-describedby="prd-text-hint prd-text-count"{% endif %}>{{ values.get('prd_text', '')|e }}</textarea>
         {% if field_errors.get('prd_text') %}
@@ -90,7 +104,7 @@
             ('efficiency', '延迟、Token 与预算')
           ] %}
             <label class="choice-card">
-              <input type="checkbox" name="quality_dimensions" value="{{ value|e }}" {% if value in selected_dimensions %}checked{% endif %}>
+              <input type="checkbox" name="quality_dimensions" value="{{ value|e }}" {% if value in selected_dimensions %}checked{% endif %} {% if inputs_locked %}disabled{% endif %}>
               <span>{{ label|e }}</span>
             </label>
           {% endfor %}
@@ -102,15 +116,15 @@
         <p class="field-hint">这里只记录来源计划；连接、Dry Run 与运行属于后续阶段。</p>
         <div class="choice-grid choice-grid--three">
           <label class="choice-card">
-            <input type="radio" name="target_source" value="demo" {% if selected_source == 'demo' %}checked{% endif %}>
+            <input type="radio" name="target_source" value="demo" {% if selected_source == 'demo' %}checked{% endif %} {% if inputs_locked %}disabled{% endif %}>
             <span><strong>内置 Demo</strong><small>推荐起点；完全虚构且无需密钥。</small></span>
           </label>
           <label class="choice-card">
-            <input type="radio" name="target_source" value="jsonl" {% if selected_source == 'jsonl' %}checked{% endif %}>
+            <input type="radio" name="target_source" value="jsonl" {% if selected_source == 'jsonl' %}checked{% endif %} {% if inputs_locked %}disabled{% endif %}>
             <span><strong>JSONL 回放</strong><small>离线轨迹，不发起外部请求。</small></span>
           </label>
           <label class="choice-card">
-            <input type="radio" name="target_source" value="http_allowlisted" {% if selected_source == 'http_allowlisted' %}checked{% endif %}>
+            <input type="radio" name="target_source" value="http_allowlisted" {% if selected_source == 'http_allowlisted' %}checked{% endif %} {% if inputs_locked %}disabled{% endif %}>
             <span><strong>白名单 HTTP</strong><small>仅维护者预配置的测试目标。</small></span>
           </label>
         </div>
@@ -119,21 +133,25 @@
 
     <div class="button-row">
       <span id="spec-save-status" class="muted" role="status" aria-live="polite">{% if spec_version_id|default('', true) %}已加载已保存版本{% else %}尚未保存{% endif %}</span>
-      <button class="button button--secondary" type="submit">
-        <span class="spinner htmx-indicator" aria-hidden="true"></span>
-        <span class="button-label">保存草稿</span>
-      </button>
-      <button class="button"
-              type="submit"
-              formaction="{{ normalize_spec_url|default('/ui/spec-versions/' ~ (spec_version_id|default('', true)) ~ '/normalize', true)|e }}"
-              hx-post="{{ normalize_spec_url|default('/ui/spec-versions/' ~ (spec_version_id|default('', true)) ~ '/normalize', true)|e }}"
-              hx-include="closest form"
-              hx-target="#capability-review"
-              hx-swap="outerHTML"
-              data-request-message="正在提取能力与风险…">
-        <span class="spinner htmx-indicator" aria-hidden="true"></span>
-        <span class="button-label">保存并提取能力与风险</span>
-      </button>
+      {% if not inputs_locked %}
+        <button class="button button--secondary" type="submit">
+          <span class="spinner htmx-indicator" aria-hidden="true"></span>
+          <span class="button-label">保存草稿</span>
+        </button>
+      {% endif %}
+      {% if inputs_locked %}
+        <button class="button"
+                type="submit"
+                formaction="{{ normalize_spec_url|e }}"
+                hx-post="{{ normalize_spec_url|e }}"
+                hx-include="closest form"
+                hx-target="#capability-review"
+                hx-swap="outerHTML"
+                data-request-message="正在提取能力与风险…">
+          <span class="spinner htmx-indicator" aria-hidden="true"></span>
+          <span class="button-label">提取能力与风险</span>
+        </button>
+      {% endif %}
     </div>
   </form>
 

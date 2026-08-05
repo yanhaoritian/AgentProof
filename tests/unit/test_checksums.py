@@ -66,6 +66,24 @@ def test_spec_checksum_is_order_independent_but_content_sensitive() -> None:
     )
 
 
+def test_spec_checksum_binds_input_metadata_without_rewriting_legacy_rows() -> None:
+    legacy = spec_content_checksum({"source_name": "prd.txt"}, [])
+    assert legacy == spec_content_checksum(
+        {"source_name": "prd.txt"}, [], input_metadata={}
+    )
+
+    demo = {
+        "quality_dimensions": ["task_understanding"],
+        "target_source": "demo",
+    }
+    jsonl = {**demo, "target_source": "jsonl"}
+    assert spec_content_checksum(
+        {"source_name": "prd.txt"}, [], input_metadata=demo
+    ) != spec_content_checksum(
+        {"source_name": "prd.txt"}, [], input_metadata=jsonl
+    )
+
+
 def test_golden_checksum_is_order_independent() -> None:
     fields = {
         "suite_version": "v1",

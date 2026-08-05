@@ -36,6 +36,42 @@ class ComparisonResponse(BaseModel):
     created_at: datetime
 
 
+class ComparisonEnsure(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    baseline_run_id: uuid.UUID
+    candidate_run_id: uuid.UUID
+
+    @model_validator(mode="after")
+    def runs_are_distinct(self) -> "ComparisonEnsure":
+        if self.baseline_run_id == self.candidate_run_id:
+            raise ValueError("baseline and candidate Runs must be distinct")
+        return self
+
+
+class ComparisonOperationResponse(BaseModel):
+    operation_id: uuid.UUID
+    operation_status: Literal["PENDING", "SUCCEEDED"]
+    job_id: uuid.UUID
+    job_state: Literal["READY", "LEASED", "RETRY_WAIT", "SUCCEEDED"]
+    comparison_id: uuid.UUID | None
+    baseline_run_id: uuid.UUID
+    candidate_run_id: uuid.UUID
+
+    @model_validator(mode="after")
+    def operation_fields_are_consistent(self) -> "ComparisonOperationResponse":
+        if self.operation_id != self.job_id:
+            raise ValueError("operation_id must identify the compare Job")
+        if self.baseline_run_id == self.candidate_run_id:
+            raise ValueError("baseline and candidate Runs must be distinct")
+        if self.operation_status == "PENDING":
+            if self.job_state == "SUCCEEDED" or self.comparison_id is not None:
+                raise ValueError("pending comparison operation has terminal data")
+        elif self.job_state != "SUCCEEDED" or self.comparison_id is None:
+            raise ValueError("succeeded comparison operation requires its Comparison")
+        return self
+
+
 class ReportResponse(BaseModel):
     id: uuid.UUID
     workspace_id: uuid.UUID
@@ -107,6 +143,8 @@ ReportDownloadFormat = Literal["json", "html", "csv"]
 
 
 __all__ = [
+    "ComparisonEnsure",
+    "ComparisonOperationResponse",
     "ComparisonResponse",
     "ReportDownloadFormat",
     "ReportResponse",

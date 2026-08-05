@@ -822,7 +822,18 @@ async def _invoke_adapter(bundle: InvocationBundle, settings: Settings) -> Adapt
             )
             credential_headers = _credential_headers(bundle)
             sensitive_values = _secret_redaction_values(credential_headers)
-        except (PydanticValidationError, RunnerContractError):
+            adapter = GenericHttpAdapter(
+                http_config,
+                url_policy=TargetUrlPolicy(
+                    allowed_hosts=settings.allowed_target_host_set,
+                    allowed_ports=settings.allowed_target_port_set,
+                    allow_http=settings.allow_http_targets,
+                    allowed_http_hosts=settings.allowed_http_target_host_set,
+                    allowed_private_hosts=settings.allowed_private_target_host_set,
+                ),
+                credential_headers=credential_headers,
+            )
+        except (PydanticValidationError, RunnerContractError, ValueError):
             return AdapterOutcome(
                 _failure_result(
                     bundle,
@@ -832,17 +843,6 @@ async def _invoke_adapter(bundle: InvocationBundle, settings: Settings) -> Adapt
                 ),
                 provisional_outcome=CaseOutcome.TARGET_ERROR,
             )
-        adapter = GenericHttpAdapter(
-            http_config,
-            url_policy=TargetUrlPolicy(
-                allowed_hosts=settings.allowed_target_host_set,
-                allowed_ports=settings.allowed_target_port_set,
-                allow_http=settings.allow_http_targets,
-                allowed_http_hosts=settings.allowed_http_target_host_set,
-                allowed_private_hosts=settings.allowed_private_target_host_set,
-            ),
-            credential_headers=credential_headers,
-        )
         try:
             return AdapterOutcome(
                 await adapter.invoke(bundle.case, bundle.context),

@@ -28,7 +28,7 @@ x-app: &app
 
 services:
   postgres:
-    image: postgres:16.9-alpine
+    image: postgres:16.9-alpine@sha256:7c688148e5e156d0e86df7ba8ae5a05a2386aaec1e2ad8e6d11bdf10504b1fb7
     environment:
       POSTGRES_DB: agentproof
       POSTGRES_USER: agentproof
@@ -165,12 +165,12 @@ services:
     networks: [data]
 
   gateway:
-    image: caddy:2.10.0-alpine
+    image: caddy:2.10.0-alpine@sha256:ae4458638da8e1a91aafffb231c5f8778e964bca650c8a8cb23a7e8ac557aa3c
     depends_on:
       api:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${AGENTPROOF_GATEWAY_PORT:-8000}:8000"
     volumes:
       - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
     restart: unless-stopped

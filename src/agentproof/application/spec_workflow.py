@@ -65,6 +65,7 @@ def _spec_payload(spec: SpecVersion, capabilities: list[Capability]) -> dict[str
         "version_no": spec.version_no,
         "status": spec.status,
         "structured_spec": spec.structured_spec,
+        "input_metadata": spec.input_metadata,
         "checksum": spec.checksum,
         "raw_artifact_id": str(spec.raw_artifact_id) if spec.raw_artifact_id else None,
         "confirmed_by": spec.confirmed_by,
@@ -122,6 +123,7 @@ def _current_spec_checksum(
         items,
         raw_artifact_sha256=artifact.sha256 if artifact else None,
         rubric_checksum=rubric.checksum if rubric else None,
+        input_metadata=spec.input_metadata,
     )
 
 
@@ -171,8 +173,12 @@ def create_spec_version(
         or 0
     ) + 1
     structured_spec = {"source_name": command.source_name}
+    input_metadata = command.input_metadata.model_dump(mode="json")
     checksum = spec_content_checksum(
-        structured_spec, [], raw_artifact_sha256=artifact.sha256
+        structured_spec,
+        [],
+        raw_artifact_sha256=artifact.sha256,
+        input_metadata=input_metadata,
     )
     spec = SpecVersion(
         project_id=project.id,
@@ -180,6 +186,7 @@ def create_spec_version(
         version_no=version_no,
         status=SpecVersionState.DRAFT.value,
         structured_spec=structured_spec,
+        input_metadata=input_metadata,
         checksum=checksum,
     )
     session.add(spec)
@@ -198,6 +205,8 @@ def create_spec_version(
             "artifact_id": str(artifact.id),
             "artifact_sha256": artifact.sha256,
             "version_no": version_no,
+            "input_metadata": input_metadata,
+            "checksum": checksum,
         },
     )
     session.flush()

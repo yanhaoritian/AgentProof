@@ -50,7 +50,8 @@ $previousAppImage = [Environment]::GetEnvironmentVariable("AGENTPROOF_APP_IMAGE"
 Push-Location -LiteralPath $repoRoot
 try {
     $codeSha = Get-CleanHeadSha
-    $appImage = "agentproof-app:git-$codeSha"
+    # Never retag the release image that may back an already-running stack.
+    $appImage = "agentproof-app:self-test-git-$codeSha"
     $env:AGENTPROOF_CODE_SHA = $codeSha
     $env:AGENTPROOF_IMAGE_DIGEST = "sha256:{0}" -f (('0' * 64) -join '')
     $env:AGENTPROOF_APP_IMAGE = $appImage

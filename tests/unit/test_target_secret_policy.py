@@ -43,3 +43,12 @@ def test_target_version_accepts_dedicated_target_secret_namespace() -> None:
     )
 
     assert command.secret_ref == "env:AGENTPROOF_TARGET_SECRET_SUPPORTDESK"
+
+
+def test_http_target_rejects_secret_and_ordinary_header_name_collision() -> None:
+    payload = _http_version("env:AGENTPROOF_TARGET_SECRET_SUPPORTDESK")
+    payload["config"]["secret_header"] = "X-Client-Version"
+    payload["config"]["headers"] = {"x-client-version": "synthetic-non-secret"}
+
+    with pytest.raises(ValidationError, match="conflicts with a configured"):
+        TargetVersionCreate.model_validate(payload)

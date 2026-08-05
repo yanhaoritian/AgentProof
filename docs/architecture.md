@@ -50,7 +50,7 @@ sequenceDiagram
 - Golden Set：`DRAFT → GENERATING → REVIEW_REQUIRED → APPROVED`，失败进入 `GENERATION_FAILED`。
 - Target Version：`DRAFT → VALIDATING → READY | VALIDATION_FAILED`。
 - Run：`CREATED → QUEUED → PREPARING → RUNNING → CHECKING → JUDGING → DIAGNOSING → COMPARING → REPORTING → COMPLETED`；允许的取消和失败边严格定义。
-- Job：`QUEUED → LEASED → SUCCEEDED`，或显式 retry/dead 路径；没有虚构的 `CANCELLED` Job 状态。
+- Job：`READY → LEASED → SUCCEEDED`，或显式 retry/dead 路径；没有虚构的 `CANCELLED` Job 状态。
 
 非法边由 `src/agentproof/domain/state_machines.py` 拒绝，数据库 Check Constraint 提供第二道防线。
 

@@ -162,6 +162,19 @@ def _job_dedupe_key(*, run_id: uuid.UUID, scope: str, kind: str, version: str) -
     return hashlib.sha256(f"{run_id}:{scope}:{kind}:{version}".encode("utf-8")).hexdigest()
 
 
+def compare_job_dedupe_key(
+    *, candidate_run_id: uuid.UUID, baseline_run_id: uuid.UUID
+) -> str:
+    """Return the one durable compare-stage Job key for a frozen Run pair."""
+
+    return _job_dedupe_key(
+        run_id=candidate_run_id,
+        scope=str(baseline_run_id),
+        kind=COMPARE_JOB_KIND,
+        version=COMPARE_STAGE_VERSION,
+    )
+
+
 def _enqueue_job(
     session: Any,
     *,
@@ -736,6 +749,67 @@ def _comparison_categories(result: ComparisonResult) -> dict[str, Any]:
     }
 
 
+def build_comparison_contract(
+    session: Any,
+    *,
+    baseline: EvaluationRun,
+    candidate: EvaluationRun,
+) -> dict[str, Any]:
+    """Rebuild the exact immutable fields persisted for a Run comparison.
+
+    The API uses the same projection to validate an already-created Comparison;
+    it never creates comparison data outside the leased worker transaction.
+    """
+
+    (
+        baseline_contract,
+        candidate_contract,
+        baseline_fixture,
+        candidate_fixture,
+        baseline_harness,
+        candidate_harness,
+    ) = _intersection_hashes(baseline, candidate)
+    result = compare_snapshots(
+        ComparisonSnapshot(
+            contract_hash=baseline_contract,
+            fixture_hash=baseline_fixture,
+            harness_hash=baseline_harness,
+            cases=_comparison_cases(session, baseline.id),
+        ),
+        ComparisonSnapshot(
+            contract_hash=candidate_contract,
+            fixture_hash=candidate_fixture,
+            harness_hash=candidate_harness,
+            cases=_comparison_cases(session, candidate.id),
+        ),
+    )
+    return {
+        "comparison_version": COMPARISON_VERSION,
+        "strictly_comparable": result.strictly_comparable,
+        "baseline_frozen_hashes": {
+            "contract_hash": baseline_contract,
+            "fixture_hash": baseline_fixture,
+            "harness_hash": baseline_harness,
+            "run_snapshot_hash": canonical_sha256(baseline.frozen_snapshot),
+        },
+        "candidate_frozen_hashes": {
+            "contract_hash": candidate_contract,
+            "fixture_hash": candidate_fixture,
+            "harness_hash": candidate_harness,
+            "run_snapshot_hash": canonical_sha256(candidate.frozen_snapshot),
+        },
+        "comparability_reasons": [
+            item.model_dump(mode="json") for item in result.comparability_issues
+        ],
+        "paired_case_count": result.counts.intersection,
+        "baseline_only_case_count": result.counts.baseline_only,
+        "candidate_only_case_count": result.counts.candidate_only,
+        "raw_pair_counts": result.counts.model_dump(mode="json"),
+        "categories": _comparison_categories(result),
+        "statistics": result.statistics.model_dump(mode="json"),
+    }
+
+
 def _process_compare(*, job_id: uuid.UUID, owner: str) -> None:
     with SessionLocal.begin() as session:
         job = _owned_job(session, job_id=job_id, owner=owner)
@@ -763,56 +837,17 @@ def _process_compare(*, job_id: uuid.UUID, owner: str) -> None:
             )
         )
         if existing is None:
-            (
-                baseline_contract,
-                candidate_contract,
-                baseline_fixture,
-                candidate_fixture,
-                baseline_harness,
-                candidate_harness,
-            ) = _intersection_hashes(baseline, candidate)
-            result = compare_snapshots(
-                ComparisonSnapshot(
-                    contract_hash=baseline_contract,
-                    fixture_hash=baseline_fixture,
-                    harness_hash=baseline_harness,
-                    cases=_comparison_cases(session, baseline.id),
-                ),
-                ComparisonSnapshot(
-                    contract_hash=candidate_contract,
-                    fixture_hash=candidate_fixture,
-                    harness_hash=candidate_harness,
-                    cases=_comparison_cases(session, candidate.id),
-                ),
+            contract = build_comparison_contract(
+                session,
+                baseline=baseline,
+                candidate=candidate,
             )
             comparison = Comparison(
                 workspace_id=job.workspace_id,
                 project_id=candidate.project_id,
                 baseline_run_id=baseline.id,
                 candidate_run_id=candidate.id,
-                comparison_version=COMPARISON_VERSION,
-                strictly_comparable=result.strictly_comparable,
-                baseline_frozen_hashes={
-                    "contract_hash": baseline_contract,
-                    "fixture_hash": baseline_fixture,
-                    "harness_hash": baseline_harness,
-                    "run_snapshot_hash": canonical_sha256(baseline.frozen_snapshot),
-                },
-                candidate_frozen_hashes={
-                    "contract_hash": candidate_contract,
-                    "fixture_hash": candidate_fixture,
-                    "harness_hash": candidate_harness,
-                    "run_snapshot_hash": canonical_sha256(candidate.frozen_snapshot),
-                },
-                comparability_reasons=[
-                    item.model_dump(mode="json") for item in result.comparability_issues
-                ],
-                paired_case_count=result.counts.intersection,
-                baseline_only_case_count=result.counts.baseline_only,
-                candidate_only_case_count=result.counts.candidate_only,
-                raw_pair_counts=result.counts.model_dump(mode="json"),
-                categories=_comparison_categories(result),
-                statistics=result.statistics.model_dump(mode="json"),
+                **contract,
             )
             session.add(comparison)
             session.flush()
@@ -986,6 +1021,16 @@ def _gate_case_facts(
             )
         )
     return tuple(facts)
+
+
+def load_frozen_gate_case_facts(
+    session: Any,
+    run: EvaluationRun,
+) -> tuple[GateCaseFact, ...]:
+    """Reconstruct the exact effective Case verdicts frozen into Report v0.2."""
+
+    cutoff = _successful_aggregation_cutoff(session, run.id)
+    return _gate_case_facts(session, run, cutoff=cutoff)
 
 
 def _frozen_judge_calibration(run: EvaluationRun) -> JudgeCalibrationSnapshot:
@@ -2261,7 +2306,10 @@ __all__ = [
     "DIAGNOSE_JOB_KIND",
     "Day5ContractError",
     "RENDER_JOB_KIND",
+    "build_comparison_contract",
+    "compare_job_dedupe_key",
     "dispatch_diagnosis_jobs",
+    "load_frozen_gate_case_facts",
     "mark_dead_day5_resource",
     "process_one_day5_job",
 ]

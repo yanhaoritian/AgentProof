@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session
 
 from agentproof.api.dependencies import get_db
 from agentproof.api.schemas.reports import (
+    ComparisonEnsure,
+    ComparisonOperationResponse,
     ComparisonResponse,
     ReportDownloadFormat,
     ReportResponse,
@@ -16,6 +18,12 @@ from agentproof.api.schemas.reports import (
     ReportShareCreateResponse,
     ReportShareRevoke,
     ReportShareRevokeResponse,
+)
+from agentproof.application.comparison_workflow import (
+    ComparisonInputError,
+    ComparisonNotFoundError,
+    ComparisonWorkflowError,
+    ensure_comparison_operation,
 )
 from agentproof.application.report_access import (
     ReportContractError,
@@ -75,6 +83,18 @@ def _raise_read_error(exc: Exception) -> None:
 
 
 def _raise_write_error(exc: Exception) -> None:
+    if isinstance(exc, ComparisonNotFoundError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+            headers=_NO_STORE_HEADERS,
+        ) from exc
+    if isinstance(exc, ComparisonInputError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+            headers=_NO_STORE_HEADERS,
+        ) from exc
     if isinstance(exc, ReportNotFoundError):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -93,6 +113,12 @@ def _raise_write_error(exc: Exception) -> None:
             detail=str(exc),
             headers=_NO_STORE_HEADERS,
         ) from exc
+    if isinstance(exc, ComparisonWorkflowError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+            headers=_NO_STORE_HEADERS,
+        ) from exc
     if isinstance(exc, (ReportContractError, IntegrityError)):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -100,6 +126,47 @@ def _raise_write_error(exc: Exception) -> None:
             headers=_NO_STORE_HEADERS,
         ) from exc
     raise exc
+
+
+def _raise_comparison_write_error(exc: Exception) -> None:
+    if isinstance(exc, IntegrityError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="comparison operation conflicts with current data",
+            headers=_NO_STORE_HEADERS,
+        ) from exc
+    _raise_write_error(exc)
+
+
+@router.post(
+    "/v1/comparisons",
+    response_model=ComparisonOperationResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def post_comparison(
+    command: ComparisonEnsure,
+    response: Response,
+    idempotency_key: IdempotencyHeader,
+    session: Session = Depends(get_db),
+    actor_id: ActorHeader = "local-user",
+    request_id: RequestHeader = None,
+) -> dict[str, object]:
+    _set_no_store(response)
+    try:
+        with session.begin():
+            result = ensure_comparison_operation(
+                session,
+                command=command,
+                idempotency_key=idempotency_key,
+                actor_id=actor_id,
+                request_id=request_id,
+            )
+    except Exception as exc:
+        _raise_comparison_write_error(exc)
+        raise AssertionError("unreachable")
+    if result.replayed:
+        response.headers["Idempotency-Replayed"] = "true"
+    return result.response
 
 
 @router.get(

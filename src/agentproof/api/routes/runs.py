@@ -17,7 +17,12 @@ from agentproof.api.schemas.runs import (
     RunCreateResponse,
     RunResponse,
 )
-from agentproof.application.create_run import RunPreconditionError, create_run
+from agentproof.application.create_run import (
+    RunNotFoundError,
+    RunPreconditionError,
+    create_run,
+    retry_failed_run,
+)
 from agentproof.application.run_workflow import (
     RunWorkflowError,
     cancel_run,
@@ -121,6 +126,37 @@ def post_cancel_run(
                 request_id=request_id,
             )
     except (RunWorkflowError, IdempotencyConflictError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if result.replayed:
+        response.headers["Idempotency-Replayed"] = "true"
+    return result.response
+
+
+@router.post(
+    "/v1/runs/{run_id}/retry",
+    response_model=RunCreateResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def post_retry_run(
+    run_id: uuid.UUID,
+    response: Response,
+    session: Session = Depends(get_db),
+    idempotency_key: str = Header(min_length=1, max_length=200, alias="Idempotency-Key"),
+    actor_id: str = Header(default="local-user", alias="X-Actor-Id"),
+    request_id: str | None = Header(default=None, alias="X-Request-Id"),
+) -> dict[str, object]:
+    try:
+        with session.begin():
+            result = retry_failed_run(
+                session,
+                run_id=run_id,
+                idempotency_key=idempotency_key,
+                actor_id=actor_id,
+                request_id=request_id,
+            )
+    except RunNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (RunPreconditionError, IdempotencyConflictError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     if result.replayed:
         response.headers["Idempotency-Replayed"] = "true"

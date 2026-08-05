@@ -190,14 +190,16 @@ a:hover {
 
 .status-badge--approved,
 .status-badge--confirmed,
-.status-badge--reviewed {
+.status-badge--reviewed,
+.status-badge--go {
   color: var(--success);
   border-color: #9bd0b6;
   background: var(--success-soft);
 }
 
 .status-badge--review-required,
-.status-badge--draft {
+.status-badge--draft,
+.status-badge--needs-review {
   color: var(--warning);
   border-color: #dfc177;
   background: var(--warning-soft);
@@ -205,7 +207,8 @@ a:hover {
 
 .status-badge--critical,
 .status-badge--rejected,
-.status-badge--failed {
+.status-badge--failed,
+.status-badge--no-go {
   color: var(--danger);
   border-color: #e7abab;
   background: var(--danger-soft);
@@ -601,6 +604,62 @@ legend {
 .button--danger:hover {
   color: #fff;
   background: var(--danger);
+}
+
+.report-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  gap: 0.4rem;
+  margin: 1rem 0;
+  padding: 0.55rem;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+}
+
+.report-tabs a {
+  flex: 0 0 auto;
+  min-height: 2.5rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.45rem 0.75rem;
+  border-radius: var(--radius-small);
+  color: var(--brand-strong);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.report-tabs a:hover,
+.report-tabs a:focus-visible,
+.report-tabs a[aria-selected="true"] {
+  background: var(--brand-soft);
+}
+
+.report-tabs span {
+  min-width: 1.45rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  color: var(--muted);
+  background: var(--surface-subtle);
+  text-align: center;
+  font-size: 0.78rem;
+}
+
+.report-panel {
+  margin-top: 1rem;
+  scroll-margin-top: 5rem;
+}
+
+.report-json {
+  max-height: 30rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .error-summary {

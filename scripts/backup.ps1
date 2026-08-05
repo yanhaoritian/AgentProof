@@ -68,6 +68,7 @@ function Assert-BackupDatabaseSource(
         $databaseName.Contains('/') -or
         $databaseUser -cne $postgresUser -or
         $databasePassword -cne $postgresPassword -or
+        -not [string]::IsNullOrEmpty($databaseUri.Query) -or
         -not [string]::IsNullOrEmpty($databaseUri.Fragment)
     ) {
         throw "The running API database does not match the Compose postgres/agentproof backup source."

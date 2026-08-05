@@ -28,12 +28,15 @@ class RunCreate(BaseModel):
     limits: RunLimits = Field(default_factory=RunLimits)
     gate_policy: GatePolicyInput = Field(default_factory=GatePolicyInput)
 
+
 class RunCreateResponse(BaseModel):
     id: uuid.UUID
     state: str
     project_id: uuid.UUID
     golden_set_version_id: uuid.UUID
     target_version_id: uuid.UUID
+    baseline_run_id: uuid.UUID | None = None
+    retry_of_run_id: uuid.UUID | None = None
     job_ids: list[uuid.UUID]
     case_execution_ids: list[uuid.UUID]
     created_at: datetime
@@ -48,6 +51,7 @@ class RunResponse(BaseModel):
     golden_set_version_id: uuid.UUID
     target_version_id: uuid.UUID
     baseline_run_id: uuid.UUID | None
+    retry_of_run_id: uuid.UUID | None = None
     mode: str
     limits: dict[str, object]
     gate_policy: dict[str, object]

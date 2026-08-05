@@ -110,6 +110,12 @@ class SpecVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     version_no: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="DRAFT")
     structured_spec: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    input_metadata: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
     checksum: Mapped[str] = mapped_column(String(64), nullable=False)
     confirmed_by: Mapped[str | None] = mapped_column(String(200))
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -119,6 +125,10 @@ class SpecVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint(
             "status IN ('DRAFT','NORMALIZING','REVIEW_REQUIRED','NORMALIZATION_FAILED','CONFIRMED','SUPERSEDED')",
             name="status_allowed",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(input_metadata) = 'object'",
+            name="input_metadata_object",
         ),
     )
 
@@ -292,6 +302,9 @@ class EvaluationRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     baseline_run_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("evaluation_runs.id", ondelete="RESTRICT")
     )
+    retry_of_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="RESTRICT"), unique=True
+    )
     state: Mapped[str] = mapped_column(String(32), nullable=False, default="CREATED")
     mode: Mapped[str] = mapped_column(String(32), nullable=False)
     limits: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
@@ -307,6 +320,10 @@ class EvaluationRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         CheckConstraint(
             "mode IN ('DEMO','LIVE_HTTP','JSONL_REPLAY')", name="mode_allowed"
+        ),
+        CheckConstraint(
+            "retry_of_run_id IS NULL OR retry_of_run_id <> id",
+            name="retry_not_self",
         ),
     )
 

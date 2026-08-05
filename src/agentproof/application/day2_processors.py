@@ -191,6 +191,7 @@ def _persist_normalized(
             capabilities,
             raw_artifact_sha256=artifact.sha256,
             rubric_checksum=rubric.checksum,
+            input_metadata=spec.input_metadata,
         )
         previous = SpecVersionState(spec.status)
         spec.status = transition_spec_version(

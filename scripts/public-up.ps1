@@ -507,6 +507,33 @@ try {
             throw "Running service $service is not bound to its actual Docker image ID."
         }
     }
+    foreach ($service in @("postgres", "gateway")) {
+        $expectedBaseImage = [string]$publicConfig.services.$service.image
+        if ($expectedBaseImage -notmatch '@sha256:[0-9a-f]{64}$') {
+            throw "Public service $service is not configured with an immutable image digest."
+        }
+        $expectedBaseImageId = (
+            docker image inspect --format '{{.Id}}' $expectedBaseImage |
+                Out-String
+        ).Trim().ToLowerInvariant()
+        Assert-LastExitCode "inspecting the digest-pinned public $service image"
+        if ($expectedBaseImageId -notmatch '^sha256:[0-9a-f]{64}$') {
+            throw "The digest-pinned public $service image did not resolve to a canonical Docker image ID."
+        }
+        $containerId = (docker compose @composeArgs ps -q $service | Out-String).Trim()
+        Assert-LastExitCode "resolving the running public $service container"
+        if ([string]::IsNullOrWhiteSpace($containerId)) {
+            throw "No container was found for public service $service."
+        }
+        $containerInfo = docker inspect $containerId | ConvertFrom-Json
+        Assert-LastExitCode "inspecting the running public $service container"
+        if (([string]$containerInfo[0].Config.Image) -cne $expectedBaseImage) {
+            throw "Public service $service does not use its digest-pinned image reference."
+        }
+        if (([string]$containerInfo[0].Image).ToLowerInvariant() -cne $expectedBaseImageId) {
+            throw "Public service $service does not use the inspected digest-pinned image ID."
+        }
+    }
 
     Assert-AnonymousBasicAuthChallenge ($validatedOrigin + "/sample-report")
 

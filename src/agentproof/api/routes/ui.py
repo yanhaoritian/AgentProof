@@ -17,7 +17,12 @@ from agentproof.adapters.judges import build_judge_runtime
 from agentproof.api.dependencies import get_db
 from agentproof.api.schemas.golden_sets import TestCaseUpdate
 from agentproof.api.schemas.projects import ProjectCreate
-from agentproof.api.schemas.specs import CapabilityCreate, CapabilityUpdate, SpecVersionCreate
+from agentproof.api.schemas.specs import (
+    CapabilityCreate,
+    CapabilityUpdate,
+    SpecInputMetadata,
+    SpecVersionCreate,
+)
 from agentproof.application.artifact_access import (
     ArtifactContentUnavailableError,
     load_live_artifact,
@@ -130,6 +135,9 @@ def _spec_context(
     errors: list[str] | None = None,
 ) -> dict[str, Any]:
     payload = load_spec_payload(session, spec_version_id)
+    input_metadata = SpecInputMetadata.model_validate(
+        payload.get("input_metadata") or {}
+    ).model_dump(mode="json")
     spec = session.get(SpecVersion, spec_version_id)
     project = session.get(Project, spec.project_id)
     raw_text = ""
@@ -154,8 +162,8 @@ def _spec_context(
         "capability_summary": f"{len(payload['capabilities'])} 个能力点",
         "values": {
             "prd_text": raw_text,
-            "quality_dimensions": [],
-            "target_source": "demo",
+            "quality_dimensions": input_metadata["quality_dimensions"],
+            "target_source": input_metadata["target_source"],
         },
         "save_spec_url": f"/ui/projects/{project.id}/spec-versions",
         "normalize_spec_url": f"/ui/spec-versions/{spec.id}/normalize",
@@ -445,15 +453,27 @@ def create_spec_from_form(
     project_id: uuid.UUID,
     request: Request,
     prd_text: str = Form(...),
+    quality_dimensions: list[str] | None = Form(None),
+    target_source: str = Form("demo"),
     idempotency_key: str | None = Form(None),
     session: Session = Depends(get_db),
 ) -> HTMLResponse:
     try:
+        input_metadata = SpecInputMetadata.model_validate(
+            {
+                "quality_dimensions": quality_dimensions or [],
+                "target_source": target_source,
+            }
+        )
         with session.begin():
             result = create_spec_version(
                 session,
                 project_id=project_id,
-                command=SpecVersionCreate(content=prd_text, source_name="ui-prd.txt"),
+                command=SpecVersionCreate(
+                    content=prd_text,
+                    source_name="ui-prd.txt",
+                    input_metadata=input_metadata,
+                ),
                 artifact_store=LocalArtifactStore(get_settings().artifact_root),
                 idempotency_key=_idempotency_key(request, idempotency_key),
                 actor_id="ui-user",
@@ -474,7 +494,11 @@ def create_spec_from_form(
                 "project_name": project.name if project else "当前项目",
                 "save_spec_url": f"/ui/projects/{project_id}/spec-versions",
                 "idempotency_key": idempotency_key or f"ui-spec-{uuid.uuid4()}",
-                "values": {"prd_text": prd_text, "target_source": "demo"},
+                "values": {
+                    "prd_text": prd_text,
+                    "quality_dimensions": quality_dimensions or [],
+                    "target_source": target_source,
+                },
                 "form_errors": [str(exc)],
             },
             status_code=status.HTTP_409_CONFLICT,

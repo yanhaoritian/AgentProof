@@ -209,6 +209,10 @@ def seed_demo(
         version_no=1,
         status="DRAFT",
         structured_spec=structured_spec,
+        input_metadata={
+            "quality_dimensions": [],
+            "target_source": "demo",
+        },
         checksum=_canonical_sha256(structured_spec),
     )
     session.add(spec)
@@ -246,6 +250,7 @@ def seed_demo(
         structured_spec,
         list(capabilities.values()),
         rubric_checksum=rubric.checksum,
+        input_metadata=spec.input_metadata,
     )
     _ensure_spec_confirmed(
         session,
@@ -550,6 +555,7 @@ def _ensure_spec_confirmed(
             spec.structured_spec,
             capabilities,
             rubric_checksum=rubric.checksum if rubric else None,
+            input_metadata=spec.input_metadata,
         )
     for target in (
         SpecVersionState.NORMALIZING,

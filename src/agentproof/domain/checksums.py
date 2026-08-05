@@ -59,19 +59,25 @@ def spec_content_checksum(
     *,
     raw_artifact_sha256: str | None = None,
     rubric_checksum: str | None = None,
+    input_metadata: dict[str, Any] | None = None,
 ) -> str:
-    return canonical_sha256(
-        {
-            "schema_version": "agentproof.spec-checksum.v1",
-            "raw_artifact_sha256": raw_artifact_sha256,
-            "rubric_checksum": rubric_checksum,
-            "structured_spec": structured_spec,
-            "capabilities": [
-                capability_snapshot(item)
-                for item in sorted(capabilities, key=lambda item: item.stable_id)
-            ],
-        }
-    )
+    payload = {
+        "schema_version": "agentproof.spec-checksum.v1",
+        "raw_artifact_sha256": raw_artifact_sha256,
+        "rubric_checksum": rubric_checksum,
+        "structured_spec": structured_spec,
+        "capabilities": [
+            capability_snapshot(item)
+            for item in sorted(capabilities, key=lambda item: item.stable_id)
+        ],
+    }
+    # Migrated historical rows use an empty object and retain the exact v1
+    # checksum contract. New setup flows always persist non-empty, validated
+    # metadata and bind it under a new checksum schema version.
+    if input_metadata:
+        payload["schema_version"] = "agentproof.spec-checksum.v2"
+        payload["input_metadata"] = input_metadata
+    return canonical_sha256(payload)
 
 
 def golden_set_checksum(

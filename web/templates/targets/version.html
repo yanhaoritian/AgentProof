@@ -7,6 +7,7 @@
   {% set target = target|default({}, true) %}
   {% set form_errors = form_errors|default([], true) %}
   {% set validation = validation|default({}, true) %}
+  {% set http_config = http_config|default(none) %}
   {% set dry_run_cases = dry_run_cases|default([], true) %}
   {% set sample_tool_calls = sample_tool_calls|default([], true) %}
   {% set sample_retrieved_documents = sample_retrieved_documents|default([], true) %}
@@ -42,10 +43,15 @@
       <dl>
         <dt>状态</dt><dd>{{ version.state|e }}</dd>
         <dt>Build SHA</dt><dd>{% if version.build_sha %}<code>{{ version.build_sha|e }}</code>{% else %}未填写{% endif %}</dd>
+        <dt>Model</dt><dd>{{ version.model_name|default('未填写', true)|e }}</dd>
+        <dt>Prompt version</dt><dd>{{ version.prompt_version|default('未填写', true)|e }}</dd>
+        <dt>Data version</dt><dd>{{ version.data_version|default('未填写', true)|e }}</dd>
         <dt>Endpoint fingerprint</dt><dd>{% if version.endpoint_fingerprint %}<code class="checksum">{{ version.endpoint_fingerprint|e }}</code>{% else %}待生成{% endif %}</dd>
         <dt>Secret</dt><dd>{% if version.secret_configured %}已配置引用（原值不可见）{% else %}未配置{% endif %}</dd>
         <dt>验证时间</dt><dd>{{ version.validated_at|default('尚未验证', true)|e }}</dd>
       </dl>
+      {% if version.description %}<p>{{ version.description|e }}</p>{% endif %}
+      {% if version.release_notes %}<details><summary>Release notes</summary><p>{{ version.release_notes|e }}</p></details>{% endif %}
       <p class="muted">版本创建后不可原地覆盖；状态只通过 TargetVersion 状态机动作迁移。</p>
     </section>
 
@@ -72,7 +78,11 @@
       {% elif version.state == 'VALIDATING' %}
         <p role="status">验证任务已入 PostgreSQL 租约队列，等待 Runner。</p>
       {% elif version.state == 'READY' %}
-        <p class="notice notice--success"><strong>Dry Run 已通过。</strong><span>此版本可用于正式 Run。</span></p>
+        {% if http_config %}
+          <p class="notice notice--success"><strong>HTTP Dry Run 合同通过。</strong><span>此版本可用于正式 Run；这只确认连通性和已捕获证据，不代表缺失能力存在。</span></p>
+        {% else %}
+          <p class="notice notice--success"><strong>Dry Run 已通过。</strong><span>此版本可用于正式 Run。</span></p>
+        {% endif %}
       {% else %}
         <p class="muted">当前状态不接受新的 Dry Run 动作。</p>
       {% endif %}
@@ -80,6 +90,46 @@
   </div>
 
   <div class="section-gap"></div>
+
+  {% if http_config %}
+    <section class="card" aria-labelledby="http-snapshot-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="http-snapshot-title">HTTP 安全与 Mapping 快照</h2>
+          <p>保存时已通过统一 SSRF/Header Validator；Runner 每次调用前仍会重新解析并校验，保存时 IP 仅作证据。</p>
+        </div>
+        <span class="tag">{{ http_config.method|e }} · {{ http_config.preset|e }}</span>
+      </div>
+      <dl class="form-grid">
+        <div><dt>规范化 Endpoint</dt><dd><code>{{ http_config.url|e }}</code></dd></div>
+        <div><dt>已校验 Host / Port</dt><dd><code>{{ http_config.validated_host|e }}:{{ http_config.validated_port|e }}</code></dd></div>
+        <div><dt>只读声明</dt><dd>{{ '已确认' if http_config.declared_read_only else '未确认' }}</dd></div>
+        <div><dt>测试环境声明</dt><dd>{{ '已确认' if http_config.test_environment else '未确认' }}</dd></div>
+        <div><dt>幂等支持</dt><dd>{{ '已声明' if http_config.supports_idempotency else '未声明；不会自动重试可能已送达的请求' }}</dd></div>
+        <div><dt>Secret 注入</dt><dd>{% if http_config.secret_header %}由 Secret Ref 注入 <code>{{ http_config.secret_header|e }}</code>（值不可见）{% else %}未配置{% endif %}</dd></div>
+      </dl>
+      <p>非敏感 Header 名称：{% if http_config.header_names %}<code>{{ http_config.header_names|join(', ')|e }}</code>{% else %}无{% endif %}</p>
+      <details><summary>保存时解析地址</summary><pre class="subtle-card mono">{{ http_config.resolved_addresses_at_save|join('\n')|e }}</pre></details>
+      <div class="form-grid">
+        <details><summary>Request Mapping</summary><pre class="subtle-card mono">{{ http_config.request_mapping_json|e }}</pre></details>
+        <details><summary>Response Mapping</summary><pre class="subtle-card mono">{{ http_config.response_mapping_json|e }}</pre></details>
+      </div>
+      {% if validation %}
+        <div class="notice {% if validation.get('missing_evidence') %}notice--warning{% else %}notice--success{% endif %}" role="status">
+          <strong>当前证据等级：{{ validation.get('evidence_level', '未测量')|e }}。</strong>
+          {% if validation.get('missing_evidence') %}
+            <span>证据降级，缺失：{{ validation.get('missing_evidence')|join('、')|e }}。缺失不会被解释为通过。</span>
+          {% else %}
+            <span>Dry Run 未报告缺失证据；仍以实际 Artifact、Trace 与后续 Case 结果为准。</span>
+          {% endif %}
+        </div>
+      {% else %}
+        <div class="notice notice--warning"><strong>证据尚未测量。</strong><span>完成 Dry Run 后才会显示 E0/E1 等级与缺失能力；配置声明不是测量结果。</span></div>
+      {% endif %}
+    </section>
+
+    <div class="section-gap"></div>
+  {% endif %}
 
   <section id="validation-panel"
            class="card"
