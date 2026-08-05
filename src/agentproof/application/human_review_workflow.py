@@ -249,6 +249,16 @@ def create_human_review(
     if stored is not None:
         return HumanReviewWriteResult(response=stored.body, replayed=True)
 
+    # The aggregate_run processor holds this same Run row lock while it reads
+    # HumanReview facts and persists day5_aggregation. Whichever transaction
+    # commits first therefore defines the frozen input set: a committed review
+    # is visible to aggregation, while a review arriving after aggregation
+    # fails closed. Exact idempotent replays above remain read-only responses.
+    if "day5_aggregation" in dict(run.summary):
+        raise HumanReviewWorkflowError(
+            "human reviews are frozen after day5 aggregation"
+        )
+
     _, checkers, judges, _ = _load_evaluation_rows(session, execution.id)
     automatic = _automatic_verdict(execution, judges)
     if command.decision in {

@@ -175,7 +175,7 @@ def _failure_outcome(
 
 def _success_outcome(
     *,
-    cost_units: int = 0,
+    cost_units: int | None = 0,
 ) -> runner_processor.AdapterOutcome:
     return runner_processor.AdapterOutcome(
         InvocationResult(
@@ -393,6 +393,69 @@ def test_run_case_timeout_is_captured_as_target_timeout(
         assert execution.delivery_status == DeliveryStatus.AMBIGUOUS.value
         assert len(attempts) == 1
         assert attempts[0].delivery_status == DeliveryStatus.AMBIGUOUS.value
+    assert invocations == 1
+
+
+def test_missing_cost_telemetry_fails_budget_closed_before_next_dispatch(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    seeded = _approved_seed()
+    target_version_id = _ready_http_target(
+        project_id=seeded.project_id,
+        supports_idempotency=False,
+    )
+    run = _create_live_run(
+        client,
+        seeded=seeded,
+        target_version_id=target_version_id,
+        max_cases=2,
+        budget_units=5,
+    )
+    job_ids = [uuid.UUID(value) for value in run["job_ids"]]
+    with SessionLocal.begin() as session:
+        for priority, job_id in enumerate(job_ids, start=1):
+            job = session.get(Job, job_id)
+            assert job is not None
+            job.priority = priority
+
+    invocations = 0
+
+    async def succeeds_without_cost(
+        _bundle: runner_processor.InvocationBundle,
+        _settings: Settings,
+    ) -> runner_processor.AdapterOutcome:
+        nonlocal invocations
+        invocations += 1
+        return _success_outcome(cost_units=None)
+
+    monkeypatch.setattr(runner_processor, "_invoke_adapter", succeeds_without_cost)
+    settings = _runner_settings(tmp_path)
+    _process_one(settings, owner="runner-budget-unknown-first")
+    _process_one(settings, owner="runner-budget-unknown-second")
+
+    first_execution_id, second_execution_id = [
+        uuid.UUID(value) for value in run["case_execution_ids"]
+    ]
+    with SessionLocal() as session:
+        first = session.get(CaseExecution, first_execution_id)
+        second = session.get(CaseExecution, second_execution_id)
+        evaluation_run = session.get(EvaluationRun, uuid.UUID(run["id"]))
+        assert first is not None and second is not None and evaluation_run is not None
+        assert first.usage == {"input_tokens": 1, "output_tokens": 1}
+        assert second.processing_state == "TERMINAL"
+        assert second.outcome == CaseOutcome.SKIPPED.value
+        assert second.error_code == "RUN_BUDGET_TELEMETRY_UNAVAILABLE"
+        assert second.delivery_status == DeliveryStatus.NOT_SENT.value
+        assert evaluation_run.summary["budget"] == {
+            "status": "NOT_MEASURED",
+            "limit_units": 5,
+            "consumed_units": None,
+            "known_consumed_units": 0,
+            "unknown_observations": 1,
+            "exhausted": None,
+        }
     assert invocations == 1
 
 

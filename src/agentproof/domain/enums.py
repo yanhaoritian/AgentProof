@@ -138,6 +138,11 @@ class JobState(StrEnum):
     DEAD = "DEAD"
 
 
+class ArtifactContentState(StrEnum):
+    LIVE = "LIVE"
+    DELETED = "DELETED"
+
+
 class ReportShareState(StrEnum):
     ACTIVE = "ACTIVE"
     REVOKED = "REVOKED"

@@ -1,0 +1,15 @@
+{
+  "schema_version": "agentproof.user-validation.v1",
+  "status": "NOT_MEASURED",
+  "participants": [],
+  "participant_count": 0,
+  "independent_first_report_completions": 0,
+  "first_valid_report_durations_seconds": [],
+  "median_first_valid_report_seconds": null,
+  "usefulness_scores_1_to_5": [],
+  "median_usefulness_score": null,
+  "public_summary_approved": false,
+  "limitations": [
+    "No genuine external participant session has been conducted or supplied."
+  ]
+}

@@ -258,6 +258,7 @@ def create_target_version(
             session,
             workspace_id=project.workspace_id,
             stored=stored_artifact,
+            artifact_store=artifact_store,
             actor_id=actor_id,
             request_id=request_id,
         )

@@ -1162,6 +1162,211 @@ kbd {
   padding-top: 0.25rem;
 }
 
+.landing-hero {
+  position: relative;
+  overflow: hidden;
+  padding: clamp(2rem, 6vw, 4.75rem);
+  color: #fff;
+  background:
+    radial-gradient(circle at 90% 10%, rgb(103 151 255 / 42%), transparent 32rem),
+    linear-gradient(135deg, #10285f 0%, #183f9c 58%, #2457d6 100%);
+  border-radius: calc(var(--radius) * 1.4);
+  box-shadow: var(--shadow);
+}
+
+.landing-hero h1 {
+  max-width: 56rem;
+  margin: 0;
+  font-size: clamp(2rem, 6vw, 4.2rem);
+  line-height: 1.08;
+  letter-spacing: -0.045em;
+}
+
+.landing-eyebrow {
+  margin: 0 0 0.75rem;
+  font-size: 0.8rem;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.landing-lead {
+  max-width: 50rem;
+  margin: 1.25rem 0 0;
+  color: #e8eeff;
+  font-size: clamp(1rem, 2vw, 1.2rem);
+}
+
+.landing-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 1.5rem;
+}
+
+.landing-hero .button {
+  color: var(--brand-strong);
+  background: #fff;
+  border-color: #fff;
+}
+
+.landing-hero .button:hover {
+  color: var(--brand-strong);
+  background: var(--brand-soft);
+}
+
+.landing-hero .button--secondary {
+  color: #fff;
+  background: transparent;
+  border-color: #c7d6ff;
+}
+
+.landing-hero .button--secondary:hover {
+  color: #fff;
+  background: rgb(255 255 255 / 12%);
+}
+
+.landing-assurance {
+  max-width: 50rem;
+  margin: 1rem 0 0;
+  color: #d6e1ff;
+  font-size: 0.85rem;
+}
+
+.landing-section {
+  margin-top: clamp(2rem, 5vw, 3.5rem);
+}
+
+.landing-comparison-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.landing-comparison-card {
+  padding: 1.35rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-top: 0.32rem solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 1px 2px rgb(34 54 84 / 4%);
+}
+
+.landing-comparison-card--fixed {
+  border-top-color: var(--success);
+}
+
+.landing-comparison-card--regressed {
+  border-top-color: var(--danger);
+}
+
+.landing-comparison-card h3 {
+  margin: 0.2rem 0 0;
+}
+
+.landing-comparison-card > p:last-child {
+  margin-bottom: 0;
+  color: var(--muted);
+}
+
+.comparison-kind {
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.landing-comparison-card--fixed .comparison-kind {
+  color: var(--success);
+}
+
+.landing-comparison-card--regressed .comparison-kind {
+  color: var(--danger);
+}
+
+.comparison-flow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comparison-flow li {
+  min-width: 0;
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.75rem;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+}
+
+.comparison-version {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.comparison-result {
+  width: fit-content;
+  font-size: 0.9rem;
+  letter-spacing: 0.06em;
+}
+
+.comparison-result--pass {
+  color: var(--success);
+}
+
+.comparison-result--fail {
+  color: var(--danger);
+}
+
+.landing-boundary {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(16rem, 0.65fr);
+  gap: 2rem;
+  margin-top: clamp(2rem, 5vw, 3.5rem);
+  padding: clamp(1.25rem, 4vw, 2.25rem);
+  background: var(--warning-soft);
+  border: 1px solid #dfc177;
+  border-radius: var(--radius);
+}
+
+.landing-boundary h2,
+.landing-boundary p {
+  margin-top: 0;
+}
+
+.landing-boundary div > p:last-child {
+  margin-bottom: 0;
+}
+
+.landing-unavailable {
+  max-width: 48rem;
+  min-height: 24rem;
+  margin-inline: auto;
+  padding: clamp(1.5rem, 5vw, 3rem);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.landing-unavailable h1 {
+  margin: 0.75rem 0 0;
+}
+
+.landing-unavailable p {
+  max-width: 40rem;
+}
+
+.landing-unavailable .landing-actions {
+  justify-content: center;
+}
+
 .htmx-request .button-label,
 .htmx-request.button .button-label {
   opacity: 0.55;
@@ -1203,6 +1408,10 @@ kbd {
 
 @media (max-width: 64rem) {
   .layout-sidebar {
+    grid-template-columns: 1fr;
+  }
+
+  .landing-boundary {
     grid-template-columns: 1fr;
   }
 
@@ -1254,8 +1463,18 @@ kbd {
   .choice-grid--three,
   .filter-grid,
   .approval-grid,
-  .golden-editor {
+  .golden-editor,
+  .landing-comparison-grid,
+  .comparison-flow {
     grid-template-columns: 1fr;
+  }
+
+  .landing-hero {
+    padding: 1.5rem;
+  }
+
+  .landing-actions .button {
+    width: 100%;
   }
 
   .field--full {

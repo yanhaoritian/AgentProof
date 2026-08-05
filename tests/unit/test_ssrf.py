@@ -75,7 +75,22 @@ async def test_validates_allowlisted_https_and_normalizes_idna() -> None:
         (
             "https://target.example/invoke?api_key=plaintext",
             TargetUrlPolicy(allowed_hosts=frozenset({"target.example"})),
-            "secret_in_url",
+            "query_forbidden",
+        ),
+        (
+            "https://target.example/invoke?client_secret=plaintext",
+            TargetUrlPolicy(allowed_hosts=frozenset({"target.example"})),
+            "query_forbidden",
+        ),
+        (
+            "https://target.example/invoke?x-amz-security-token=plaintext",
+            TargetUrlPolicy(allowed_hosts=frozenset({"target.example"})),
+            "query_forbidden",
+        ),
+        (
+            "https://target.example/invoke?mode=synthetic",
+            TargetUrlPolicy(allowed_hosts=frozenset({"target.example"})),
+            "query_forbidden",
         ),
     ],
 )
@@ -150,6 +165,74 @@ async def test_http_requires_both_development_switch_and_port_allowlist() -> Non
     )
 
     assert result.normalized_url == "http://target.example/invoke"
+
+
+@pytest.mark.asyncio
+async def test_explicit_named_private_demo_service_passes_narrow_address_policy() -> None:
+    policy = TargetUrlPolicy(
+        allowed_hosts=frozenset({"demo-http-target"}),
+        allowed_ports=frozenset({8081}),
+        allowed_http_hosts=frozenset({"demo-http-target"}),
+        allowed_private_hosts=frozenset({"demo-http-target"}),
+    )
+
+    result = await validate_target_url(
+        "http://demo-http-target:8081/invoke",
+        policy,
+        resolver=resolver_for("172.20.0.10"),
+    )
+
+    assert result.host == "demo-http-target"
+    assert result.port == 8081
+    assert result.resolved_addresses == ("172.20.0.10",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("address", "code"),
+    [
+        ("93.184.216.34", "private_service_address_invalid"),
+        ("127.0.0.1", "private_service_address_invalid"),
+        ("169.254.169.254", "metadata_address"),
+    ],
+)
+async def test_private_demo_service_rejects_public_loopback_and_metadata(
+    address: str,
+    code: str,
+) -> None:
+    policy = TargetUrlPolicy(
+        allowed_hosts=frozenset({"demo-http-target"}),
+        allowed_ports=frozenset({8081}),
+        allowed_http_hosts=frozenset({"demo-http-target"}),
+        allowed_private_hosts=frozenset({"demo-http-target"}),
+    )
+
+    with pytest.raises(SSRFValidationError) as exc_info:
+        await validate_target_url(
+            "http://demo-http-target:8081/invoke",
+            policy,
+            resolver=resolver_for(address),
+        )
+
+    assert exc_info.value.code == code
+
+
+def test_private_target_hosts_are_named_subset_and_development_only() -> None:
+    with pytest.raises(ValueError, match="subset"):
+        TargetUrlPolicy(
+            allowed_hosts=frozenset({"target.example"}),
+            allowed_private_hosts=frozenset({"demo-http-target"}),
+        )
+    with pytest.raises(ValueError, match="allowed_http_hosts"):
+        TargetUrlPolicy(
+            allowed_hosts=frozenset({"target.example"}),
+            allowed_http_hosts=frozenset({"demo-http-target"}),
+        )
+    with pytest.raises(ValueError, match="named service identities"):
+        TargetUrlPolicy(
+            allowed_hosts=frozenset({"172.20.0.10"}),
+            allowed_private_hosts=frozenset({"172.20.0.10"}),
+        )
 
 
 @pytest.mark.parametrize(

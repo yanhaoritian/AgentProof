@@ -10,6 +10,10 @@ from typing import Any
 
 from sqlalchemy import delete, select
 
+from agentproof.application.artifact_access import (
+    ArtifactContentUnavailableError,
+    load_live_artifact,
+)
 from agentproof.config import Settings
 from agentproof.domain.checksums import canonical_sha256, golden_set_checksum, spec_content_checksum
 from agentproof.domain.enums import GoldenSetState, JobState, SpecVersionState
@@ -86,9 +90,12 @@ def _normalize_inputs(spec_version_id: uuid.UUID, artifact_store: LocalArtifactS
         spec = session.get(SpecVersion, spec_version_id)
         if spec is None or spec.status != SpecVersionState.NORMALIZING.value:
             raise ControlJobContractError("spec is not in NORMALIZING state")
-        artifact = session.get(Artifact, spec.raw_artifact_id) if spec.raw_artifact_id else None
-        if artifact is None:
-            raise ControlJobContractError("spec PRD artifact is missing")
+        try:
+            if spec.raw_artifact_id is None:
+                raise ArtifactContentUnavailableError("artifact content is unavailable")
+            artifact = load_live_artifact(session, spec.raw_artifact_id)
+        except ArtifactContentUnavailableError as exc:
+            raise ControlJobContractError("spec PRD artifact content is unavailable") from exc
         return artifact_store.read_text(
             artifact.storage_uri, expected_sha256=artifact.sha256
         )

@@ -461,6 +461,22 @@ def test_day5_clean_upgrade_creates_auditable_tables_and_named_constraints() -> 
             assert "uq_reports_run" in report_uniques
             assert "uq_report_shares_token_sha256" in share_uniques
 
+            report_columns = {
+                item["name"] for item in inspector.get_columns("reports")
+            }
+            assert {
+                "version_snapshot",
+                "baseline_version_snapshot",
+                "resource_statistics",
+            } <= report_columns
+            report_checks = {
+                item["name"] for item in inspector.get_check_constraints("reports")
+            }
+            assert (
+                "ck_reports_versioned_report_extensions_consistent"
+                in report_checks
+            )
+
             share_columns = {
                 item["name"] for item in inspector.get_columns("report_shares")
             }

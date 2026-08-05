@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,8 +19,14 @@ from agentproof.application.judge_calibration import (
     disabled_project_calibration_snapshot,
     load_project_calibration_snapshot,
 )
+from agentproof.application.report_access import (
+    ReportAccessError,
+    load_report_document_by_run,
+)
 from agentproof.application.run_events import append_run_event
-from agentproof.config import get_settings
+from agentproof.config import Settings, get_settings
+from agentproof.domain.checksums import canonical_sha256, case_contract_checksum
+from agentproof.domain.demo_provenance import BundledDemoProvenance
 from agentproof.domain.enums import (
     CaseExecutionState,
     DeliveryStatus,
@@ -33,8 +38,8 @@ from agentproof.domain.enums import (
 from agentproof.domain.state_machines import transition_run
 from agentproof.infrastructure.audit import append_audit
 from agentproof.infrastructure.db.models import (
-    EvaluationRun,
     CaseExecution,
+    EvaluationRun,
     GoldenSetVersion,
     Job,
     Project,
@@ -49,6 +54,7 @@ from agentproof.infrastructure.idempotency import (
     find_stored_response,
     save_response,
 )
+from agentproof.services.reporting import ReportDocument
 
 
 class RunPreconditionError(ValueError):
@@ -61,9 +67,39 @@ class CreateRunResult:
     replayed: bool
 
 
-def _sha256(value: object) -> str:
-    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+def _validate_baseline_report_evidence(
+    session: Session,
+    *,
+    baseline: EvaluationRun,
+    project: Project,
+) -> None:
+    """Require reproducible baseline evidence before candidate side effects begin."""
+
+    try:
+        report, document = load_report_document_by_run(session, baseline.id)
+    except ReportAccessError as exc:
+        raise RunPreconditionError(
+            "baseline run must have a checksum-valid Report v0.2 before comparison"
+        ) from exc
+    if not isinstance(document, ReportDocument):
+        raise RunPreconditionError(
+            "baseline run must use Report v0.2; legacy Report v0.1 is not accepted"
+        )
+    snapshot = document.version_snapshot
+    if (
+        report.run_id != baseline.id
+        or report.workspace_id != project.workspace_id
+        or document.scope.run_id != str(baseline.id)
+        or document.scope.project_id != str(project.id)
+        or snapshot.frozen_snapshot_sha256
+        != canonical_sha256(baseline.frozen_snapshot)
+        or snapshot.target_version_id != str(baseline.target_version_id)
+        or snapshot.golden_set_version_id != str(baseline.golden_set_version_id)
+    ):
+        raise RunPreconditionError(
+            "baseline Report v0.2 evidence does not match the baseline Run scope "
+            "and frozen versions"
+        )
 
 
 def create_run(
@@ -74,12 +110,18 @@ def create_run(
     idempotency_key: str,
     actor_id: str,
     request_id: str | None,
+    bundled_demo_provenance: BundledDemoProvenance | None = None,
+    runtime_settings: Settings | None = None,
 ) -> CreateRunResult:
     project = session.get(Project, project_id)
     if project is None:
         raise RunPreconditionError("project not found")
 
     payload = command.model_dump(mode="json")
+    if bundled_demo_provenance is not None:
+        payload["_trusted_bundled_demo_provenance"] = (
+            bundled_demo_provenance.model_dump(mode="json")
+        )
     request_hash = canonical_request_hash(payload)
     route_key = f"POST /v1/projects/{project_id}/runs"
     stored = find_stored_response(
@@ -125,6 +167,11 @@ def create_run(
             raise RunPreconditionError("baseline run does not belong to project")
         if baseline.state != EvaluationRunState.COMPLETED.value:
             raise RunPreconditionError("baseline run must be COMPLETED before comparison")
+        _validate_baseline_report_evidence(
+            session,
+            baseline=baseline,
+            project=project,
+        )
 
     cases = list(
         session.scalars(
@@ -139,7 +186,7 @@ def create_run(
 
     spec = session.get(SpecVersion, golden.spec_version_id)
     rubric = session.get(RubricVersion, golden.rubric_version_id)
-    settings = get_settings()
+    settings = runtime_settings or get_settings()
     judge_snapshot: dict[str, object]
     if command.enable_judge:
         try:
@@ -184,23 +231,17 @@ def create_run(
         "rubric_version_id": str(rubric.id) if rubric else None,
         "rubric_checksum": rubric.checksum if rubric else None,
         "target_version_id": str(target_version.id),
-        "target_config_sha256": _sha256(target_version.config),
+        "target_config_sha256": canonical_sha256(target_version.config),
         "target_build_sha": target_version.build_sha,
+        "target_image_digest": target_version.config.get("image_digest"),
         "target_model_name": target_version.config.get("model_name"),
         "target_prompt_version": target_version.config.get("prompt_version"),
         "target_data_version": target_version.config.get("data_version"),
+        "target_tool_version": target_version.config.get("tool_version"),
+        "random_seed": target_version.config.get("random_seed"),
         "selected_case_stable_keys": [case.stable_key for case in cases],
         "case_contract_sha256": {
-            case.stable_key: _sha256(
-                {
-                    "suite_version": case.suite_version,
-                    "task": case.task,
-                    "fixtures": case.fixtures,
-                    "expected": case.expected,
-                    "checker_plan": case.checker_plan,
-                    "rubric": case.rubric,
-                }
-            )
+            case.stable_key: case_contract_checksum(case)
             for case in cases
         },
         "fixture_hashes": {
@@ -219,6 +260,22 @@ def create_run(
         "agentproof_code_sha": settings.agentproof_code_sha,
         "agentproof_image_digest": settings.agentproof_image_digest,
         "stage_version": "execute_case-day3-v1",
+    }
+    if bundled_demo_provenance is not None:
+        frozen_snapshot["bundled_demo_provenance"] = (
+            bundled_demo_provenance.model_dump(mode="json")
+        )
+    frozen_snapshot["harness_comparability"] = {
+        "mode": command.mode,
+        "limits": limits,
+        "gate_policy": gate_policy,
+        "rule_engine_version": frozen_snapshot["rule_engine_version"],
+        "judge": judge_snapshot,
+        "agentproof_code_sha": frozen_snapshot["agentproof_code_sha"],
+        "agentproof_image_digest": frozen_snapshot["agentproof_image_digest"],
+        "stage_version": frozen_snapshot["stage_version"],
+        "target_evidence_level": frozen_snapshot["target_evidence_level"],
+        "bundled_demo_provenance": frozen_snapshot.get("bundled_demo_provenance"),
     }
     run = EvaluationRun(
         project_id=project.id,

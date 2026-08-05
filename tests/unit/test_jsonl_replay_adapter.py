@@ -116,6 +116,41 @@ def test_replay_aligns_by_case_key_or_external_trace_id_without_network() -> Non
     assert invocation.raw_response_bytes == b""
 
 
+def test_replay_does_not_invent_missing_usage() -> None:
+    data = jsonl_bytes(event_dict(seq=1, payload={"answer": "offline"}))
+
+    result = JSONLReplayAdapter().load_bytes(
+        data,
+        expected_sha256=digest(data),
+        golden_cases=["case-a"],
+    )
+
+    invocation = result.to_invocation_result("case-a")
+    assert invocation.usage.total_tokens is None
+    assert invocation.usage.model_dump(mode="json", exclude_none=True) == {}
+    assert invocation.latency_ms is None
+
+
+@pytest.mark.parametrize("invalid", [True, -1, 1.5, "1"])
+def test_replay_rejects_invalid_usage_with_source_location(invalid: object) -> None:
+    data = jsonl_bytes(
+        event_dict(
+            seq=1,
+            payload={"answer": "offline", "usage": {"input_tokens": invalid}},
+        )
+    )
+
+    with pytest.raises(TraceValidationError) as caught:
+        JSONLReplayAdapter().load_bytes(
+            data,
+            expected_sha256=digest(data),
+            golden_cases=["case-a"],
+        )
+
+    assert caught.value.line == 1
+    assert caught.value.field == "payload.usage.input_tokens"
+
+
 def test_replay_sanitizes_payload_and_rebinds_hash() -> None:
     data = jsonl_bytes(
         event_dict(

@@ -186,6 +186,11 @@ class DeterministicChecker(_StrictModel):
 
 class CaseRubric(_StrictModel):
     criterion_id: str = Field(pattern=r"^[a-z][a-z0-9_]{2,79}$")
+    dimension_id: str | None = Field(
+        default=None,
+        pattern=r"^[a-z][a-z0-9_]{2,79}$",
+    )
+    checker_keys: list[str] = Field(default_factory=list, max_length=12)
     type: Literal["hard_rule", "semantic"]
     severity: Severity
     evidence_min_level: int = Field(ge=0, le=3)

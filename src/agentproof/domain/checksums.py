@@ -37,6 +37,22 @@ def case_snapshot(case: Any) -> dict[str, Any]:
     }
 
 
+def case_contract_checksum(case: Any) -> str:
+    """Hash the frozen fields that determine one Case's evaluation contract."""
+
+    return canonical_sha256(
+        {
+            "suite_version": case.suite_version,
+            "task": case.task,
+            "fixtures": case.fixtures,
+            "expected": case.expected,
+            "checker_plan": case.checker_plan,
+            "rubric": case.rubric,
+            "severity": case.severity,
+        }
+    )
+
+
 def spec_content_checksum(
     structured_spec: dict[str, Any],
     capabilities: list[Any],

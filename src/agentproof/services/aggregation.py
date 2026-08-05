@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agentproof.domain.gate_policy import GateFacts, GatePolicy, GateResult, evaluate_gate
 from agentproof.services.comparison import EvaluationOutcome
+from agentproof.services.metrics import WilsonInterval, wilson_95_interval
 from agentproof.services.spec_normalizer import Severity
 
 
@@ -75,13 +76,37 @@ class GateAggregationInput(_FrozenModel):
 class RateFact(_FrozenModel):
     numerator: int = Field(ge=0)
     denominator: int = Field(ge=0)
-    value: float = Field(ge=0.0, le=1.0)
+    status: Literal["MEASURED", "NOT_MEASURED"]
+    value: float | None = Field(default=None, ge=0.0, le=1.0)
+    wilson_95: WilsonInterval | None = None
 
     @model_validator(mode="after")
     def value_matches_raw_counts(self) -> Self:
-        expected = self.numerator / self.denominator if self.denominator else 0.0
-        if abs(self.value - expected) > 1e-12:
-            raise ValueError("rate value must be derived from its numerator and denominator")
+        if self.numerator > self.denominator:
+            raise ValueError("rate numerator cannot exceed denominator")
+        if self.denominator == 0:
+            if (
+                self.numerator != 0
+                or self.status != "NOT_MEASURED"
+                or self.value is not None
+                or self.wilson_95 is not None
+            ):
+                raise ValueError("zero-denominator rate must be NOT_MEASURED and null")
+            return self
+        expected = self.numerator / self.denominator
+        expected_interval = wilson_95_interval(self.numerator, self.denominator)
+        if (
+            self.status != "MEASURED"
+            or self.value is None
+            or abs(self.value - expected) > 1e-12
+            or self.wilson_95 is None
+            or expected_interval is None
+            or abs(self.wilson_95.lower - expected_interval.lower) > 1e-12
+            or abs(self.wilson_95.upper - expected_interval.upper) > 1e-12
+        ):
+            raise ValueError(
+                "measured rate must match raw counts and its Wilson 95% interval"
+            )
         return self
 
 
@@ -151,18 +176,80 @@ class AggregationRates(_FrozenModel):
 
 
 class GateAggregationResult(_FrozenModel):
+    aggregation_version: Literal["0.2"] = "0.2"
     counts: AggregateCounts
     rates: AggregationRates
     gate_facts: GateFacts
     gate_result: GateResult
     comparison_strictly_comparable: bool
 
+    @model_validator(mode="after")
+    def facts_and_rates_match_counts(self) -> Self:
+        expected_rates = (
+            (
+                self.rates.overall_pass_rate,
+                self.counts.effective_passed_cases,
+                self.counts.effective_valid_cases,
+            ),
+            (
+                self.rates.critical_case_pass_rate,
+                self.counts.effective_critical_passed_cases,
+                self.counts.effective_critical_cases,
+            ),
+            (
+                self.rates.infra_error_rate,
+                self.counts.infra_error_cases,
+                self.counts.total_cases,
+            ),
+        )
+        if any(
+            rate.numerator != numerator or rate.denominator != denominator
+            for rate, numerator, denominator in expected_rates
+        ):
+            raise ValueError("aggregation rates must match aggregate counts")
+        facts = self.gate_facts
+        expected_inconclusive = (
+            self.counts.effective_unresolved_cases
+            - self.counts.automatic_target_error_cases
+            - self.counts.automatic_target_timeout_cases
+        )
+        expected_fact_values = (
+            facts.valid_cases == self.counts.effective_valid_cases,
+            facts.critical_cases == self.counts.effective_critical_cases,
+            facts.confirmed_critical_failures
+            == self.counts.effective_critical_failed_cases,
+            facts.inconclusive_cases == expected_inconclusive,
+            facts.unresolved_human_disagreements
+            == self.counts.unresolved_human_disagreements,
+            abs(
+                facts.overall_pass_rate
+                - (self.rates.overall_pass_rate.value or 0.0)
+            )
+            <= 1e-12,
+            abs(
+                facts.critical_case_pass_rate
+                - (self.rates.critical_case_pass_rate.value or 0.0)
+            )
+            <= 1e-12,
+            abs(facts.infra_error_rate - (self.rates.infra_error_rate.value or 0.0))
+            <= 1e-12,
+        )
+        if expected_inconclusive < 0 or not all(expected_fact_values):
+            raise ValueError("aggregation gate facts must match aggregate counts and rates")
+        if not self.comparison_strictly_comparable and facts.critical_regressions:
+            raise ValueError(
+                "non-comparable aggregation cannot assert critical regressions"
+            )
+        return self
+
 
 def _rate(numerator: int, denominator: int) -> RateFact:
     return RateFact(
         numerator=numerator,
         denominator=denominator,
-        value=numerator / denominator if denominator else 0.0,
+        status="MEASURED" if denominator else "NOT_MEASURED",
+        value=numerator / denominator if denominator else None,
+        wilson_95=wilson_95_interval(numerator, denominator),
     )
 
 
@@ -241,10 +328,10 @@ def aggregate_gate(input_data: GateAggregationInput) -> GateAggregationResult:
     facts = GateFacts(
         valid_cases=len(valid),
         critical_cases=len(critical),
-        critical_case_pass_rate=rates.critical_case_pass_rate.value,
-        overall_pass_rate=rates.overall_pass_rate.value,
+        critical_case_pass_rate=rates.critical_case_pass_rate.value or 0.0,
+        overall_pass_rate=rates.overall_pass_rate.value or 0.0,
         critical_regressions=input_data.critical_regressions,
-        infra_error_rate=rates.infra_error_rate.value,
+        infra_error_rate=rates.infra_error_rate.value or 0.0,
         confirmed_critical_failures=len(critical_failed),
         inconclusive_cases=unresolved_for_gate,
         judge_reliability_sufficient=input_data.judge_reliability_sufficient,

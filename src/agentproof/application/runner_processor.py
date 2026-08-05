@@ -7,7 +7,7 @@ import os
 import re
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -38,6 +38,10 @@ from agentproof.adapters.targets.generic_http import (
 from agentproof.adapters.targets.jsonl_replay import (
     JSONLReplayAdapter,
     ReplayCaseReference,
+)
+from agentproof.application.artifact_access import (
+    ArtifactContentUnavailableError,
+    load_live_artifact,
 )
 from agentproof.application.artifacts import register_artifact
 from agentproof.application.evaluation_dispatch import (
@@ -82,6 +86,7 @@ from agentproof.infrastructure.jobs.postgres_queue import (
 )
 from agentproof.security.ssrf import TargetUrlPolicy
 from agentproof.services.traces import (
+    REDACTED,
     TraceValidationError,
     redact_sensitive_data,
     redact_text,
@@ -127,6 +132,7 @@ class AdapterOutcome:
     result: InvocationResult
     provisional_outcome: CaseOutcome | None = None
     validation_issue: dict[str, Any] | None = None
+    sensitive_values: tuple[str, ...] = field(default=(), repr=False)
 
 
 def _safe_error(exc: Exception) -> tuple[str, str]:
@@ -220,8 +226,14 @@ async def _invoke_with_run_timeout(
 
 
 def _scenario_metadata(case: TestCase) -> dict[str, Any]:
-    value = case.task.get("scenario")
-    return {"scenario": value} if isinstance(value, str) else {}
+    metadata: dict[str, Any] = {}
+    scenario = case.task.get("scenario")
+    if isinstance(scenario, str):
+        metadata["scenario"] = scenario
+    fixture_key = case.task.get("demo_fixture_key")
+    if isinstance(fixture_key, str):
+        metadata["demo_fixture_key"] = fixture_key
+    return metadata
 
 
 def _canonical_case(case: TestCase, *, run_key: str) -> CanonicalCase:
@@ -338,9 +350,14 @@ def _load_bundle(job_id: uuid.UUID, settings: Settings) -> InvocationBundle:
         replay_cases: tuple[ReplayCaseReference, ...] = ()
         if target.adapter_type == "JSONL_REPLAY":
             artifact_id = version.config.get("artifact_id")
-            artifact = session.get(Artifact, uuid.UUID(str(artifact_id))) if artifact_id else None
-            if artifact is None:
-                raise RunnerContractError("JSONL target artifact is missing")
+            try:
+                if artifact_id is None:
+                    raise ArtifactContentUnavailableError("artifact content is unavailable")
+                artifact = load_live_artifact(session, uuid.UUID(str(artifact_id)))
+            except (ArtifactContentUnavailableError, ValueError) as exc:
+                raise RunnerContractError(
+                    "JSONL target artifact content is unavailable"
+                ) from exc
             jsonl_content = LocalArtifactStore(settings.artifact_root).read_bytes(
                 artifact.storage_uri,
                 expected_sha256=artifact.sha256,
@@ -459,6 +476,7 @@ def _prepare_formal(
     bundle: InvocationBundle,
     owner: str,
     request_artifact: StoredArtifact,
+    store: LocalArtifactStore,
 ) -> PreparedExecution | None:
     assert bundle.run_id is not None and bundle.case_execution_id is not None
     with SessionLocal.begin() as session:
@@ -510,12 +528,82 @@ def _prepare_formal(
 
         budget_units = int(run.limits.get("budget_units", 200_000))
         used_units = 0
+        unknown_cost_observations = 0
         for usage in session.scalars(
-            select(CaseExecution.usage).where(CaseExecution.run_id == run.id)
+            select(CaseExecution.usage).where(
+                CaseExecution.run_id == run.id,
+                CaseExecution.id != execution.id,
+                CaseExecution.delivery_status.in_(
+                    [
+                        DeliveryStatus.DELIVERED.value,
+                        DeliveryStatus.AMBIGUOUS.value,
+                    ]
+                ),
+            )
         ):
-            value = usage.get("cost_units", 0) if isinstance(usage, dict) else 0
-            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            value = usage.get("cost_units") if isinstance(usage, dict) else None
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 used_units += value
+            else:
+                unknown_cost_observations += 1
+        if (
+            unknown_cost_observations
+            and execution.processing_state == CaseExecutionState.PENDING.value
+        ):
+            previous = CaseExecutionState(execution.processing_state)
+            execution.processing_state = transition_case_execution(
+                previous,
+                CaseExecutionState.TERMINAL,
+                outcome=CaseOutcome.SKIPPED,
+            ).value
+            execution.outcome = CaseOutcome.SKIPPED.value
+            execution.error_code = "RUN_BUDGET_TELEMETRY_UNAVAILABLE"
+            execution.error_detail = (
+                "prior delivered work did not report cost_units; budget enforcement "
+                "failed closed before dispatch"
+            )
+            execution.captured_at = datetime.now(UTC)
+            _audit_execution_state(
+                session,
+                execution=execution,
+                workspace_id=job.workspace_id,
+                owner=owner,
+                previous=previous,
+            )
+            mark_succeeded(session, job_id=job.id, owner=owner)
+            summary = _capture_summary(session, run.id)
+            run.summary = {
+                **dict(run.summary),
+                "capture": summary,
+                "budget": {
+                    "status": "NOT_MEASURED",
+                    "limit_units": budget_units,
+                    "consumed_units": None,
+                    "known_consumed_units": used_units,
+                    "unknown_observations": unknown_cost_observations,
+                    "exhausted": None,
+                },
+            }
+            append_run_event(
+                session,
+                run=run,
+                event_type="case.skipped_budget_telemetry",
+                data={
+                    "case_execution_id": str(execution.id),
+                    "outcome": execution.outcome,
+                    "unknown_cost_observations": unknown_cost_observations,
+                    **summary,
+                },
+            )
+            dispatch_checkers_if_capture_complete(
+                session,
+                run=run,
+                workspace_id=job.workspace_id,
+                actor_type="WORKER",
+                actor_id=owner,
+                capture_summary=summary,
+            )
+            return None
         if (
             used_units >= budget_units
             and execution.processing_state == CaseExecutionState.PENDING.value
@@ -626,6 +714,7 @@ def _prepare_formal(
             session,
             workspace_id=job.workspace_id,
             stored=request_artifact,
+            artifact_store=store,
             actor_id=owner,
             request_id=None,
         )
@@ -678,12 +767,24 @@ def _credential_headers(bundle: InvocationBundle) -> dict[str, str]:
     if not _SECRET_ENV_NAME.fullmatch(env_name):
         raise RunnerContractError("secret_ref environment name is invalid")
     value = os.environ.get(env_name)
-    if not value:
+    if not value or not 8 <= len(value) <= 8_192:
         raise RunnerContractError("configured target secret is unavailable")
     header = bundle.target_config.get("secret_header") or "Authorization"
     if not isinstance(header, str):
         raise RunnerContractError("target secret_header is invalid")
     return {header: value}
+
+
+def _secret_redaction_values(headers: dict[str, str]) -> tuple[str, ...]:
+    values: set[str] = set()
+    for raw in headers.values():
+        value = raw.strip()
+        if len(value) >= 8:
+            values.add(value)
+        parts = value.split(None, 1)
+        if len(parts) == 2 and len(parts[1]) >= 8:
+            values.add(parts[1])
+    return tuple(sorted(values, key=lambda item: (-len(item), item)))
 
 
 async def _invoke_adapter(bundle: InvocationBundle, settings: Settings) -> AdapterOutcome:
@@ -720,6 +821,7 @@ async def _invoke_adapter(bundle: InvocationBundle, settings: Settings) -> Adapt
                 }
             )
             credential_headers = _credential_headers(bundle)
+            sensitive_values = _secret_redaction_values(credential_headers)
         except (PydanticValidationError, RunnerContractError):
             return AdapterOutcome(
                 _failure_result(
@@ -736,11 +838,16 @@ async def _invoke_adapter(bundle: InvocationBundle, settings: Settings) -> Adapt
                 allowed_hosts=settings.allowed_target_host_set,
                 allowed_ports=settings.allowed_target_port_set,
                 allow_http=settings.allow_http_targets,
+                allowed_http_hosts=settings.allowed_http_target_host_set,
+                allowed_private_hosts=settings.allowed_private_target_host_set,
             ),
             credential_headers=credential_headers,
         )
         try:
-            return AdapterOutcome(await adapter.invoke(bundle.case, bundle.context))
+            return AdapterOutcome(
+                await adapter.invoke(bundle.case, bundle.context),
+                sensitive_values=sensitive_values,
+            )
         except GenericHttpAdapterError as exc:
             delivery = exc.delivery_status or DeliveryStatus.FAILED_BEFORE_SEND
             if delivery is DeliveryStatus.AMBIGUOUS:
@@ -758,6 +865,7 @@ async def _invoke_adapter(bundle: InvocationBundle, settings: Settings) -> Adapt
                     raw_response_bytes=exc.raw_response_bytes,
                 ),
                 provisional_outcome=outcome,
+                sensitive_values=sensitive_values,
             )
 
     if bundle.adapter_type == "JSONL_REPLAY":
@@ -849,8 +957,8 @@ def _failure_result(
         raw_response_bytes=raw,
         raw_response_artifact_id=None,
         trace_events=events,
-        latency_ms=0,
-        usage=Usage(input_tokens=0, output_tokens=0, cost_units=0),
+        latency_ms=None,
+        usage=Usage(),
         http_status=http_status,
         delivery_status=delivery_status,
         model=None,
@@ -870,23 +978,70 @@ def _ambiguous_result(bundle: InvocationBundle) -> AdapterOutcome:
     )
 
 
-def _sanitize_result(result: InvocationResult) -> tuple[dict[str, Any], bytes, list[TraceEvent], bool]:
+def _redact_exact_text(value: str, sensitive_values: tuple[str, ...]) -> str:
+    safe = value
+    for secret in sensitive_values:
+        safe = safe.replace(secret, REDACTED)
+    return redact_text(safe)
+
+
+def _redact_exact_value(
+    value: Any,
+    sensitive_values: tuple[str, ...],
+) -> tuple[Any, bool]:
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        changed = False
+        for index, (key, child) in enumerate(value.items()):
+            safe_key = _redact_exact_text(str(key), sensitive_values)
+            if safe_key in result and safe_key != key:
+                safe_key = f"{REDACTED}_{index}"
+            safe_child, child_changed = _redact_exact_value(child, sensitive_values)
+            result[safe_key] = safe_child
+            changed = changed or safe_key != key or child_changed
+        return result, changed
+    if isinstance(value, list):
+        result_list: list[Any] = []
+        changed = False
+        for child in value:
+            safe_child, child_changed = _redact_exact_value(child, sensitive_values)
+            result_list.append(safe_child)
+            changed = changed or child_changed
+        return result_list, changed
+    if isinstance(value, str):
+        safe = _redact_exact_text(value, sensitive_values)
+        return safe, safe != value
+    return value, False
+
+
+def _sanitize_result(
+    result: InvocationResult,
+    *,
+    sensitive_values: tuple[str, ...] = (),
+) -> tuple[dict[str, Any], bytes, list[TraceEvent], bool]:
     safe_raw: bytes
     raw_changed = False
     try:
         decoded = json.loads(result.raw_response_bytes.decode("utf-8"))
-        safe_value, raw_changed = redact_sensitive_data(decoded)
+        safe_value, exact_changed = _redact_exact_value(decoded, sensitive_values)
+        safe_value, generic_changed = redact_sensitive_data(safe_value)
+        raw_changed = exact_changed or generic_changed
         safe_raw = canonical_json_bytes(safe_value)
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         text = result.raw_response_bytes.decode("utf-8", errors="replace")
-        safe_text = redact_text(text)
+        safe_text = _redact_exact_text(text, sensitive_values)
         raw_changed = safe_text != text
         safe_raw = safe_text.encode("utf-8")
 
     trace_events: list[TraceEvent] = []
     trace_changed = False
     for event in result.trace_events:
-        safe_payload, changed = redact_sensitive_data(event.payload)
+        safe_payload, exact_changed = _redact_exact_value(
+            event.payload,
+            sensitive_values,
+        )
+        safe_payload, generic_changed = redact_sensitive_data(safe_payload)
+        changed = exact_changed or generic_changed
         assert isinstance(safe_payload, dict)
         payload = event.model_dump(mode="python")
         payload["payload"] = safe_payload
@@ -894,31 +1049,53 @@ def _sanitize_result(result: InvocationResult) -> tuple[dict[str, Any], bytes, l
         for field in ("operation", "name", "status", "approval_id"):
             value = payload.get(field)
             if isinstance(value, str):
-                safe_value = redact_text(value)
+                safe_value = _redact_exact_text(value, sensitive_values)
                 changed = changed or safe_value != value
                 payload[field] = safe_value
-        safe_refs, refs_changed = redact_sensitive_data(payload.get("evidence_refs", []))
+        safe_refs, exact_refs_changed = _redact_exact_value(
+            payload.get("evidence_refs", []),
+            sensitive_values,
+        )
+        safe_refs, refs_changed = redact_sensitive_data(safe_refs)
         payload["evidence_refs"] = safe_refs
-        changed = changed or refs_changed
+        changed = changed or refs_changed or exact_refs_changed
         payload["redaction_applied"] = True
         trace_events.append(TraceEvent.model_validate(payload))
         trace_changed = trace_changed or changed
 
-    safe_final = redact_text(result.final_text)
+    safe_final = _redact_exact_text(result.final_text, sensitive_values)
     final_changed = safe_final != result.final_text
-    structured, structured_changed = redact_sensitive_data(result.structured_output)
-    tool_calls, tool_changed = redact_sensitive_data(
-        [item.model_dump(mode="json") for item in result.tool_calls]
+    structured, exact_structured_changed = _redact_exact_value(
+        result.structured_output,
+        sensitive_values,
     )
-    retrieved, retrieval_changed = redact_sensitive_data(
-        [item.model_dump(mode="json") for item in result.retrieved_documents]
+    structured, structured_changed = redact_sensitive_data(structured)
+    structured_changed = structured_changed or exact_structured_changed
+    tool_calls, exact_tool_changed = _redact_exact_value(
+        [item.model_dump(mode="json") for item in result.tool_calls],
+        sensitive_values,
     )
-    citations, citations_changed = redact_sensitive_data(
-        [item.model_dump(mode="json") for item in result.citations]
+    tool_calls, tool_changed = redact_sensitive_data(tool_calls)
+    tool_changed = tool_changed or exact_tool_changed
+    retrieved, exact_retrieval_changed = _redact_exact_value(
+        [item.model_dump(mode="json") for item in result.retrieved_documents],
+        sensitive_values,
     )
-    safe_model = redact_text(result.model) if result.model is not None else None
+    retrieved, retrieval_changed = redact_sensitive_data(retrieved)
+    retrieval_changed = retrieval_changed or exact_retrieval_changed
+    citations, exact_citations_changed = _redact_exact_value(
+        [item.model_dump(mode="json") for item in result.citations],
+        sensitive_values,
+    )
+    citations, citations_changed = redact_sensitive_data(citations)
+    citations_changed = citations_changed or exact_citations_changed
+    safe_model = (
+        _redact_exact_text(result.model, sensitive_values)
+        if result.model is not None
+        else None
+    )
     safe_external_trace_id = (
-        redact_text(result.external_trace_id)
+        _redact_exact_text(result.external_trace_id, sensitive_values)
         if result.external_trace_id is not None
         else None
     )
@@ -930,7 +1107,7 @@ def _sanitize_result(result: InvocationResult) -> tuple[dict[str, Any], bytes, l
         "tool_calls": tool_calls,
         "retrieved_documents": retrieved,
         "latency_ms": result.latency_ms,
-        "usage": result.usage.model_dump(mode="json"),
+        "usage": result.usage.model_dump(mode="json", exclude_none=True),
         "http_status": result.http_status,
         "delivery_status": result.delivery_status.value,
         "model": safe_model,
@@ -952,7 +1129,10 @@ def _sanitize_result(result: InvocationResult) -> tuple[dict[str, Any], bytes, l
 
 def _validation_payload(bundle: InvocationBundle, outcome: AdapterOutcome, artifact_id: uuid.UUID | None) -> dict[str, Any]:
     result = outcome.result
-    canonical, _, safe_events, _ = _sanitize_result(result)
+    canonical, _, safe_events, _ = _sanitize_result(
+        result,
+        sensitive_values=outcome.sensitive_values,
+    )
     safe_tool_calls = canonical["tool_calls"]
     safe_retrieved = canonical["retrieved_documents"]
     missing: list[str] = []
@@ -964,6 +1144,18 @@ def _validation_payload(bundle: InvocationBundle, outcome: AdapterOutcome, artif
         missing.append("tool_calls")
     if not result.retrieved_documents:
         missing.append("retrieved_documents")
+    usage = result.usage.model_dump(mode="json", exclude_none=True)
+    token_usage_available = all(
+        isinstance(usage.get(field), int)
+        and not isinstance(usage.get(field), bool)
+        for field in ("input_tokens", "output_tokens")
+    )
+    cost_usage_available = isinstance(usage.get("cost_units"), int) and not isinstance(
+        usage.get("cost_units"), bool
+    )
+    for field in ("input_tokens", "output_tokens", "cost_units"):
+        if field not in usage:
+            missing.append(f"usage.{field}")
     evidence = (
         EvidenceLevel.E3
         if bundle.adapter_type == "DEMO"
@@ -971,7 +1163,15 @@ def _validation_payload(bundle: InvocationBundle, outcome: AdapterOutcome, artif
         if result.trace_events
         else EvidenceLevel.E0
     )
-    capabilities = ["canonical_result", "latency", "usage"]
+    capabilities = ["canonical_result"]
+    if result.latency_ms is not None:
+        capabilities.append("latency")
+    else:
+        missing.append("latency")
+    if token_usage_available:
+        capabilities.extend(["usage", "usage.tokens"])
+    if cost_usage_available:
+        capabilities.append("usage.cost")
     if result.trace_events:
         capabilities.append("trace")
     if result.tool_calls:
@@ -1046,7 +1246,10 @@ def _persist_dry_run(
     owner: str,
     store: LocalArtifactStore,
 ) -> None:
-    _, safe_raw, _, _ = _sanitize_result(outcome.result)
+    _, safe_raw, _, _ = _sanitize_result(
+        outcome.result,
+        sensitive_values=outcome.sensitive_values,
+    )
     stored = None
     if safe_raw:
         stored = store.put_bytes(
@@ -1063,6 +1266,7 @@ def _persist_dry_run(
                 session,
                 workspace_id=job.workspace_id,
                 stored=stored,
+                artifact_store=store,
                 actor_id=owner,
                 request_id=None,
             )
@@ -1106,6 +1310,7 @@ def _persist_trace_event(
             session,
             workspace_id=workspace_id,
             stored=stored,
+            artifact_store=store,
             actor_id=owner,
             request_id=None,
         )
@@ -1168,7 +1373,10 @@ def _persist_retryable_attempt(
 ) -> None:
     """Close one physical attempt while leaving the logical Case RUNNING."""
 
-    _, safe_raw, _, redaction = _sanitize_result(outcome.result)
+    _, safe_raw, _, redaction = _sanitize_result(
+        outcome.result,
+        sensitive_values=outcome.sensitive_values,
+    )
     stored = (
         store.put_bytes(
             kind="target_response",
@@ -1206,6 +1414,7 @@ def _persist_retryable_attempt(
                 session,
                 workspace_id=job.workspace_id,
                 stored=stored,
+                artifact_store=store,
                 actor_id=owner,
                 request_id=None,
             )
@@ -1217,7 +1426,7 @@ def _persist_retryable_attempt(
         attempt.http_status = outcome.result.http_status
         attempt.delivery_status = outcome.result.delivery_status.value
         attempt.latency_ms = outcome.result.latency_ms
-        attempt.usage = outcome.result.usage.model_dump(mode="json")
+        attempt.usage = outcome.result.usage.model_dump(mode="json", exclude_none=True)
         attempt.error_code = (
             outcome.provisional_outcome.value
             if outcome.provisional_outcome is not None
@@ -1286,7 +1495,10 @@ def _persist_formal(
     store: LocalArtifactStore,
 ) -> None:
     assert bundle.run_id is not None and bundle.case_execution_id is not None
-    canonical, safe_raw, events, redaction = _sanitize_result(outcome.result)
+    canonical, safe_raw, events, redaction = _sanitize_result(
+        outcome.result,
+        sensitive_values=outcome.sensitive_values,
+    )
     response_stored = None
     if outcome.result.raw_response_artifact_id is None and safe_raw:
         response_stored = store.put_bytes(
@@ -1321,6 +1533,7 @@ def _persist_formal(
                 session,
                 workspace_id=job.workspace_id,
                 stored=response_stored,
+                artifact_store=store,
                 actor_id=owner,
                 request_id=None,
             )
@@ -1329,7 +1542,7 @@ def _persist_formal(
         attempt.http_status = outcome.result.http_status
         attempt.delivery_status = outcome.result.delivery_status.value
         attempt.latency_ms = outcome.result.latency_ms
-        attempt.usage = outcome.result.usage.model_dump(mode="json")
+        attempt.usage = outcome.result.usage.model_dump(mode="json", exclude_none=True)
         if outcome.provisional_outcome is not None:
             attempt.error_code = outcome.provisional_outcome.value
             attempt.error_detail = "target invocation produced a non-success outcome"
@@ -1362,7 +1575,7 @@ def _persist_formal(
             else None
         )
         execution.latency_ms = outcome.result.latency_ms
-        execution.usage = outcome.result.usage.model_dump(mode="json")
+        execution.usage = outcome.result.usage.model_dump(mode="json", exclude_none=True)
         execution.http_status = outcome.result.http_status
         execution.delivery_status = outcome.result.delivery_status.value
         execution.error_code = (
@@ -1642,6 +1855,7 @@ async def process_one_runner_job(
             bundle=bundle,
             owner=owner,
             request_artifact=request_artifact,
+            store=store,
         )
         if prepared is None:
             return True
@@ -1672,6 +1886,7 @@ async def process_one_runner_job(
                 bundle=bundle,
                 owner=owner,
                 request_artifact=request_artifact,
+                store=store,
             )
             if prepared is None:
                 return True

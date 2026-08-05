@@ -1,0 +1,26 @@
+{% extends "layout.html" %}
+
+{% block title %}样例报告尚不可用 · AgentProof{% endblock %}
+
+{% block content %}
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="/">首页</a></li>
+      <li aria-current="page">样例报告</li>
+    </ol>
+  </nav>
+
+  <section class="empty-state landing-unavailable" aria-labelledby="sample-report-title">
+    <span class="status-badge status-badge--draft">样例未生成</span>
+    <h1 id="sample-report-title">样例报告尚不可用</h1>
+    <p>{{ unavailable_reason|e }}</p>
+    <p class="muted">
+      只有在内置 Demo 完整执行、报告 Artifact 生成且内容通过脱敏检查后，
+      这个稳定入口才会展示可复核报告。
+    </p>
+    <div class="landing-actions" aria-label="样例报告不可用时的下一步">
+      <a class="button" href="/ui/projects/new">创建评测项目</a>
+      <a class="button button--secondary" href="/">返回首页</a>
+    </div>
+  </section>
+{% endblock %}

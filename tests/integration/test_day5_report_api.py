@@ -7,7 +7,7 @@ import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 
@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import select
 
 from agentproof.api.schemas.reports import ReportShareCreate
+from agentproof.application.artifact_retention import purge_expired_artifacts
 from agentproof.application.artifacts import register_artifact
 from agentproof.application.report_access import ReportWriteResult, create_report_share
 from agentproof.config import Settings
@@ -29,18 +30,25 @@ from agentproof.infrastructure.db.models import (
     Project,
     Report,
     ReportShare,
+    Workspace,
 )
 from agentproof.infrastructure.db.session import SessionLocal
+from agentproof.services.metrics import wilson_95_interval
 from agentproof.seed_demo import seed_demo
 from agentproof.services.reporting import (
     JudgeCalibration,
+    ReportDistribution,
     ReportDocument,
     ReportMetrics,
     ReportPair,
     ReportPairedChanges,
+    ReportPopulationStatistics,
     ReportRate,
+    ReportResourceStatistics,
     ReportRiskSummary,
+    ReportRunStatistics,
     ReportScope,
+    ReportVersionSnapshot,
     report_checksum,
     report_csv_bytes,
     report_html_bytes,
@@ -64,7 +72,32 @@ def _rate(numerator: int, denominator: int) -> ReportRate:
     return ReportRate(
         numerator=numerator,
         denominator=denominator,
-        value=numerator / denominator if denominator else 0.0,
+        status="MEASURED" if denominator else "NOT_MEASURED",
+        value=numerator / denominator if denominator else None,
+        wilson_95=wilson_95_interval(numerator, denominator),
+    )
+
+
+def _empty_distribution(unit: str) -> ReportDistribution:
+    return ReportDistribution(
+        status="NOT_MEASURED",
+        unit=unit,
+        sample_count=0,
+    )
+
+
+def _run_statistics(*, case_count: int, successful_count: int) -> ReportRunStatistics:
+    def population(count: int) -> ReportPopulationStatistics:
+        return ReportPopulationStatistics(
+            case_count=count,
+            latency_ms=_empty_distribution("milliseconds"),
+            total_tokens=_empty_distribution("tokens"),
+            cost_units=_empty_distribution("cost_units"),
+        )
+
+    return ReportRunStatistics(
+        all_cases=population(case_count),
+        successful_cases=population(successful_count),
     )
 
 
@@ -96,6 +129,8 @@ def _document(*, project_id: uuid.UUID, run_id: uuid.UUID) -> ReportDocument:
             overall_pass_rate=_rate(1, 2),
             critical_case_pass_rate=_rate(1, 1),
             infra_error_rate=_rate(0, 2),
+            capability_pass_rates=(),
+            dimension_pass_rates=(),
         ),
         risk_summary=ReportRiskSummary(
             confirmed_critical_failures=0,
@@ -119,6 +154,52 @@ def _document(*, project_id: uuid.UUID, run_id: uuid.UUID) -> ReportDocument:
             labelled_cases=0,
             reliability_sufficient=False,
             methodology_note="No independent labelled calibration set has been measured.",
+        ),
+        version_snapshot=ReportVersionSnapshot(
+            snapshot_schema_version="agentproof.run-snapshot.v1",
+            frozen_snapshot_sha256="1" * 64,
+            golden_set_version_id="golden-id",
+            golden_set_version_name="golden-v1",
+            golden_set_checksum="2" * 64,
+            spec_version_id="spec-id",
+            spec_checksum="3" * 64,
+            rubric_version_id="rubric-id",
+            rubric_checksum="4" * 64,
+            target_version_id="target-id",
+            target_version_name="candidate-v2",
+            target_config_sha256="5" * 64,
+            target_evidence_level="E3",
+            rule_engine_version="builtin-v1",
+            judge_enabled=False,
+            agentproof_code_sha="6" * 40,
+            agentproof_image_digest="sha256:" + "7" * 64,
+            limits={"concurrency": 1},
+            run_created_at=datetime(2026, 8, 5, tzinfo=UTC),
+        ),
+        baseline_version_snapshot=ReportVersionSnapshot(
+            snapshot_schema_version="agentproof.run-snapshot.v1",
+            frozen_snapshot_sha256="8" * 64,
+            golden_set_version_id="golden-id",
+            golden_set_version_name="golden-v1",
+            golden_set_checksum="2" * 64,
+            spec_version_id="spec-id",
+            spec_checksum="3" * 64,
+            rubric_version_id="rubric-id",
+            rubric_checksum="4" * 64,
+            target_version_id="baseline-target-id",
+            target_version_name="baseline-v1",
+            target_config_sha256="9" * 64,
+            target_evidence_level="E3",
+            rule_engine_version="builtin-v1",
+            judge_enabled=False,
+            agentproof_code_sha="6" * 40,
+            agentproof_image_digest="sha256:" + "7" * 64,
+            limits={"concurrency": 1},
+            run_created_at=datetime(2026, 8, 4, tzinfo=UTC),
+        ),
+        resource_statistics=ReportResourceStatistics(
+            baseline=_run_statistics(case_count=2, successful_count=1),
+            candidate=_run_statistics(case_count=2, successful_count=1),
         ),
         methodology={"gate_engine": "deterministic", "api_key": "[REDACTED]"},
         limitations=("Judge agreement has not been measured.",),
@@ -212,6 +293,7 @@ def _seed_report(settings: Settings) -> SeededReport:
                 session,
                 workspace_id=project.workspace_id,
                 stored=stored,
+                artifact_store=store,
                 actor_id="day5-report-worker",
                 request_id="day5-report-seed",
             )
@@ -231,6 +313,9 @@ def _seed_report(settings: Settings) -> SeededReport:
             risk_summary=payload["risk_summary"],
             paired_changes=payload["paired_changes"],
             judge_calibration=payload["judge_calibration"],
+            version_snapshot=payload["version_snapshot"],
+            baseline_version_snapshot=payload["baseline_version_snapshot"],
+            resource_statistics=payload["resource_statistics"],
             methodology=payload["methodology"],
             limitations=payload["limitations"],
             artifact_hashes={
@@ -310,6 +395,182 @@ def test_report_and_comparison_reads_and_sha_verified_downloads(
     assert corrupt.status_code == 409
     assert "artifact://" not in corrupt.text
     assert str(settings.artifact_root) not in corrupt.text
+
+
+@pytest.mark.parametrize(
+    "replacement_scope",
+    ("cross-workspace-live", "same-workspace-rematerialized"),
+)
+def test_tombstoned_report_reference_cannot_read_shared_or_rematerialized_bytes(
+    client,
+    tmp_path,
+    monkeypatch,
+    replacement_scope: str,
+) -> None:
+    settings = _settings(tmp_path)
+    monkeypatch.setattr("agentproof.api.routes.reports.get_settings", lambda: settings)
+    seeded = _seed_report(settings)
+    created = client.post(
+        f"/v1/reports/{seeded.report_id}/shares",
+        headers={
+            "Idempotency-Key": f"day5-retained-share-{replacement_scope}",
+            "X-Actor-Id": "release-owner",
+        },
+        json={"ttl_hours": 24},
+    )
+    assert created.status_code == 201, created.text
+    share_token = created.json()["share_token"]
+
+    store = LocalArtifactStore(settings.artifact_root)
+    now = datetime.now(UTC)
+    replacement_artifact_id: uuid.UUID
+    if replacement_scope == "cross-workspace-live":
+        with SessionLocal.begin() as session:
+            workspace = Workspace(name=f"artifact-consumer-{uuid.uuid4()}")
+            session.add(workspace)
+            session.flush()
+            stored = store.put_bytes(
+                kind="report-html",
+                content=seeded.contents["html"],
+                mime_type="text/html; charset=utf-8",
+            )
+            replacement = register_artifact(
+                session,
+                workspace_id=workspace.id,
+                stored=stored,
+                artifact_store=store,
+                actor_id="replacement-fixture",
+                request_id="cross-workspace-live",
+                retention_days=30,
+                now=now,
+            )
+            replacement_artifact_id = replacement.id
+            original = session.get(Artifact, seeded.artifacts["html"])
+            assert original is not None
+            original.content_expires_at = now - timedelta(microseconds=1)
+        with SessionLocal.begin() as session:
+            result = purge_expired_artifacts(
+                session,
+                artifact_store=store,
+                actor_id="retention-worker",
+                now=now,
+            )
+        assert result.physical_deleted_count == 0
+    else:
+        with SessionLocal.begin() as session:
+            original = session.get(Artifact, seeded.artifacts["html"])
+            assert original is not None
+            original.content_expires_at = now - timedelta(microseconds=1)
+        with SessionLocal.begin() as session:
+            result = purge_expired_artifacts(
+                session,
+                artifact_store=store,
+                actor_id="retention-worker",
+                now=now,
+            )
+        assert result.physical_deleted_count == 1
+        stored = store.put_bytes(
+            kind="report-html",
+            content=seeded.contents["html"],
+            mime_type="text/html; charset=utf-8",
+        )
+        assert stored.materialized is True
+        with SessionLocal.begin() as session:
+            replacement = register_artifact(
+                session,
+                workspace_id=seeded.workspace_id,
+                stored=stored,
+                artifact_store=store,
+                actor_id="replacement-fixture",
+                request_id="same-workspace-rematerialized",
+                retention_days=30,
+                now=now,
+            )
+            replacement_artifact_id = replacement.id
+
+    with SessionLocal() as session:
+        original = session.get(Artifact, seeded.artifacts["html"])
+        replacement = session.get(Artifact, replacement_artifact_id)
+        assert original is not None and replacement is not None
+        assert original.id != replacement.id
+        assert original.content_deleted_at == now
+        assert replacement.content_deleted_at is None
+        assert replacement.content_expires_at > now
+        assert original.sha256 == replacement.sha256
+        assert original.storage_uri == replacement.storage_uri
+        assert store.read_bytes(
+            replacement.storage_uri,
+            expected_sha256=replacement.sha256,
+        ) == seeded.contents["html"]
+
+    direct = client.get(
+        f"/v1/reports/{seeded.report_id}/download",
+        params={"format": "html"},
+    )
+    assert direct.status_code == 409
+    assert "artifact://" not in direct.text
+    assert str(settings.artifact_root) not in direct.text
+
+    shared = client.get(f"/share/reports/{share_token}")
+    assert shared.status_code == 404
+    assert share_token not in shared.text
+    assert "artifact://" not in shared.text
+    assert str(settings.artifact_root) not in shared.text
+
+    new_share = client.post(
+        f"/v1/reports/{seeded.report_id}/shares",
+        headers={
+            "Idempotency-Key": f"day5-share-after-tombstone-{replacement_scope}",
+            "X-Actor-Id": "release-owner",
+        },
+        json={"ttl_hours": 24},
+    )
+    assert new_share.status_code == 409
+
+
+def test_expired_live_report_artifact_is_not_downloadable_or_shareable(
+    client,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    monkeypatch.setattr("agentproof.api.routes.reports.get_settings", lambda: settings)
+    seeded = _seed_report(settings)
+    created = client.post(
+        f"/v1/reports/{seeded.report_id}/shares",
+        headers={
+            "Idempotency-Key": "day5-share-before-content-expiry",
+            "X-Actor-Id": "release-owner",
+        },
+        json={"ttl_hours": 24},
+    )
+    assert created.status_code == 201, created.text
+    share_token = created.json()["share_token"]
+
+    with SessionLocal.begin() as session:
+        artifact = session.get(Artifact, seeded.artifacts["html"])
+        assert artifact is not None
+        artifact.content_expires_at = datetime.now(UTC) - timedelta(microseconds=1)
+        assert artifact.content_deleted_at is None
+
+    store = LocalArtifactStore(settings.artifact_root)
+    with SessionLocal() as session:
+        artifact = session.get(Artifact, seeded.artifacts["html"])
+        assert artifact is not None
+        assert store.read_bytes(
+            artifact.storage_uri,
+            expected_sha256=artifact.sha256,
+        ) == seeded.contents["html"]
+
+    direct = client.get(
+        f"/v1/reports/{seeded.report_id}/download",
+        params={"format": "html"},
+    )
+    assert direct.status_code == 409
+
+    shared = client.get(f"/share/reports/{share_token}")
+    assert shared.status_code == 404
+    assert share_token not in shared.text
 
 
 def test_share_token_is_reconstructed_on_replay_and_never_persisted_plaintext(

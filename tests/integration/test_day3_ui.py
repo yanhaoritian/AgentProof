@@ -254,7 +254,8 @@ def test_run_and_case_execution_pages_escape_target_output_and_trace_payload(
         },
         ensure_ascii=False,
     ).encode("utf-8")
-    stored = LocalArtifactStore(settings.artifact_root).put_bytes(
+    store = LocalArtifactStore(settings.artifact_root)
+    stored = store.put_bytes(
         kind="target_response",
         content=raw_content,
         mime_type="application/json",
@@ -269,6 +270,7 @@ def test_run_and_case_execution_pages_escape_target_output_and_trace_payload(
             session,
             workspace_id=project.workspace_id,
             stored=stored,
+            artifact_store=store,
             actor_id="day3-ui-test",
             request_id=None,
         )

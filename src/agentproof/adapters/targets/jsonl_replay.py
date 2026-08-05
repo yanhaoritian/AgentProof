@@ -112,7 +112,7 @@ class ReplayDataset:
         final_text = ""
         structured_output: JsonValue | None = None
         model: str | None = None
-        usage = Usage(input_tokens=0, output_tokens=0, cost_units=0)
+        usage = Usage()
         for event in replay_events:
             if event.event_type == "final.answer":
                 for key in ("final_text", "answer", "text"):
@@ -128,7 +128,7 @@ class ReplayDataset:
             if isinstance(candidate_usage, dict):
                 usage = _usage_from_payload(candidate_usage, fallback=usage)
 
-        elapsed = replay_events[-1].timestamp - replay_events[0].timestamp
+        latency_ms = _trace_derived_latency_ms(replay_events)
         external_trace_ids = {
             event.external_trace_id
             for event in replay_events
@@ -144,7 +144,7 @@ class ReplayDataset:
             raw_response_bytes=b"",
             raw_response_artifact_id=raw_response_artifact_id,
             trace_events=trace_events,
-            latency_ms=max(0, _milliseconds(elapsed)),
+            latency_ms=latency_ms,
             usage=usage,
             http_status=None,
             delivery_status=DeliveryStatus.REPLAYED,
@@ -216,6 +216,7 @@ class JSONLReplayAdapter:
                 )
             raw_event = self._decode_event(line_without_ending, line=line_number)
             event = validate_and_normalize_trace_event(raw_event, line=line_number)
+            _validate_replay_usage(event, line=line_number)
             aligned_case_key = self._align_event(
                 event,
                 line=line_number,
@@ -438,7 +439,7 @@ def _to_canonical_trace_event(event: ReplayTraceEvent) -> CanonicalTraceEvent:
 
 
 def _usage_from_payload(value: Mapping[str, JsonValue], *, fallback: Usage) -> Usage:
-    def nonnegative_int(key: str, default: int) -> int:
+    def nonnegative_int(key: str, default: int | None) -> int | None:
         candidate = value.get(key)
         if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
             return candidate
@@ -449,6 +450,49 @@ def _usage_from_payload(value: Mapping[str, JsonValue], *, fallback: Usage) -> U
         output_tokens=nonnegative_int("output_tokens", fallback.output_tokens),
         cost_units=nonnegative_int("cost_units", fallback.cost_units),
     )
+
+
+def _validate_replay_usage(event: ReplayTraceEvent, *, line: int) -> None:
+    if "usage" not in event.payload or event.payload["usage"] is None:
+        return
+    raw = event.payload["usage"]
+    if not isinstance(raw, Mapping):
+        raise TraceValidationError(
+            line=line,
+            field="payload.usage",
+            reason="usage must be an object or null",
+        )
+    try:
+        Usage.model_validate(raw)
+    except ValidationError as exc:
+        first_error = exc.errors(include_url=False, include_input=False)[0]
+        location = ".".join(str(item) for item in first_error.get("loc", ()))
+        field = "payload.usage" + (f".{location}" if location else "")
+        raise TraceValidationError(
+            line=line,
+            field=field,
+            reason=str(first_error.get("msg", "invalid usage telemetry")),
+        ) from exc
+
+
+def _trace_derived_latency_ms(events: tuple[ReplayTraceEvent, ...]) -> int | None:
+    starts = [
+        event
+        for event in events
+        if event.event_type in {"case.input", "target.request"}
+    ]
+    ends = [
+        event
+        for event in events
+        if event.event_type in {"target.response", "final.answer"}
+    ]
+    if not starts or not ends:
+        return None
+    start = starts[0]
+    end = ends[-1]
+    if end.seq <= start.seq or end.timestamp < start.timestamp:
+        return None
+    return max(0, _milliseconds(end.timestamp - start.timestamp))
 
 
 def _milliseconds(value: timedelta) -> int:

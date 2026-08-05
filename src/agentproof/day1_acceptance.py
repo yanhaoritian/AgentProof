@@ -4,10 +4,12 @@ import json
 import uuid
 
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 
 from agentproof.api.schemas.runs import GatePolicyInput, RunCreate, RunLimits
 from agentproof.application.approve_golden_set import approve_golden_set
 from agentproof.application.create_run import create_run
+from agentproof.config import get_settings
 from agentproof.domain.enums import GoldenSetState, TestCaseReviewState
 from agentproof.domain.state_machines import transition_case_review
 from agentproof.infrastructure.audit import append_audit
@@ -16,12 +18,31 @@ from agentproof.infrastructure.db.session import SessionLocal
 from agentproof.seed_demo import seed_demo
 
 
-ACCEPTANCE_ACTOR = "day1-acceptance-reviewer"
+ACCEPTANCE_ACTOR = "test-only-day1-acceptance-automation"
+ACCEPTANCE_SEED_ACTOR = "test-only-day1-acceptance-seed"
+
+
+def _require_test_database(database_url: str) -> None:
+    """Reject every acceptance target outside an explicitly named test database."""
+
+    try:
+        database_name = make_url(database_url).database
+    except Exception as exc:
+        raise RuntimeError(
+            "Day 1 acceptance is test-only; DATABASE_URL must name an "
+            "agentproof_test* database"
+        ) from exc
+    if database_name is None or not database_name.startswith("agentproof_test"):
+        raise RuntimeError(
+            "Day 1 acceptance is test-only; DATABASE_URL must name an "
+            "agentproof_test* database"
+        )
 
 
 def main() -> None:
+    _require_test_database(get_settings().database_url)
     with SessionLocal.begin() as session:
-        seeded = seed_demo(session, actor_id="day1-acceptance-seed")
+        seeded = seed_demo(session, actor_id=ACCEPTANCE_SEED_ACTOR)
         golden_id = uuid.UUID(seeded.golden_set_version_id)
         golden = session.get(GoldenSetVersion, golden_id)
         project = session.get(Project, golden.project_id)

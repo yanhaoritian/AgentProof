@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 
 from agentproof.api.schemas.projects import ProjectCreate
 from agentproof.api.schemas.specs import SpecVersionCreate
@@ -30,7 +31,24 @@ from agentproof.infrastructure.db.session import SessionLocal
 from agentproof.services.case_generator import TemplateCaseGenProvider
 
 
-ACTOR = "day2-acceptance-reviewer"
+ACTOR = "test-only-day2-acceptance-automation"
+
+
+def _require_test_database(database_url: str) -> None:
+    """Reject every acceptance target outside an explicitly named test database."""
+
+    try:
+        database_name = make_url(database_url).database
+    except Exception as exc:
+        raise RuntimeError(
+            "Day 2 acceptance is test-only; DATABASE_URL must name an "
+            "agentproof_test* database"
+        ) from exc
+    if database_name is None or not database_name.startswith("agentproof_test"):
+        raise RuntimeError(
+            "Day 2 acceptance is test-only; DATABASE_URL must name an "
+            "agentproof_test* database"
+        )
 
 
 def _fixture_path() -> Path:
@@ -45,6 +63,7 @@ def _fixture_path() -> Path:
 
 async def _await_job(job_id: uuid.UUID) -> None:
     settings = get_settings()
+    _require_test_database(settings.database_url)
     provider = TemplateCaseGenProvider()
     for _ in range(150):
         with SessionLocal() as session:
@@ -67,6 +86,7 @@ async def _await_job(job_id: uuid.UUID) -> None:
 
 
 async def run_acceptance() -> dict[str, object]:
+    _require_test_database(get_settings().database_url)
     prd_text = _fixture_path().read_text(encoding="utf-8")
     with SessionLocal.begin() as session:
         project_result = create_project(
@@ -193,4 +213,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

@@ -15,7 +15,7 @@ import socket
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from agentproof.security.redaction import is_sensitive_name, redact_text
 
@@ -44,22 +44,11 @@ _METADATA_ADDRESSES = frozenset(
         ipaddress.ip_address("fd00:ec2::254"),
     }
 )
-_SENSITIVE_QUERY_NAMES = frozenset(
-    {
-        "access_token",
-        "api_key",
-        "apikey",
-        "authorization",
-        "credential",
-        "key",
-        "password",
-        "secret",
-        "sig",
-        "signature",
-        "token",
-        "x-amz-credential",
-        "x-amz-signature",
-    }
+_MAINTAINER_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
 )
 _HOP_BY_HOP_OR_CORRELATION_HEADERS = frozenset(
     {
@@ -165,9 +154,25 @@ class TargetUrlPolicy:
     allowed_hosts: frozenset[str]
     allowed_ports: frozenset[int] = frozenset({443})
     allow_http: bool = False
+    allowed_http_hosts: frozenset[str] = frozenset()
+    allowed_private_hosts: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "allowed_hosts", _normalize_allowed_hosts(self.allowed_hosts))
+        private_hosts = _normalize_allowed_hosts(self.allowed_private_hosts)
+        http_hosts = _normalize_allowed_hosts(self.allowed_http_hosts)
+        if not http_hosts <= self.allowed_hosts:
+            raise ValueError("allowed_http_hosts must be a subset of allowed_hosts")
+        if not private_hosts <= self.allowed_hosts:
+            raise ValueError("allowed_private_hosts must be a subset of allowed_hosts")
+        for host in private_hosts:
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                continue
+            raise ValueError("allowed_private_hosts must use named service identities")
+        object.__setattr__(self, "allowed_private_hosts", private_hosts)
+        object.__setattr__(self, "allowed_http_hosts", http_hosts)
         ports = frozenset(int(port) for port in self.allowed_ports)
         if not ports or any(port < 1 or port > 65535 for port in ports):
             raise ValueError("allowed_ports must contain valid TCP ports")
@@ -197,7 +202,11 @@ async def system_resolver(host: str, port: int) -> tuple[str, ...]:
     return tuple(str(record[4][0]) for record in records)
 
 
-def _validate_ip(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+def _validate_ip(
+    address: str,
+    *,
+    private_service: bool = False,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     try:
         parsed = ipaddress.ip_address(address)
     except ValueError:
@@ -209,6 +218,13 @@ def _validate_ip(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     effective = mapped if mapped is not None else parsed
     if parsed in _METADATA_ADDRESSES or effective in _METADATA_ADDRESSES:
         raise SSRFValidationError("metadata_address", "Target resolves to metadata service")
+    if private_service:
+        if not any(effective in network for network in _MAINTAINER_PRIVATE_NETWORKS):
+            raise SSRFValidationError(
+                "private_service_address_invalid",
+                "Private Target service resolved outside approved private ranges",
+            )
+        return parsed
     # Global-only is intentionally stricter than a hand-maintained private list:
     # it also closes reserved, documentation, benchmark, link-local and future
     # special-use ranges that should never be production Target endpoints.
@@ -240,9 +256,10 @@ async def validate_target_url(
 ) -> ValidatedTargetUrl:
     """Validate and canonicalize a maintainer-allowlisted target URL.
 
-    Every returned DNS address has passed the same global-address policy. A
-    mixed public/private DNS answer is rejected rather than selecting the public
-    subset.
+    Every returned DNS address has passed the same address policy. Ordinary
+    allowlisted hosts remain global-only. A separately declared, named private
+    service must resolve entirely inside RFC1918 or IPv6 ULA space; metadata,
+    loopback, link-local, public and mixed answers remain rejected.
     """
 
     if not isinstance(url, str) or not url or any(ord(char) < 32 for char in url):
@@ -258,12 +275,16 @@ async def validate_target_url(
     scheme = parsed.scheme.lower()
     if scheme not in {"https", "http"}:
         raise SSRFValidationError("invalid_scheme", "Target URL must use HTTP or HTTPS")
-    if scheme == "http" and not policy.allow_http:
-        raise SSRFValidationError("https_required", "Target URL must use HTTPS")
     if not parsed.netloc or parsed.hostname is None:
         raise SSRFValidationError("missing_host", "Target URL must contain a host")
     if parsed.username is not None or parsed.password is not None:
         raise SSRFValidationError("userinfo_forbidden", "Target URL cannot contain user info")
+    if parsed.query:
+        # P0 stores the normalized endpoint in TargetVersion.config. Rejecting
+        # every query is the only deterministic way to keep arbitrary vendor
+        # credential names (for example client_secret or signed-URL fields)
+        # out of that immutable database snapshot.
+        raise SSRFValidationError("query_forbidden", "Target URL cannot contain a query")
     if parsed.fragment:
         raise SSRFValidationError("fragment_forbidden", "Target URL cannot contain a fragment")
 
@@ -274,15 +295,16 @@ async def validate_target_url(
         raise SSRFValidationError("metadata_host", "Target host is a metadata service")
     if host not in policy.allowed_hosts:
         raise SSRFValidationError("host_not_allowed", "Target host is not allowlisted")
+    if (
+        scheme == "http"
+        and not policy.allow_http
+        and host not in policy.allowed_http_hosts
+    ):
+        raise SSRFValidationError("https_required", "Target URL must use HTTPS")
 
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
     if effective_port not in policy.allowed_ports:
         raise SSRFValidationError("port_not_allowed", "Target port is not allowlisted")
-    if any(name.lower() in _SENSITIVE_QUERY_NAMES for name, _ in parse_qsl(parsed.query)):
-        raise SSRFValidationError(
-            "secret_in_url", "Target URL cannot contain credential query parameters"
-        )
-
     literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None
     try:
         literal = ipaddress.ip_address(host)
@@ -302,7 +324,15 @@ async def validate_target_url(
     if not raw_addresses:
         raise SSRFValidationError("dns_empty", "Target DNS returned no addresses")
 
-    addresses = tuple(sorted({str(_validate_ip(address)) for address in raw_addresses}))
+    private_service = host in policy.allowed_private_hosts
+    addresses = tuple(
+        sorted(
+            {
+                str(_validate_ip(address, private_service=private_service))
+                for address in raw_addresses
+            }
+        )
+    )
     display_host = f"[{host}]" if literal is not None and literal.version == 6 else host
     include_port = port is not None
     authority = f"{display_host}:{effective_port}" if include_port else display_host

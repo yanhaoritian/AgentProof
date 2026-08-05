@@ -137,6 +137,8 @@ async def post_target_version(
                 allowed_hosts=settings.allowed_target_host_set,
                 allowed_ports=settings.allowed_target_port_set,
                 allow_http=settings.allow_http_targets,
+                allowed_http_hosts=settings.allowed_http_target_host_set,
+                allowed_private_hosts=settings.allowed_private_target_host_set,
             )
             checked = await validate_target_url(command.config.url, policy)
             validated_http = {

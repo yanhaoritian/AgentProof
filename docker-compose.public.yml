@@ -1,0 +1,110 @@
+name: agentproof-public
+
+x-public-common-environment: &public-common-environment
+  APP_ENV: production
+  DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in the private public-deployment env file}
+  ARTIFACT_ROOT: /data/artifacts
+  AGENTPROOF_CODE_SHA: ${AGENTPROOF_CODE_SHA:?set AGENTPROOF_CODE_SHA}
+  AGENTPROOF_IMAGE_DIGEST: ${AGENTPROOF_IMAGE_DIGEST:?set AGENTPROOF_IMAGE_DIGEST}
+  LOG_LEVEL: INFO
+  MAX_RUN_CASES: "50"
+  MAX_RUN_CONCURRENCY: "5"
+  DEFAULT_CASE_TIMEOUT_MS: "20000"
+  MAX_API_REQUEST_BYTES: "67108864"
+  MAX_RESPONSE_BYTES: "2097152"
+  MAX_JSONL_BYTES: "52428800"
+  RUN_BUDGET_UNITS: "200000"
+  CONTENT_RETENTION_DAYS: "30"
+  SHARE_LINK_TTL_HOURS: "168"
+
+x-public-api-environment: &public-api-environment
+  <<: *public-common-environment
+  APP_ROLE: api
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?set PUBLIC_BASE_URL}
+  SHARE_SIGNING_KEY: ${SHARE_SIGNING_KEY:?set SHARE_SIGNING_KEY}
+  ALLOW_HTTP_TARGETS: "false"
+  ALLOWED_HTTP_TARGET_HOSTS: ""
+  ALLOWED_PRIVATE_TARGET_HOSTS: ""
+  ALLOWED_TARGET_HOSTS: demo-agent
+  ALLOWED_TARGET_PORTS: "443"
+
+x-public-control-environment: &public-control-environment
+  <<: *public-common-environment
+  APP_ROLE: worker-control
+  CASEGEN_PROVIDER: template
+  CASEGEN_MODEL: bundled-template-v1
+  JUDGE_PROVIDER: template
+  JUDGE_MODEL: bundled-template-v1
+
+x-public-runner-environment: &public-runner-environment
+  <<: *public-common-environment
+  APP_ROLE: worker-runner
+  ALLOW_HTTP_TARGETS: "false"
+  ALLOWED_HTTP_TARGET_HOSTS: ""
+  ALLOWED_PRIVATE_TARGET_HOSTS: ""
+  ALLOWED_TARGET_HOSTS: demo-agent
+  ALLOWED_TARGET_PORTS: "443"
+  AGENTPROOF_DEMO_HTTP_TARGET_URL: http://demo-http-target:8081/invoke
+
+x-public-migrate-environment: &public-migrate-environment
+  <<: *public-common-environment
+  APP_ROLE: migrate
+
+x-public-scheduler-environment: &public-scheduler-environment
+  <<: *public-common-environment
+  APP_ROLE: scheduler
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+
+  migrate:
+    env_file: !reset []
+    environment: !override
+      <<: *public-migrate-environment
+
+  api:
+    env_file: !reset []
+    environment: !override
+      <<: *public-api-environment
+
+  worker-control:
+    env_file: !reset []
+    environment: !override
+      <<: *public-control-environment
+    networks: !override
+      - data
+
+  worker-runner:
+    env_file: !reset []
+    environment: !override
+      <<: *public-runner-environment
+    # The public synthetic demo has no external Target dependency. Keep the
+    # runner on internal networks only; a future external Target deployment
+    # must add an audited egress proxy/network policy in a separate overlay.
+    networks: !override
+      - data
+      - demo-target
+
+  scheduler:
+    env_file: !reset []
+    environment: !override
+      <<: *public-scheduler-environment
+
+  gateway:
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?set PUBLIC_HOST}
+      DEMO_BASIC_AUTH_USER: ${DEMO_BASIC_AUTH_USER:?set DEMO_BASIC_AUTH_USER}
+      DEMO_BASIC_AUTH_HASH: ${DEMO_BASIC_AUTH_HASH:?set DEMO_BASIC_AUTH_HASH}
+    ports: !override
+      - "80:80"
+      - "443:443"
+    volumes: !override
+      - ./ops/caddy/Caddyfile.public:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  caddy-data:
+  caddy-config:

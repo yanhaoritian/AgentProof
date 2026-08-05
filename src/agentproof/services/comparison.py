@@ -37,6 +37,7 @@ class EvaluationOutcome(StrEnum):
 class ComparabilityIssueCode(StrEnum):
     CONTRACT_HASH_MISMATCH = "CONTRACT_HASH_MISMATCH"
     FIXTURE_HASH_MISMATCH = "FIXTURE_HASH_MISMATCH"
+    HARNESS_HASH_MISMATCH = "HARNESS_HASH_MISMATCH"
     NO_SHARED_STABLE_KEYS = "NO_SHARED_STABLE_KEYS"
 
 
@@ -51,6 +52,7 @@ class ComparisonCase(_FrozenModel):
 class ComparisonSnapshot(_FrozenModel):
     contract_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     fixture_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    harness_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     cases: tuple[ComparisonCase, ...] = Field(default=(), max_length=50)
 
     @model_validator(mode="after")
@@ -214,6 +216,14 @@ def compare_snapshots(
                 code=ComparabilityIssueCode.FIXTURE_HASH_MISMATCH,
                 baseline_value=baseline.fixture_hash,
                 candidate_value=candidate.fixture_hash,
+            )
+        )
+    if baseline.harness_hash != candidate.harness_hash:
+        issues.append(
+            ComparabilityIssue(
+                code=ComparabilityIssueCode.HARNESS_HASH_MISMATCH,
+                baseline_value=baseline.harness_hash,
+                candidate_value=candidate.harness_hash,
             )
         )
 

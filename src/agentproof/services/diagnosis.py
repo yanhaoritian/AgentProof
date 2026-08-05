@@ -349,6 +349,7 @@ _SIGNAL_REASON_CODES: dict[str, DiagnosisReasonCode] = {
     "BUDGET_LIMIT_EXCEEDED": DiagnosisReasonCode.BUDGET_EXCEEDED,
     # Missing or unreliable trace evidence.
     "CITATION_TRACE_EVIDENCE_MISSING": DiagnosisReasonCode.TRACE_GAP,
+    "NUMERIC_GROUNDING_SOURCE_MISSING": DiagnosisReasonCode.TRACE_GAP,
     "TOOL_TRACE_INCOMPLETE": DiagnosisReasonCode.TRACE_GAP,
     "STATE_EVIDENCE_MISSING": DiagnosisReasonCode.TRACE_GAP,
     "TRACE_MISSING": DiagnosisReasonCode.TRACE_GAP,

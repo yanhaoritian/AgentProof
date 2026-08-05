@@ -1,14 +1,26 @@
 from __future__ import annotations
 
+import asyncio
+import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
+from agentproof.adapters.judges import build_judge_runtime
+from agentproof.api.schemas.evaluations import HumanReviewCreate
 from agentproof.application.approve_golden_set import approve_golden_set
+from agentproof.application.day4_processors import process_one_evaluation_job
+from agentproof.application.day5_processors import process_one_day5_job
+from agentproof.application.human_review_workflow import create_human_review
+from agentproof.application.runner_processor import process_one_runner_job
+from agentproof.config import Settings, get_settings
 from agentproof.domain.enums import CaseExecutionState, CaseOutcome
 from agentproof.domain.enums import TestCaseReviewState as ReviewState
 from agentproof.domain.state_machines import (
@@ -20,8 +32,10 @@ from agentproof.infrastructure.db.models import (
     AuditLog,
     CaseExecution,
     CheckerResult,
+    EvaluationRun,
     GoldenSetVersion,
     HumanReview,
+    Job,
     JudgeResult,
     RunEvent,
     TestCase as CaseModel,
@@ -179,6 +193,141 @@ def _terminal_failed_evaluation(client: TestClient) -> tuple[uuid.UUID, uuid.UUI
         str(trace_event_id),
         str(evaluator_claimed_but_missing_event_id),
     )
+
+
+def _prepare_aggregate_ready_run(
+    client: TestClient,
+    *,
+    artifact_root: Path,
+    idempotency_key: str,
+) -> tuple[uuid.UUID, uuid.UUID, str, Settings]:
+    seeded = _approved_seed()
+    response = client.post(
+        f"/v1/projects/{seeded.project_id}/runs",
+        headers={"Idempotency-Key": idempotency_key},
+        json={
+            "golden_set_version_id": seeded.golden_set_version_id,
+            "target_version_id": seeded.target_version_id,
+            "mode": "DEMO",
+            "limits": {
+                "max_cases": 1,
+                "max_concurrency": 1,
+                "case_timeout_ms": 20_000,
+                "budget_units": 20_000,
+            },
+        },
+    )
+    assert response.status_code == 202, response.text
+    run_id = uuid.UUID(response.json()["id"])
+    execution_id = uuid.UUID(response.json()["case_execution_ids"][0])
+    settings = Settings(
+        database_url=os.environ["DATABASE_URL"],
+        artifact_root=artifact_root,
+    )
+    runtime = build_judge_runtime(get_settings())
+
+    async def prepare() -> None:
+        for index in range(20):
+            if not await process_one_runner_job(
+                owner=f"review-freeze-runner-{idempotency_key}-{index}",
+                settings=settings,
+            ):
+                break
+        else:
+            raise AssertionError("runner did not drain before the review freeze test")
+
+        for index in range(30):
+            if not await process_one_evaluation_job(
+                owner=f"review-freeze-evaluator-{idempotency_key}-{index}",
+                judge_runtime=runtime,
+            ):
+                break
+        else:
+            raise AssertionError("evaluation did not drain before the review freeze test")
+
+        for index in range(20):
+            with SessionLocal() as session:
+                aggregate_job = session.scalar(
+                    select(Job).where(
+                        Job.run_id == run_id,
+                        Job.kind == "aggregate_run",
+                        Job.state == "READY",
+                    )
+                )
+            if aggregate_job is not None:
+                return
+            assert await process_one_day5_job(
+                owner=f"review-freeze-day5-{idempotency_key}-{index}",
+                settings=settings,
+            )
+        raise AssertionError("aggregate_run Job was not scheduled")
+
+    asyncio.run(prepare())
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        execution = session.get(CaseExecution, execution_id)
+        assert run is not None and run.state == "REPORTING"
+        assert "day5_aggregation" not in dict(run.summary)
+        assert execution is not None and execution.processing_state == "TERMINAL"
+        assert execution.outcome in {"PASS", "FAIL"}
+        outcome = execution.outcome
+    return run_id, execution_id, outcome, settings
+
+
+def _review_write_counts(run_id: uuid.UUID, execution_id: uuid.UUID) -> dict[str, int]:
+    route_key = f"POST /v1/case-executions/{execution_id}/reviews"
+    with SessionLocal() as session:
+        return {
+            "reviews": int(
+                session.scalar(
+                    select(func.count(HumanReview.id)).where(
+                        HumanReview.case_execution_id == execution_id
+                    )
+                )
+                or 0
+            ),
+            "audits": int(
+                session.scalar(
+                    select(func.count(AuditLog.id)).where(
+                        AuditLog.action == "human_review.created"
+                    )
+                )
+                or 0
+            ),
+            "events": int(
+                session.scalar(
+                    select(func.count(RunEvent.id)).where(
+                        RunEvent.run_id == run_id,
+                        RunEvent.event_type == "human_review.created",
+                    )
+                )
+                or 0
+            ),
+            "idempotency_keys": int(
+                session.scalar(
+                    select(func.count(ApiIdempotencyKey.id)).where(
+                        ApiIdempotencyKey.route_key == route_key
+                    )
+                )
+                or 0
+            ),
+        }
+
+
+def _finish_report(run_id: uuid.UUID, settings: Settings, *, owner: str) -> None:
+    async def finish() -> None:
+        for index in range(5):
+            with SessionLocal() as session:
+                run = session.get(EvaluationRun, run_id)
+                if run is not None and run.state == "COMPLETED":
+                    return
+            assert await process_one_day5_job(
+                owner=f"{owner}-{index}",
+                settings=settings,
+            )
+        raise AssertionError("render_report did not complete the Run")
+
+    asyncio.run(finish())
 
 
 def test_human_reviews_are_idempotent_evidence_bound_and_never_replace_outcome(
@@ -387,3 +536,215 @@ def test_human_reviews_are_idempotent_evidence_bound_and_never_replace_outcome(
         assert review is not None and review.decision == "AGREE"
         assert review.original_verdict == "FAIL"
         assert execution is not None and execution.outcome == "FAIL"
+
+
+def test_review_committed_first_is_frozen_into_aggregation_and_only_replays_afterward(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agentproof.application.day5_processors as day5_module
+
+    run_id, execution_id, outcome, settings = _prepare_aggregate_ready_run(
+        client,
+        artifact_root=tmp_path,
+        idempotency_key="review-first-run",
+    )
+    decision = "OVERRIDE_FAIL" if outcome == "PASS" else "OVERRIDE_PASS"
+    command = HumanReviewCreate(
+        decision=decision,
+        reason="Commit this review before aggregate_run freezes its input facts.",
+    )
+    route = f"/v1/case-executions/{execution_id}/reviews"
+    headers = {
+        "X-Actor-Id": "review-first-operator",
+        "Idempotency-Key": "review-first-write",
+    }
+    aggregate_attempted = Event()
+    aggregate_completed = Event()
+    original_owned_job = day5_module._owned_job
+
+    def observed_owned_job(session, *, job_id, owner):
+        job = original_owned_job(session, job_id=job_id, owner=owner)
+        if job.kind == "aggregate_run":
+            aggregate_attempted.set()
+        return job
+
+    monkeypatch.setattr(day5_module, "_owned_job", observed_owned_job)
+
+    review_session = SessionLocal()
+    review_transaction = review_session.begin()
+    try:
+        created = create_human_review(
+            review_session,
+            execution_id=execution_id,
+            command=command,
+            idempotency_key=headers["Idempotency-Key"],
+            operator_id=headers["X-Actor-Id"],
+            request_id="review-first-request",
+        )
+
+        def aggregate() -> bool:
+            try:
+                return asyncio.run(
+                    process_one_day5_job(
+                        owner="review-first-aggregate-worker",
+                        settings=settings,
+                    )
+                )
+            finally:
+                aggregate_completed.set()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            aggregate_future = executor.submit(aggregate)
+            assert aggregate_attempted.wait(timeout=10)
+            assert not aggregate_completed.wait(timeout=0.2)
+            review_transaction.commit()
+            assert aggregate_future.result(timeout=20) is True
+    finally:
+        if review_transaction.is_active:
+            review_transaction.rollback()
+        review_session.close()
+
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        assert run is not None and run.state == "REPORTING"
+        aggregation = dict(run.summary)["day5_aggregation"]
+        counts = aggregation["counts"]
+        if outcome == "PASS":
+            assert counts["automatic_pass_cases"] == 1
+            assert counts["effective_failed_cases"] == 1
+            assert counts["effective_passed_cases"] == 0
+        else:
+            assert counts["automatic_fail_cases"] == 1
+            assert counts["effective_passed_cases"] == 1
+            assert counts["effective_failed_cases"] == 0
+
+    body = command.model_dump(mode="json", exclude_none=True)
+    replay = client.post(route, headers=headers, json=body)
+    assert replay.status_code == 201, replay.text
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json()["id"] == created.response["id"]
+    assert replay.json()["decision"] == created.response["decision"]
+    assert replay.json()["review_round"] == created.response["review_round"]
+
+    before_rejections = _review_write_counts(run_id, execution_id)
+    assert before_rejections == {
+        "reviews": 1,
+        "audits": 1,
+        "events": 1,
+        "idempotency_keys": 1,
+    }
+    frozen = client.post(
+        route,
+        headers={**headers, "Idempotency-Key": "review-after-aggregation"},
+        json=body,
+    )
+    assert frozen.status_code == 409, frozen.text
+    assert frozen.json()["detail"] == (
+        "human reviews are frozen after day5 aggregation"
+    )
+    changed_old_key = client.post(
+        route,
+        headers=headers,
+        json={**body, "decision": "AGREE"},
+    )
+    assert changed_old_key.status_code == 409, changed_old_key.text
+    assert "different body" in changed_old_key.json()["detail"]
+    assert _review_write_counts(run_id, execution_id) == before_rejections
+
+    _finish_report(run_id, settings, owner="review-first-render")
+    completed = client.post(
+        route,
+        headers={**headers, "Idempotency-Key": "review-after-completion"},
+        json=body,
+    )
+    assert completed.status_code == 409, completed.text
+    assert completed.json()["detail"] == (
+        "human reviews are frozen after day5 aggregation"
+    )
+    assert _review_write_counts(run_id, execution_id) == before_rejections
+
+
+def test_aggregation_committed_first_rejects_waiting_review_without_side_effects(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agentproof.api.routes.evaluations as evaluation_routes
+    import agentproof.application.day5_processors as day5_module
+
+    run_id, execution_id, outcome, settings = _prepare_aggregate_ready_run(
+        client,
+        artifact_root=tmp_path,
+        idempotency_key="aggregation-first-run",
+    )
+    route = f"/v1/case-executions/{execution_id}/reviews"
+    body = {
+        "decision": "OVERRIDE_FAIL" if outcome == "PASS" else "OVERRIDE_PASS",
+        "reason": "This review starts only after aggregation owns the Run lock.",
+    }
+    headers = {
+        "X-Actor-Id": "aggregation-first-operator",
+        "Idempotency-Key": "aggregation-first-review",
+    }
+    aggregation_has_run_lock = Event()
+    release_aggregation = Event()
+    review_entered = Event()
+    review_completed = Event()
+    original_gate_case_facts = day5_module._gate_case_facts
+    original_create_review = evaluation_routes.create_human_review
+
+    def paused_gate_case_facts(session, run):
+        aggregation_has_run_lock.set()
+        assert release_aggregation.wait(timeout=10)
+        return original_gate_case_facts(session, run)
+
+    def observed_create_review(*args, **kwargs):
+        review_entered.set()
+        try:
+            return original_create_review(*args, **kwargs)
+        finally:
+            review_completed.set()
+
+    monkeypatch.setattr(day5_module, "_gate_case_facts", paused_gate_case_facts)
+    monkeypatch.setattr(
+        evaluation_routes,
+        "create_human_review",
+        observed_create_review,
+    )
+
+    def aggregate() -> bool:
+        return asyncio.run(
+            process_one_day5_job(
+                owner="aggregation-first-worker",
+                settings=settings,
+            )
+        )
+
+    def post_review():
+        return client.post(route, headers=headers, json=body)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        aggregate_future = executor.submit(aggregate)
+        assert aggregation_has_run_lock.wait(timeout=10)
+        review_future = executor.submit(post_review)
+        try:
+            assert review_entered.wait(timeout=10)
+            assert not review_completed.wait(timeout=0.2)
+        finally:
+            release_aggregation.set()
+        assert aggregate_future.result(timeout=20) is True
+        rejected = review_future.result(timeout=20)
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"] == (
+        "human reviews are frozen after day5 aggregation"
+    )
+    no_writes = {
+        "reviews": 0,
+        "audits": 0,
+        "events": 0,
+        "idempotency_keys": 0,
+    }
+    assert _review_write_counts(run_id, execution_id) == no_writes

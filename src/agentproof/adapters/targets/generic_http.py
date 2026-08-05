@@ -531,16 +531,17 @@ def _normalize_models(raw: Any, model: type[BaseModel], field: str) -> list[Any]
 
 def _normalize_usage(raw: Any, *, openai_style: bool) -> Usage:
     if raw is _MISSING or raw is None:
-        return Usage(input_tokens=0, output_tokens=0)
+        return Usage()
     if not isinstance(raw, Mapping):
         raise GenericHttpAdapterError("invalid_usage", "Mapped usage field must be an object")
     payload = dict(raw)
     if openai_style:
         payload = {
-            "input_tokens": payload.get("prompt_tokens", payload.get("input_tokens", 0)),
+            "input_tokens": payload.get("prompt_tokens", payload.get("input_tokens")),
             "output_tokens": payload.get(
-                "completion_tokens", payload.get("output_tokens", 0)
+                "completion_tokens", payload.get("output_tokens")
             ),
+            "cost_units": payload.get("cost_units"),
         }
     try:
         return Usage.model_validate(payload)
@@ -655,7 +656,7 @@ class GenericHttpAdapter:
             return HealthResult(
                 healthy=False,
                 adapter_type="generic_http",
-                latency_ms=0,
+                latency_ms=None,
                 evidence_level=EvidenceLevel.E0,
                 capabilities=[],
                 missing_evidence=["connectivity", "response_contract", "trace"],
@@ -665,7 +666,7 @@ class GenericHttpAdapter:
         return HealthResult(
             healthy=True,
             adapter_type="generic_http",
-            latency_ms=0,
+            latency_ms=None,
             evidence_level=EvidenceLevel.E0,
             capabilities=["url_policy", "declarative_mapping"],
             missing_evidence=["connectivity", "response_contract", "trace"],

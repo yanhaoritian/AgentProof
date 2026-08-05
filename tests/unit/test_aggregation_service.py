@@ -7,6 +7,7 @@ from agentproof.domain.enums import GateDecision, GateReasonCode
 from agentproof.domain.gate_policy import GatePolicy
 from agentproof.services.aggregation import (
     GateAggregationInput,
+    GateAggregationResult,
     GateCaseFact,
     aggregate_gate,
 )
@@ -52,7 +53,13 @@ def test_critical_failure_cannot_be_offset_by_a_passing_average() -> None:
     assert result.rates.overall_pass_rate.model_dump() == {
         "numerator": 9,
         "denominator": 10,
+        "status": "MEASURED",
         "value": 0.9,
+        "wilson_95": {
+            "confidence_level": 0.95,
+            "lower": pytest.approx(0.5958499732047615),
+            "upper": pytest.approx(0.982123786904927),
+        },
     }
     assert result.counts.effective_critical_failed_cases == 1
     assert result.gate_facts.confirmed_critical_failures == 1
@@ -206,3 +213,32 @@ def test_human_review_can_resolve_judge_inconclusive_without_rewriting_raw_count
     assert result.counts.effective_passed_cases == 1
     assert result.gate_facts.inconclusive_cases == 0
     assert result.gate_result.decision is GateDecision.GO
+
+
+def test_zero_denominator_rate_is_not_measured_instead_of_zero_percent() -> None:
+    result = _aggregate(())
+
+    assert result.aggregation_version == "0.2"
+    assert result.rates.overall_pass_rate.model_dump() == {
+        "numerator": 0,
+        "denominator": 0,
+        "status": "NOT_MEASURED",
+        "value": None,
+        "wilson_95": None,
+    }
+    assert result.rates.critical_case_pass_rate.status == "NOT_MEASURED"
+
+
+def test_persisted_aggregation_rejects_cross_field_tampering() -> None:
+    result = _aggregate((_case("measured_case", "PASS", "CRITICAL"),))
+    tampered = result.model_dump(mode="json")
+    tampered["rates"]["overall_pass_rate"] = {
+        "numerator": 0,
+        "denominator": 0,
+        "status": "NOT_MEASURED",
+        "value": None,
+        "wilson_95": None,
+    }
+
+    with pytest.raises(ValidationError, match="rates must match"):
+        GateAggregationResult.model_validate(tampered)

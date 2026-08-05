@@ -263,7 +263,8 @@ async def test_custom_mapping_supports_restricted_jsonpath_and_get() -> None:
     result = await adapter.invoke(canonical_case(), invocation_context())
 
     assert result.final_text == "mapped"
-    assert result.usage.total_tokens == 0
+    assert result.usage.total_tokens is None
+    assert result.usage.model_dump(mode="json", exclude_none=True) == {}
 
 
 @pytest.mark.asyncio
@@ -475,6 +476,7 @@ async def test_healthcheck_only_validates_policy_and_discloses_missing_evidence(
 
     assert result.healthy is True
     assert result.evidence_level.value == "E0"
+    assert result.latency_ms is None
     assert "connectivity" in result.missing_evidence
 
 

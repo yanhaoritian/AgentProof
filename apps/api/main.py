@@ -12,6 +12,7 @@ from agentproof.api.routes import (
     health,
     evaluations,
     jobs,
+    ops,
     projects,
     reports,
     runs,
@@ -50,6 +51,7 @@ def create_app() -> FastAPI:
     application.include_router(specs.router)
     application.include_router(golden_sets.router)
     application.include_router(jobs.router)
+    application.include_router(ops.router)
     application.include_router(targets.router)
     application.include_router(runs.router)
     application.include_router(ui.router)

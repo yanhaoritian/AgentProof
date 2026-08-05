@@ -111,6 +111,29 @@ def test_demo_seed_is_idempotent_review_required_and_secret_free() -> None:
         assert "url" not in target.config
         assert "key" not in target.config
         assert session.scalar(select(func.count(AuditLog.id))) >= 20
+        spec_state_audits = list(
+            session.scalars(
+                select(AuditLog)
+                .where(AuditLog.action == "spec_version.state_changed")
+                .order_by(AuditLog.created_at, AuditLog.id)
+            )
+        )
+        assert len(spec_state_audits) == 3
+        assert {audit.after_state for audit in spec_state_audits} == {
+            "NORMALIZING",
+            "REVIEW_REQUIRED",
+            "CONFIRMED",
+        }
+        assert all(audit.actor_type == "SYSTEM" for audit in spec_state_audits)
+        assert all(
+            audit.details["provenance"]
+            == {
+                "source_type": "BUILTIN_SYNTHETIC",
+                "fixture_schema_version": "agentproof.supportdesk.seed.v1",
+                "human_attested": False,
+            }
+            for audit in spec_state_audits
+        )
 
 
 def test_unapproved_golden_set_cannot_create_run(client: TestClient) -> None:

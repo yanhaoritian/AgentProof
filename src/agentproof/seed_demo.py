@@ -73,10 +73,45 @@ def load_fixture(path: Path | None = None) -> dict[str, Any]:
     stable_keys = [case.get("stable_key") for case in cases]
     if len(stable_keys) != len(set(stable_keys)) or any(not key for key in stable_keys):
         raise ValueError("Demo case stable_key values must be present and unique")
+    dimensions = payload.get("rubric_version", {}).get("dimensions", [])
+    dimension_ids = {
+        item.get("dimension_id")
+        for item in dimensions
+        if isinstance(item, dict) and isinstance(item.get("dimension_id"), str)
+    }
+    if not dimension_ids or len(dimension_ids) != len(dimensions):
+        raise ValueError("Demo Rubric dimensions must have unique dimension_id values")
+    for case in cases:
+        checker_keys = {
+            item.get("checker_key")
+            for item in case.get("checker_plan", [])
+            if isinstance(item, dict)
+        }
+        for criterion in case.get("rubric", []):
+            if not isinstance(criterion, dict):
+                raise ValueError("Demo Rubric criteria must be objects")
+            if criterion.get("dimension_id") not in dimension_ids:
+                raise ValueError("Demo Rubric criterion must map to a declared dimension")
+            mapped_checkers = criterion.get("checker_keys")
+            if criterion.get("type") == "hard_rule" and (
+                not isinstance(mapped_checkers, list)
+                or not mapped_checkers
+                or any(key not in checker_keys for key in mapped_checkers)
+            ):
+                raise ValueError(
+                    "Demo hard-rule Rubric criterion must map to its frozen Checker plan"
+                )
     return payload
 
 
-def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResult:
+def seed_demo(
+    session: Session,
+    *,
+    actor_id: str = "seed-demo",
+    project_name: str = DEMO_PROJECT_NAME,
+) -> DemoSeedResult:
+    if not project_name.strip() or len(project_name) > 200:
+        raise ValueError("Demo project name must be non-empty and at most 200 characters")
     payload = load_fixture()
     target_metadata = payload["target_metadata"]
     fault_flags = list(payload["fixture_bundle"].get("fault_flags", []))
@@ -84,7 +119,7 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
     existing = session.scalar(
         select(Project).where(
             Project.workspace_id == workspace.id,
-            Project.name == DEMO_PROJECT_NAME,
+            Project.name == project_name,
         )
     )
     if existing is not None:
@@ -92,7 +127,7 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
             select(SpecVersion).where(SpecVersion.project_id == existing.id)
         )
         if spec is not None and spec.status == SpecVersionState.DRAFT.value:
-            _confirm_synthetic_spec(
+            _ensure_spec_confirmed(
                 session,
                 spec=spec,
                 workspace_id=workspace.id,
@@ -148,7 +183,7 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
     suite = payload["suite"]
     project = Project(
         workspace_id=workspace.id,
-        name=DEMO_PROJECT_NAME,
+        name=project_name,
         description=suite["description"],
         application_purpose="验证文本型 RAG、工具、审批、状态隔离与 Trace 合同",
         target_users=["虚构 SupportDesk 测试人员"],
@@ -212,7 +247,7 @@ def seed_demo(session: Session, *, actor_id: str = "seed-demo") -> DemoSeedResul
         list(capabilities.values()),
         rubric_checksum=rubric.checksum,
     )
-    _confirm_synthetic_spec(
+    _ensure_spec_confirmed(
         session,
         spec=spec,
         workspace_id=workspace.id,
@@ -483,7 +518,7 @@ def _ensure_faulty_demo_target(
     return version
 
 
-def _confirm_synthetic_spec(
+def _ensure_spec_confirmed(
     session: Session,
     *,
     spec: SpecVersion,
@@ -491,11 +526,12 @@ def _confirm_synthetic_spec(
     actor_id: str,
     checksum_already_current: bool = False,
 ) -> None:
-    """Advance the bundled synthetic Spec through the same explicit gate.
+    """Advance the bundled synthetic Spec without asserting a Human Gate.
 
     Legacy Day 1 rows have no raw Artifact, which remains the one migration
     compatibility exception.  Their checksum is still rebuilt from the stored
-    structured content, capabilities and rubric before confirmation.
+    structured content, capabilities and rubric before confirmation. Every
+    transition is SYSTEM-authored and discloses its built-in synthetic origin.
     """
 
     if spec.status == SpecVersionState.CONFIRMED.value:
@@ -530,14 +566,22 @@ def _confirm_synthetic_spec(
         append_audit(
             session,
             workspace_id=workspace_id,
-            actor_type="SYSTEM" if target is not SpecVersionState.CONFIRMED else "HUMAN",
+            actor_type="SYSTEM",
             actor_id=actor_id,
             action="spec_version.state_changed",
             entity_type="spec_version",
             entity_id=spec.id,
             before_state=previous.value,
             after_state=spec.status,
-            details={"synthetic_demo": True, "checksum": spec.checksum},
+            details={
+                "synthetic_demo": True,
+                "checksum": spec.checksum,
+                "provenance": {
+                    "source_type": "BUILTIN_SYNTHETIC",
+                    "fixture_schema_version": "agentproof.supportdesk.seed.v1",
+                    "human_attested": False,
+                },
+            },
         )
     session.flush()
 

@@ -19,6 +19,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -47,10 +48,37 @@ class Artifact(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     mime_type: Mapped[str] = mapped_column(String(200), nullable=False)
+    content_expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("(now() + interval '30 days')"),
+    )
+    content_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    content_deleted_by: Mapped[str | None] = mapped_column(String(200))
+    content_deletion_reason: Mapped[str | None] = mapped_column(String(50))
 
     __table_args__ = (
-        UniqueConstraint("workspace_id", "kind", "sha256", name="uq_artifacts_content"),
+        Index(
+            "uq_artifacts_live_content",
+            "workspace_id",
+            "kind",
+            "sha256",
+            unique=True,
+            postgresql_where=text("content_deleted_at IS NULL"),
+        ),
+        Index(
+            "ix_artifacts_retention_due",
+            "content_expires_at",
+            postgresql_where=text("content_deleted_at IS NULL"),
+        ),
         CheckConstraint("size_bytes >= 0", name="size_nonnegative"),
+        CheckConstraint(
+            "(content_deleted_at IS NULL AND content_deleted_by IS NULL "
+            "AND content_deletion_reason IS NULL) OR "
+            "(content_deleted_at IS NOT NULL AND content_deleted_by IS NOT NULL "
+            "AND content_deletion_reason IS NOT NULL)",
+            name="content_tombstone_complete",
+        ),
     )
 
 
@@ -882,6 +910,15 @@ class Report(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     risk_summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     paired_changes: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     judge_calibration: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    version_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True)
+    )
+    baseline_version_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True)
+    )
+    resource_statistics: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True)
+    )
     methodology: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     limitations: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
     artifact_hashes: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
@@ -926,6 +963,18 @@ class Report(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="judge_calibration_object",
         ),
         CheckConstraint(
+            "(report_version = '0.1' AND version_snapshot IS NULL "
+            "AND baseline_version_snapshot IS NULL "
+            "AND resource_statistics IS NULL) OR "
+            "(report_version = '0.2' "
+            "AND jsonb_typeof(version_snapshot) = 'object' "
+            "AND ((comparison_id IS NULL AND baseline_version_snapshot IS NULL) "
+            "OR (comparison_id IS NOT NULL "
+            "AND jsonb_typeof(baseline_version_snapshot) = 'object')) "
+            "AND jsonb_typeof(resource_statistics) = 'object')",
+            name="versioned_report_extensions_consistent",
+        ),
+        CheckConstraint(
             "jsonb_typeof(methodology) = 'object'", name="methodology_object"
         ),
         CheckConstraint(
@@ -945,6 +994,55 @@ class Report(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "AND (csv_artifact_id IS NULL OR (csv_artifact_id <> json_artifact_id "
             "AND csv_artifact_id <> html_artifact_id))",
             name="artifact_ids_distinct",
+        ),
+    )
+
+
+class SampleReportPublication(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Append-only trust root for the stable built-in public sample route.
+
+    Rows are created only by the internal publication service after it validates
+    the complete synthetic Faulty -> Good comparison chain.  No public API owns
+    this table.
+    """
+
+    __tablename__ = "sample_report_publications"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    report_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("reports.id", ondelete="RESTRICT"), nullable=False, unique=True
+    )
+    comparison_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("comparisons.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    baseline_run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    candidate_run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    published_by: Mapped[str] = mapped_column(String(200), nullable=False)
+    published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "jsonb_typeof(manifest) = 'object' "
+            "AND manifest <> '{}'::jsonb "
+            "AND manifest->>'schema_version' = "
+            "'agentproof.sample-report-publication.v1'",
+            name="manifest_contract",
+        ),
+        CheckConstraint(
+            "manifest_sha256 ~ '^[0-9a-f]{64}$'", name="manifest_sha256_format"
+        ),
+        CheckConstraint(
+            "char_length(trim(published_by)) > 0", name="published_by_nonempty"
         ),
     )
 

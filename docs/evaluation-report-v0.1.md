@@ -14,6 +14,7 @@ used.
 | Independent double labels | `NOT_MEASURED` | No genuine 10-case second-label set has been supplied. |
 | Critical Judge misses | `NOT_MEASURED` | Requires the same genuine calibration set. |
 | Defect recall | `NOT_MEASURED` | Evaluator self-test results are tracked separately and are not inferred from calibration fixtures. |
+| Required trace telemetry completeness | `NOT_MEASURED` / threshold not met | The deterministic Demo does not invent provider latency or token usage; no release evidence may claim the required 100% completeness until those fields are genuinely measured. |
 
 The system therefore must not claim a Judge reliability percentage or authorize an
 automatic GO from unmeasured calibration.

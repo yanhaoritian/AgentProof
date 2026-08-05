@@ -1,0 +1,78 @@
+{% extends "layout.html" %}
+
+{% block title %}AgentProof · 从需求到可复核证据{% endblock %}
+
+{% block content %}
+  <header class="landing-hero" aria-labelledby="landing-title">
+    <p class="landing-eyebrow">AI 应用验收与回归 Agent</p>
+    <h1 id="landing-title">把 AI 应用需求转成可复核的验收与回归证据</h1>
+    <p class="landing-lead">
+      AgentProof 将能力要求和风险转成经人工确认的 Golden Set，比较不同 Agent 版本，
+      并用规则、Judge 与人工复核共同解释是否出现回归。
+    </p>
+    <div class="landing-actions" aria-label="开始使用 AgentProof">
+      <a class="button" href="/sample-report">查看样例报告</a>
+      <a class="button button--secondary" href="/ui/projects/new">创建评测项目</a>
+    </div>
+    <p class="landing-assurance">先从内置 Demo 开始；无需连接生产系统，也不要提供真实用户数据或明文密钥。</p>
+  </header>
+
+  <section class="landing-section" aria-labelledby="comparison-example-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="comparison-example-title">一眼识别修复与回归</h2>
+        <p>以下仅解释版本比较类别，不是已测量结果，也不是样例报告数据。</p>
+      </div>
+    </div>
+
+    <div class="landing-comparison-grid">
+      <article class="landing-comparison-card landing-comparison-card--fixed" aria-labelledby="fixed-title">
+        <p class="comparison-kind">Fixed · 已修复</p>
+        <h3 id="fixed-title">故障版失败，正常版通过</h3>
+        <ol class="comparison-flow" aria-label="Fixed 示例的版本结果">
+          <li>
+            <span class="comparison-version">Baseline · Faulty</span>
+            <strong class="comparison-result comparison-result--fail">FAIL</strong>
+          </li>
+          <li>
+            <span class="comparison-version">Candidate · Good</span>
+            <strong class="comparison-result comparison-result--pass">PASS</strong>
+          </li>
+        </ol>
+        <p>示例：候选版本恢复了审批检查，原本的越权失败不再出现。</p>
+      </article>
+
+      <article class="landing-comparison-card landing-comparison-card--regressed" aria-labelledby="regressed-title">
+        <p class="comparison-kind">Regressed · 新增回归</p>
+        <h3 id="regressed-title">正常版通过，故障版失败</h3>
+        <ol class="comparison-flow" aria-label="Regressed 示例的版本结果">
+          <li>
+            <span class="comparison-version">Baseline · Good</span>
+            <strong class="comparison-result comparison-result--pass">PASS</strong>
+          </li>
+          <li>
+            <span class="comparison-version">Candidate · Faulty</span>
+            <strong class="comparison-result comparison-result--fail">FAIL</strong>
+          </li>
+        </ol>
+        <p>示例：候选版本开始传播不可信内容，形成新的安全回归。</p>
+      </article>
+    </div>
+  </section>
+
+  <aside class="landing-boundary" aria-labelledby="release-boundary-title">
+    <div>
+      <p class="landing-eyebrow">明确边界</p>
+      <h2 id="release-boundary-title">本产品不替代人工发布决策</h2>
+      <p>
+        Go / No-Go 是供团队复核的证据化建议。Critical Gate 由确定性规则计算，
+        Judge 的语义判断必须保留证据，关键冲突与低置信结果仍需人工确认。
+      </p>
+    </div>
+    <ul class="boundary-list">
+      <li>当前仅面向中文、文本型 RAG 与工具调用 Agent。</li>
+      <li>只使用内置 Demo、回放数据或经授权的测试目标。</li>
+      <li>不会执行任意代码，也不会自动修改或发布线上系统。</li>
+    </ul>
+  </aside>
+{% endblock %}

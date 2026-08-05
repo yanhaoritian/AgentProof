@@ -4,12 +4,17 @@ import signal
 import uuid
 
 from agentproof.config import get_settings
+from agentproof.application.artifact_retention import (
+    ArtifactRetentionResult,
+    purge_expired_artifacts,
+)
 from agentproof.application.day2_processors import mark_dead_control_resource
 from agentproof.application.day4_processors import mark_dead_evaluation_resource
 from agentproof.application.day5_processors import mark_dead_day5_resource
 from agentproof.application.runner_processor import mark_dead_runner_resource
 from agentproof.infrastructure.db.models import Job
 from agentproof.infrastructure.db.session import SessionLocal
+from agentproof.infrastructure.artifacts import LocalArtifactStore
 from agentproof.infrastructure.jobs.postgres_queue import (
     recover_expired_leases,
     release_due_retries,
@@ -39,6 +44,16 @@ def scheduler_tick(scheduler_id: str) -> tuple[int, int]:
     return expired, released
 
 
+def artifact_retention_tick(scheduler_id: str) -> ArtifactRetentionResult:
+    settings = get_settings()
+    with SessionLocal.begin() as session:
+        return purge_expired_artifacts(
+            session,
+            artifact_store=LocalArtifactStore(settings.artifact_root),
+            actor_id=scheduler_id,
+        )
+
+
 async def run() -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -47,6 +62,7 @@ async def run() -> None:
 
     logger = logging.getLogger("agentproof.scheduler")
     scheduler_id = f"scheduler-{uuid.uuid4()}"
+    next_retention_scan = 0.0
     logger.info("scheduler started")
     while not stop.is_set():
         try:
@@ -55,6 +71,26 @@ async def run() -> None:
                 logger.info("queue recovery tick expired=%d released=%d", expired, released)
         except Exception:
             logger.exception("queue recovery tick failed")
+        if loop.time() >= next_retention_scan:
+            try:
+                retained = await asyncio.to_thread(
+                    artifact_retention_tick,
+                    scheduler_id,
+                )
+                if retained.eligible_count or retained.failed_count:
+                    logger.info(
+                        "artifact retention tick eligible=%d tombstoned=%d "
+                        "physical_deleted=%d already_missing=%d failed=%d",
+                        retained.eligible_count,
+                        retained.tombstoned_count,
+                        retained.physical_deleted_count,
+                        retained.already_missing_count,
+                        retained.failed_count,
+                    )
+            except Exception:
+                logger.exception("artifact retention tick failed")
+            finally:
+                next_retention_scan = loop.time() + 60.0
         try:
             await asyncio.wait_for(stop.wait(), timeout=2.0)
         except TimeoutError:

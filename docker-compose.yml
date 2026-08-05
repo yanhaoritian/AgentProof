@@ -1,15 +1,27 @@
 name: agentproof
 
+x-common-app-environment: &common-app-environment
+  DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://agentproof:agentproof@postgres:5432/agentproof}
+  ARTIFACT_ROOT: ${ARTIFACT_ROOT:-/data/artifacts}
+  APP_ENV: ${APP_ENV:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  AGENTPROOF_CODE_SHA: ${AGENTPROOF_CODE_SHA:-unversioned-development}
+  AGENTPROOF_IMAGE_DIGEST: ${AGENTPROOF_IMAGE_DIGEST:-unversioned-development}
+  MAX_RUN_CASES: ${MAX_RUN_CASES:-50}
+  MAX_RUN_CONCURRENCY: ${MAX_RUN_CONCURRENCY:-5}
+  DEFAULT_CASE_TIMEOUT_MS: ${DEFAULT_CASE_TIMEOUT_MS:-20000}
+  MAX_API_REQUEST_BYTES: ${MAX_API_REQUEST_BYTES:-67108864}
+  MAX_RESPONSE_BYTES: ${MAX_RESPONSE_BYTES:-2097152}
+  MAX_JSONL_BYTES: ${MAX_JSONL_BYTES:-52428800}
+  RUN_BUDGET_UNITS: ${RUN_BUDGET_UNITS:-200000}
+  CONTENT_RETENTION_DAYS: ${CONTENT_RETENTION_DAYS:-30}
+  SHARE_LINK_TTL_HOURS: ${SHARE_LINK_TTL_HOURS:-168}
+
 x-app: &app
+  image: ${AGENTPROOF_APP_IMAGE:-agentproof-app:development}
   build:
     context: .
-  env_file:
-    - path: .env
-      required: false
-  environment:
-    DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://agentproof:agentproof@postgres:5432/agentproof}
-    ARTIFACT_ROOT: ${ARTIFACT_ROOT:-/data/artifacts}
-    APP_ENV: ${APP_ENV:-development}
+  environment: *common-app-environment
   volumes:
     - artifact-data:/data/artifacts
   restart: unless-stopped
@@ -33,6 +45,9 @@ services:
 
   migrate:
     <<: *app
+    environment:
+      <<: *common-app-environment
+      APP_ROLE: migrate
     command: ["alembic", "upgrade", "head"]
     depends_on:
       postgres:
@@ -40,8 +55,47 @@ services:
     restart: "no"
     networks: [data]
 
+  demo-http-target:
+    build:
+      context: .
+    command:
+      [
+        "uvicorn",
+        "apps.demo_http_target.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8081",
+        "--no-access-log",
+      ]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 2s
+      retries: 12
+    restart: unless-stopped
+    networks: [demo-target]
+
   api:
     <<: *app
+    environment:
+      <<: *common-app-environment
+      APP_ROLE: api
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8000}
+      SHARE_SIGNING_KEY: ${SHARE_SIGNING_KEY:-agentproof-local-demo-share-signing-key-public-not-secret-v1}
+      ALLOWED_TARGET_HOSTS: ${ALLOWED_TARGET_HOSTS:-demo-agent,paperpilot-test,demo-http-target}
+      ALLOWED_TARGET_PORTS: ${ALLOWED_TARGET_PORTS:-443,8081}
+      ALLOWED_HTTP_TARGET_HOSTS: ${ALLOWED_HTTP_TARGET_HOSTS:-demo-http-target}
+      ALLOWED_PRIVATE_TARGET_HOSTS: ${ALLOWED_PRIVATE_TARGET_HOSTS:-demo-http-target}
+      ALLOW_HTTP_TARGETS: ${ALLOW_HTTP_TARGETS:-false}
     command:
       [
         "uvicorn",
@@ -55,31 +109,55 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      demo-http-target:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=2)"]
       interval: 5s
       timeout: 3s
       retries: 12
-    networks: [control, data]
+    networks: [control, data, demo-target]
 
   worker-control:
     <<: *app
+    environment:
+      <<: *common-app-environment
+      APP_ROLE: worker-control
+      CASEGEN_PROVIDER: ${CASEGEN_PROVIDER:-template}
+      CASEGEN_MODEL: ${CASEGEN_MODEL:-gpt-5.6}
+      JUDGE_PROVIDER: ${JUDGE_PROVIDER:-template}
+      JUDGE_MODEL: ${JUDGE_MODEL:-gpt-5.6}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     command: ["python", "-m", "apps.worker.main", "--role", "control"]
     depends_on:
       migrate:
         condition: service_completed_successfully
-    networks: [data]
+    networks: [data, control-provider-egress]
 
   worker-runner:
     <<: *app
+    environment:
+      <<: *common-app-environment
+      APP_ROLE: worker-runner
+      ALLOWED_TARGET_HOSTS: ${ALLOWED_TARGET_HOSTS:-demo-agent,paperpilot-test,demo-http-target}
+      ALLOWED_TARGET_PORTS: ${ALLOWED_TARGET_PORTS:-443,8081}
+      ALLOWED_HTTP_TARGET_HOSTS: ${ALLOWED_HTTP_TARGET_HOSTS:-demo-http-target}
+      ALLOWED_PRIVATE_TARGET_HOSTS: ${ALLOWED_PRIVATE_TARGET_HOSTS:-demo-http-target}
+      ALLOW_HTTP_TARGETS: ${ALLOW_HTTP_TARGETS:-false}
+      AGENTPROOF_DEMO_HTTP_TARGET_URL: ${AGENTPROOF_DEMO_HTTP_TARGET_URL:-http://demo-http-target:8081/invoke}
     command: ["python", "-m", "apps.worker.main", "--role", "runner"]
     depends_on:
       migrate:
         condition: service_completed_successfully
-    networks: [data, runner-egress]
+      demo-http-target:
+        condition: service_healthy
+    networks: [data, runner-egress, demo-target]
 
   scheduler:
     <<: *app
+    environment:
+      <<: *common-app-environment
+      APP_ROLE: scheduler
     command: ["python", "-m", "apps.scheduler.main"]
     depends_on:
       migrate:
@@ -92,11 +170,11 @@ services:
       api:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
     restart: unless-stopped
-    networks: [control]
+    networks: [control, gateway-egress]
 
 volumes:
   postgres-data:
@@ -104,6 +182,11 @@ volumes:
 
 networks:
   control:
+    internal: true
   data:
     internal: true
   runner-egress:
+  control-provider-egress:
+  gateway-egress:
+  demo-target:
+    internal: true

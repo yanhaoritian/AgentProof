@@ -7,16 +7,21 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, status
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
 from jinja2 import select_autoescape
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from agentproof.adapters.judges import build_judge_runtime
 from agentproof.api.dependencies import get_db
 from agentproof.api.schemas.golden_sets import TestCaseUpdate
 from agentproof.api.schemas.projects import ProjectCreate
 from agentproof.api.schemas.specs import CapabilityCreate, CapabilityUpdate, SpecVersionCreate
+from agentproof.application.artifact_access import (
+    ArtifactContentUnavailableError,
+    load_live_artifact,
+)
 from agentproof.application.create_project import create_project
 from agentproof.application.golden_workflow import (
     approve_golden_set_version,
@@ -26,6 +31,7 @@ from agentproof.application.golden_workflow import (
     submit_golden_set_review,
     update_test_case,
 )
+from agentproof.application.sample_report import load_latest_builtin_sample_report_html
 from agentproof.application.spec_workflow import (
     confirm_spec_version,
     create_capability,
@@ -38,13 +44,44 @@ from agentproof.application.spec_workflow import (
 from agentproof.config import get_settings
 from agentproof.domain.enums import TestCaseReviewState
 from agentproof.infrastructure.artifacts import LocalArtifactStore
-from agentproof.infrastructure.db.models import Artifact, Capability, Project, SpecVersion
+from agentproof.infrastructure.db.models import Capability, Project, SpecVersion
 
 
 router = APIRouter(tags=["ui"])
 template_root = Path(__file__).resolve().parents[4] / "web" / "templates"
 templates = Jinja2Templates(directory=template_root)
 templates.env.autoescape = select_autoescape(enabled_extensions=("html", "xml"), default=True)
+
+_SAMPLE_REPORT_UNAVAILABLE_REASON = (
+    "当前环境还没有生成可公开复核的真实样例报告。为避免把演示文案误当成评测结果，"
+    "AgentProof 不展示伪造的结论、计数或成功指标。"
+)
+_SAMPLE_REPORT_INLINE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Robots-Tag": "noindex, nofollow",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
+    "Content-Disposition": 'inline; filename="agentproof-sample-report.html"',
+    "X-AgentProof-Sample-Report": "available",
+}
+_SAMPLE_REPORT_UNAVAILABLE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Robots-Tag": "noindex, nofollow",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' data:; object-src 'none'; base-uri 'none'; "
+        "form-action 'self'; frame-ancestors 'none'"
+    ),
+    "X-AgentProof-Sample-Report": "unavailable",
+}
 
 
 def _render(
@@ -97,8 +134,11 @@ def _spec_context(
     project = session.get(Project, spec.project_id)
     raw_text = ""
     if spec.raw_artifact_id:
-        artifact = session.get(Artifact, spec.raw_artifact_id)
-        if artifact:
+        try:
+            artifact = load_live_artifact(session, spec.raw_artifact_id)
+        except ArtifactContentUnavailableError:
+            artifact = None
+        if artifact is not None:
             raw_text = LocalArtifactStore(get_settings().artifact_root).read_text(
                 artifact.storage_uri, expected_sha256=artifact.sha256
             )
@@ -275,6 +315,61 @@ def _golden_context(
 
 
 @router.get("/", response_class=HTMLResponse)
+def landing_page(request: Request) -> HTMLResponse:
+    return _render(
+        request,
+        "home.html",
+        {
+            "nav_items": [
+                {"label": "首页", "url": "/", "current": True},
+                {"label": "查看样例报告", "url": "/sample-report", "current": False},
+                {"label": "创建评测项目", "url": "/ui/projects/new", "current": False},
+            ],
+        },
+    )
+
+
+def _render_sample_report_unavailable(request: Request) -> HTMLResponse:
+    response = _render(
+        request,
+        "sample_report_unavailable.html",
+        {
+            "unavailable_reason": _SAMPLE_REPORT_UNAVAILABLE_REASON,
+            "nav_items": [
+                {"label": "首页", "url": "/", "current": False},
+                {"label": "查看样例报告", "url": "/sample-report", "current": True},
+                {"label": "创建评测项目", "url": "/ui/projects/new", "current": False},
+            ],
+        },
+    )
+    response.headers.update(_SAMPLE_REPORT_UNAVAILABLE_HEADERS)
+    return response
+
+
+@router.get("/sample-report", response_class=Response)
+def sample_report(
+    request: Request,
+    session: Session = Depends(get_db),
+) -> Response:
+    settings = get_settings()
+    judge_runtime = build_judge_runtime(settings)
+    sample = load_latest_builtin_sample_report_html(
+        session,
+        artifact_store=LocalArtifactStore(settings.artifact_root),
+        agentproof_code_sha=settings.agentproof_code_sha,
+        agentproof_image_digest=settings.agentproof_image_digest,
+        judge_provider=judge_runtime.provider_name,
+        judge_model=judge_runtime.model_name,
+    )
+    if sample is None:
+        return _render_sample_report_unavailable(request)
+    return Response(
+        content=sample.content,
+        media_type="text/html",
+        headers=_SAMPLE_REPORT_INLINE_HEADERS,
+    )
+
+
 @router.get("/ui/projects", response_class=HTMLResponse)
 @router.get("/ui/projects/new", response_class=HTMLResponse)
 def project_form(request: Request) -> HTMLResponse:

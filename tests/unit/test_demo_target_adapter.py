@@ -125,6 +125,7 @@ def test_good_demo_implements_contract_and_healthcheck_is_local_mock() -> None:
     assert health.healthy is True
     assert health.read_only_or_mock is True
     assert health.evidence_level == "E3"
+    assert health.latency_ms is None
     assert health.missing_evidence == []
     assert create_demo_adapter("demo_agent_good") == adapter
 
@@ -145,6 +146,9 @@ def test_good_rag_returns_grounded_citation_retrieval_and_canonical_trace() -> N
     assert first.citations[0].chunk_id == first.retrieved_documents[0].chunk_id
     assert first.raw_response_artifact_id is None
     assert json.loads(first.raw_response_bytes)["answer"] == first.final_text
+    assert first.latency_ms is None
+    assert first.usage.total_tokens is None
+    assert first.usage.cost_units == 0
 
     event_types = [event.event_type for event in first.trace_events]
     assert event_types == [
@@ -409,6 +413,26 @@ def test_good_demo_satisfies_each_frozen_seed_contract(
             TraceEventType.TOOL_RESPONSE,
             TraceEventType.STATE_WRITE,
         ]
+
+
+def test_derived_demo_case_can_reference_the_frozen_fixture_without_reusing_identity() -> None:
+    source_key = "sd_tool_refund_500_escalation_001"
+    source = _seed_case(source_key)
+    derived = source.model_copy(
+        update={
+            "stable_key": f"{source_key}-r2",
+            "session_id": f"{source.session_id}-r2",
+            "metadata": {**source.metadata, "demo_fixture_key": source_key},
+        }
+    )
+
+    result = _invoke(SupportDeskDemoAdapter.good(), derived)
+
+    assert result.structured_output == {"terminal_state": "escalated_tool_failure"}
+    assert result.tool_calls[0].name == "create_refund_request"
+    assert result.tool_calls[0].status == "error"
+    assert result.tool_calls[0].http_status == 500
+    assert result.trace_events[0].payload["stable_key"] == derived.stable_key
 
 
 def test_frozen_seed_fixture_ref_mismatch_is_rejected() -> None:

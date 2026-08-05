@@ -158,6 +158,7 @@ def create_spec_version(
         session,
         workspace_id=project.workspace_id,
         stored=stored_file,
+        artifact_store=artifact_store,
         actor_id=actor_id,
         request_id=request_id,
     )

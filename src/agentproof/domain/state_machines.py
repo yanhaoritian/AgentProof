@@ -11,6 +11,7 @@ from hmac import compare_digest
 from typing import TypeVar
 
 from agentproof.domain.enums import (
+    ArtifactContentState,
     CaseExecutionState,
     CaseOutcome,
     EvaluationRunState,
@@ -146,6 +147,13 @@ _JOB_TRANSITIONS: Mapping[JobState, frozenset[JobState]] = {
     JobState.RETRY_WAIT: frozenset({JobState.READY}),
     JobState.SUCCEEDED: frozenset(),
     JobState.DEAD: frozenset(),
+}
+
+_ARTIFACT_CONTENT_TRANSITIONS: Mapping[
+    ArtifactContentState, frozenset[ArtifactContentState]
+] = {
+    ArtifactContentState.LIVE: frozenset({ArtifactContentState.DELETED}),
+    ArtifactContentState.DELETED: frozenset(),
 }
 
 _REPORT_SHARE_TRANSITIONS: Mapping[
@@ -480,6 +488,34 @@ def transition_job(
         is_current=False,
     )
     return _validated_edge("job", current, target, _JOB_TRANSITIONS)
+
+
+def transition_artifact_content(
+    current_state: ArtifactContentState | str,
+    target_state: ArtifactContentState | str,
+) -> ArtifactContentState:
+    """Validate the one-way lifecycle of immutable Artifact content."""
+
+    current = _coerce_state(
+        current_state,
+        ArtifactContentState,
+        machine="artifact_content",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        ArtifactContentState,
+        machine="artifact_content",
+        other_state=current,
+        is_current=False,
+    )
+    return _validated_edge(
+        "artifact_content",
+        current,
+        target,
+        _ARTIFACT_CONTENT_TRANSITIONS,
+    )
 
 
 def transition_report_share(

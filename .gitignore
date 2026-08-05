@@ -1,4 +1,7 @@
 .env
+.env.*
+!.env.example
+!.env.public.example
 .venv/
 __pycache__/
 *.py[cod]
@@ -11,5 +14,6 @@ dist/
 build/
 *.egg-info/
 /artifacts/
+/backups/
 playwright-report/
 test-results/

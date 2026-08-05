@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -21,6 +22,10 @@ from sqlalchemy import func, select
 
 from agentproof.api.schemas.calibration import JudgeCalibrationSnapshot
 from agentproof.application.artifacts import register_artifact
+from agentproof.application.report_access import (
+    ReportAccessError,
+    load_report_document_by_run,
+)
 from agentproof.application.judge_calibration import (
     FrozenCalibrationError,
     disabled_project_calibration_snapshot,
@@ -30,6 +35,7 @@ from agentproof.application.judge_calibration import (
 from agentproof.application.run_events import append_run_event
 from agentproof.config import Settings
 from agentproof.domain.checksums import canonical_sha256
+from agentproof.domain.demo_provenance import BundledDemoProvenance
 from agentproof.domain.enums import (
     CaseOutcome,
     EvaluationRunState,
@@ -42,6 +48,7 @@ from agentproof.domain.state_machines import transition_run
 from agentproof.infrastructure.artifacts.local import LocalArtifactStore
 from agentproof.infrastructure.audit import append_audit
 from agentproof.infrastructure.db.models import (
+    Capability,
     CaseExecution,
     CheckerResult,
     Comparison,
@@ -53,6 +60,7 @@ from agentproof.infrastructure.db.models import (
     JudgeResult,
     Project,
     Report,
+    RubricVersion,
     TargetVersion,
     TestCase,
     TraceEventRecord,
@@ -66,6 +74,7 @@ from agentproof.infrastructure.jobs.postgres_queue import (
 )
 from agentproof.services.aggregation import (
     GateAggregationInput,
+    GateAggregationResult,
     GateCaseFact,
     HumanEffectiveVerdict,
     aggregate_gate,
@@ -87,18 +96,26 @@ from agentproof.services.diagnosis import (
 )
 from agentproof.services.reporting import (
     JudgeCalibration,
+    ReportBreakdown,
+    ReportDistribution,
     ReportDocument,
     ReportMetrics,
     ReportPair,
     ReportPairedChanges,
+    ReportPopulationStatistics,
     ReportRate,
+    ReportRepresentativeFailure,
+    ReportResourceStatistics,
     ReportRiskSummary,
+    ReportRunStatistics,
     ReportScope,
+    ReportVersionSnapshot,
     report_checksum,
     report_csv_bytes,
     report_html_bytes,
     report_json_bytes,
 )
+from agentproof.services.metrics import wilson_95_interval
 
 
 logger = logging.getLogger("agentproof.worker.day5")
@@ -642,24 +659,37 @@ def _process_diagnose(*, job_id: uuid.UUID, owner: str) -> None:
 def _intersection_hashes(
     baseline: EvaluationRun,
     candidate: EvaluationRun,
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str, str, str, str]:
     baseline_snapshot = dict(baseline.frozen_snapshot)
     candidate_snapshot = dict(candidate.frozen_snapshot)
     baseline_contracts = baseline_snapshot.get("case_contract_sha256", {})
     candidate_contracts = candidate_snapshot.get("case_contract_sha256", {})
     baseline_fixtures = baseline_snapshot.get("fixture_hashes", {})
     candidate_fixtures = candidate_snapshot.get("fixture_hashes", {})
+    baseline_harness = baseline_snapshot.get("harness_comparability")
+    candidate_harness = candidate_snapshot.get("harness_comparability")
     if not all(
         isinstance(value, Mapping)
-        for value in (baseline_contracts, candidate_contracts, baseline_fixtures, candidate_fixtures)
+        for value in (
+            baseline_contracts,
+            candidate_contracts,
+            baseline_fixtures,
+            candidate_fixtures,
+            baseline_harness,
+            candidate_harness,
+        )
     ):
-        raise Day5ContractError("Run snapshots lack comparable contract/fixture mappings")
+        raise Day5ContractError(
+            "Run snapshots lack comparable contract, fixture, or harness mappings"
+        )
     shared = sorted(set(baseline_contracts) & set(candidate_contracts))
     return (
         canonical_sha256({key: baseline_contracts[key] for key in shared}),
         canonical_sha256({key: candidate_contracts[key] for key in shared}),
         canonical_sha256({key: baseline_fixtures.get(key, {}) for key in shared}),
         canonical_sha256({key: candidate_fixtures.get(key, {}) for key in shared}),
+        canonical_sha256(baseline_harness),
+        canonical_sha256(candidate_harness),
     )
 
 
@@ -733,18 +763,25 @@ def _process_compare(*, job_id: uuid.UUID, owner: str) -> None:
             )
         )
         if existing is None:
-            baseline_contract, candidate_contract, baseline_fixture, candidate_fixture = (
-                _intersection_hashes(baseline, candidate)
-            )
+            (
+                baseline_contract,
+                candidate_contract,
+                baseline_fixture,
+                candidate_fixture,
+                baseline_harness,
+                candidate_harness,
+            ) = _intersection_hashes(baseline, candidate)
             result = compare_snapshots(
                 ComparisonSnapshot(
                     contract_hash=baseline_contract,
                     fixture_hash=baseline_fixture,
+                    harness_hash=baseline_harness,
                     cases=_comparison_cases(session, baseline.id),
                 ),
                 ComparisonSnapshot(
                     contract_hash=candidate_contract,
                     fixture_hash=candidate_fixture,
+                    harness_hash=candidate_harness,
                     cases=_comparison_cases(session, candidate.id),
                 ),
             )
@@ -758,11 +795,13 @@ def _process_compare(*, job_id: uuid.UUID, owner: str) -> None:
                 baseline_frozen_hashes={
                     "contract_hash": baseline_contract,
                     "fixture_hash": baseline_fixture,
+                    "harness_hash": baseline_harness,
                     "run_snapshot_hash": canonical_sha256(baseline.frozen_snapshot),
                 },
                 candidate_frozen_hashes={
                     "contract_hash": candidate_contract,
                     "fixture_hash": candidate_fixture,
+                    "harness_hash": candidate_harness,
                     "run_snapshot_hash": canonical_sha256(candidate.frozen_snapshot),
                 },
                 comparability_reasons=[
@@ -831,20 +870,77 @@ def _enqueue_aggregate(
     )
 
 
-def _latest_reviews(session: Any, run_id: uuid.UUID) -> dict[uuid.UUID, HumanReview]:
-    rows = list(
+def _successful_aggregation_cutoff(session: Any, run_id: uuid.UUID) -> datetime:
+    """Return the immutable source cutoff represented by aggregate Job success."""
+
+    cutoffs = tuple(
         session.scalars(
-            select(HumanReview)
-            .join(CaseExecution, CaseExecution.id == HumanReview.case_execution_id)
-            .where(CaseExecution.run_id == run_id)
-            .order_by(
-                HumanReview.case_execution_id,
-                HumanReview.reviewed_at,
-                HumanReview.created_at,
-                HumanReview.id,
+            select(Job.updated_at).where(
+                Job.run_id == run_id,
+                Job.kind == AGGREGATE_JOB_KIND,
+                Job.state == JobState.SUCCEEDED.value,
             )
         )
     )
+    if len(cutoffs) != 1 or not isinstance(cutoffs[0], datetime):
+        raise Day5ContractError(
+            "render_report requires exactly one successful aggregate_run Job cutoff"
+        )
+    return cutoffs[0]
+
+
+def _case_rows(
+    session: Any,
+    run: EvaluationRun,
+    *,
+    cutoff: datetime | None = None,
+) -> tuple[tuple[CaseExecution, TestCase], ...]:
+    statement = (
+        select(CaseExecution, TestCase)
+        .join(TestCase, TestCase.id == CaseExecution.test_case_id)
+        .where(CaseExecution.run_id == run.id)
+        .order_by(TestCase.stable_key)
+    )
+    if cutoff is not None:
+        statement = statement.where(
+            CaseExecution.created_at <= cutoff,
+            TestCase.created_at <= cutoff,
+        )
+    rows = tuple(session.execute(statement))
+    if cutoff is not None and any(
+        execution.updated_at > cutoff or case.updated_at > cutoff
+        for execution, case in rows
+    ):
+        raise Day5ContractError(
+            "aggregation source CaseExecution or TestCase changed after its frozen cutoff"
+        )
+    return rows
+
+
+def _latest_reviews(
+    session: Any,
+    run_id: uuid.UUID,
+    *,
+    cutoff: datetime | None = None,
+) -> dict[uuid.UUID, HumanReview]:
+    statement = (
+        select(HumanReview)
+        .join(CaseExecution, CaseExecution.id == HumanReview.case_execution_id)
+        .where(CaseExecution.run_id == run_id)
+        .order_by(
+            HumanReview.case_execution_id,
+            HumanReview.reviewed_at,
+            HumanReview.created_at,
+            HumanReview.id,
+        )
+    )
+    if cutoff is not None:
+        statement = statement.where(HumanReview.created_at <= cutoff)
+    rows = list(session.scalars(statement))
+    if cutoff is not None and any(row.updated_at > cutoff for row in rows):
+        raise Day5ContractError(
+            "aggregation source HumanReview changed after its frozen cutoff"
+        )
     return {row.case_execution_id: row for row in rows}
 
 
@@ -867,16 +963,14 @@ def _human_effective(execution: CaseExecution, review: HumanReview | None) -> Hu
     )
 
 
-def _gate_case_facts(session: Any, run: EvaluationRun) -> tuple[GateCaseFact, ...]:
-    reviews = _latest_reviews(session, run.id)
-    rows = list(
-        session.execute(
-            select(CaseExecution, TestCase)
-            .join(TestCase, TestCase.id == CaseExecution.test_case_id)
-            .where(CaseExecution.run_id == run.id)
-            .order_by(TestCase.stable_key)
-        )
-    )
+def _gate_case_facts(
+    session: Any,
+    run: EvaluationRun,
+    *,
+    cutoff: datetime | None = None,
+) -> tuple[GateCaseFact, ...]:
+    reviews = _latest_reviews(session, run.id, cutoff=cutoff)
+    rows = _case_rows(session, run, cutoff=cutoff)
     facts: list[GateCaseFact] = []
     for execution, case in rows:
         if execution.outcome is None:
@@ -926,6 +1020,72 @@ def _frozen_judge_calibration(run: EvaluationRun) -> JudgeCalibrationSnapshot:
     if parsed.scope_type != "PROJECT" or parsed.scope_id != run.project_id:
         raise Day5ContractError("frozen Judge calibration belongs to another Project")
     return parsed
+
+
+def _comparison_at_cutoff(
+    session: Any,
+    run: EvaluationRun,
+    *,
+    cutoff: datetime,
+) -> Comparison | None:
+    rows = tuple(
+        session.scalars(
+            select(Comparison)
+            .where(
+                Comparison.candidate_run_id == run.id,
+                Comparison.created_at <= cutoff,
+            )
+            .order_by(Comparison.created_at, Comparison.id)
+        )
+    )
+    if len(rows) > 1:
+        raise Day5ContractError("Run has multiple frozen comparisons")
+    comparison = rows[0] if rows else None
+    if comparison is not None and comparison.updated_at > cutoff:
+        raise Day5ContractError(
+            "aggregation source Comparison changed after its frozen cutoff"
+        )
+    if run.baseline_run_id is not None and comparison is None:
+        raise Day5ContractError("baseline Run is missing its frozen comparison")
+    return comparison
+
+
+def _aggregation_from_frozen_sources(
+    session: Any,
+    run: EvaluationRun,
+    *,
+    cutoff: datetime,
+) -> tuple[GateAggregationResult, Comparison | None]:
+    comparison = _comparison_at_cutoff(session, run, cutoff=cutoff)
+    strict = comparison.strictly_comparable if comparison is not None else True
+    critical_regressions = 0
+    if comparison is not None and strict:
+        value = dict(comparison.categories).get("strict_critical_regressions")
+        try:
+            critical_regressions = int(value or 0)
+        except (TypeError, ValueError) as exc:
+            raise Day5ContractError(
+                "frozen Comparison critical regression count is invalid"
+            ) from exc
+    calibration = _frozen_judge_calibration(run)
+    try:
+        policy = GatePolicy.model_validate(run.gate_policy)
+        result = aggregate_gate(
+            GateAggregationInput(
+                cases=_gate_case_facts(session, run, cutoff=cutoff),
+                policy=policy,
+                judge_reliability_sufficient=(
+                    calibration.metrics.reliability_sufficient
+                ),
+                critical_regressions=critical_regressions,
+                comparison_strictly_comparable=strict,
+            )
+        )
+    except ValueError as exc:
+        raise Day5ContractError(
+            "frozen aggregation sources do not satisfy the aggregation contract"
+        ) from exc
+    return result, comparison
 
 
 def _process_aggregate(*, job_id: uuid.UUID, owner: str) -> None:
@@ -1006,7 +1166,418 @@ def _process_aggregate(*, job_id: uuid.UUID, owner: str) -> None:
 
 
 def _report_rate(value: Mapping[str, Any]) -> ReportRate:
-    return ReportRate.model_validate(dict(value))
+    numerator = int(value["numerator"])
+    denominator = int(value["denominator"])
+    return ReportRate(
+        numerator=numerator,
+        denominator=denominator,
+        status="MEASURED" if denominator else "NOT_MEASURED",
+        value=numerator / denominator if denominator else None,
+        wilson_95=wilson_95_interval(numerator, denominator),
+    )
+
+
+def _report_distribution(
+    values: Sequence[float],
+    *,
+    unit: str,
+) -> ReportDistribution:
+    ordered = tuple(sorted(float(value) for value in values))
+    if not ordered:
+        return ReportDistribution(
+            status="NOT_MEASURED",
+            unit=unit,
+            sample_count=0,
+        )
+
+    def nearest_rank(percentile: float) -> float:
+        index = max(0, math.ceil(percentile * len(ordered)) - 1)
+        return ordered[index]
+
+    return ReportDistribution(
+        status="MEASURED",
+        unit=unit,
+        sample_count=len(ordered),
+        minimum=ordered[0],
+        maximum=ordered[-1],
+        total=math.fsum(ordered),
+        p50=nearest_rank(0.50),
+        p95=nearest_rank(0.95),
+    )
+
+
+def _nonnegative_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return numeric
+
+
+def _execution_total_tokens(execution: CaseExecution) -> float | None:
+    usage = dict(execution.usage)
+    input_tokens = _nonnegative_number(usage.get("input_tokens"))
+    output_tokens = _nonnegative_number(usage.get("output_tokens"))
+    if input_tokens is None or output_tokens is None:
+        return None
+    return input_tokens + output_tokens
+
+
+def _report_population_statistics(
+    executions: Sequence[CaseExecution],
+) -> ReportPopulationStatistics:
+    latencies = [
+        float(execution.latency_ms)
+        for execution in executions
+        if execution.latency_ms is not None and execution.latency_ms >= 0
+    ]
+    total_tokens = [
+        value
+        for execution in executions
+        if (value := _execution_total_tokens(execution)) is not None
+    ]
+    costs = [
+        value
+        for execution in executions
+        if (value := _nonnegative_number(dict(execution.usage).get("cost_units")))
+        is not None
+    ]
+    return ReportPopulationStatistics(
+        case_count=len(executions),
+        latency_ms=_report_distribution(latencies, unit="milliseconds"),
+        total_tokens=_report_distribution(total_tokens, unit="tokens"),
+        cost_units=_report_distribution(costs, unit="cost_units"),
+    )
+
+
+def _report_run_statistics(
+    session: Any,
+    run: EvaluationRun,
+    *,
+    cutoff: datetime,
+) -> ReportRunStatistics:
+    executions = tuple(
+        execution for execution, _ in _case_rows(session, run, cutoff=cutoff)
+    )
+    reviews = _latest_reviews(session, run.id, cutoff=cutoff)
+    successful = tuple(
+        execution
+        for execution in executions
+        if (
+            _human_effective(execution, reviews.get(execution.id))
+            is HumanEffectiveVerdict.PASS
+            or reviews.get(execution.id) is None
+            and execution.outcome == CaseOutcome.PASS.value
+        )
+    )
+    return ReportRunStatistics(
+        all_cases=_report_population_statistics(executions),
+        successful_cases=_report_population_statistics(successful),
+    )
+
+
+def _report_version_snapshot(
+    run: EvaluationRun,
+    *,
+    target: TargetVersion,
+    golden: GoldenSetVersion,
+) -> ReportVersionSnapshot:
+    snapshot = dict(run.frozen_snapshot)
+    judge = snapshot.get("judge")
+    if not isinstance(judge, Mapping):
+        raise Day5ContractError("Run snapshot is missing Judge provenance")
+    try:
+        return ReportVersionSnapshot(
+            snapshot_schema_version=str(snapshot["schema_version"]),
+            frozen_snapshot_sha256=canonical_sha256(snapshot),
+            golden_set_version_id=str(snapshot["golden_set_version_id"]),
+            golden_set_version_name=golden.name,
+            golden_set_checksum=str(snapshot["golden_set_checksum"]),
+            spec_version_id=(
+                str(snapshot["spec_version_id"])
+                if snapshot.get("spec_version_id") is not None
+                else None
+            ),
+            spec_checksum=snapshot.get("spec_checksum"),
+            rubric_version_id=(
+                str(snapshot["rubric_version_id"])
+                if snapshot.get("rubric_version_id") is not None
+                else None
+            ),
+            rubric_checksum=snapshot.get("rubric_checksum"),
+            target_version_id=str(snapshot["target_version_id"]),
+            target_version_name=target.name,
+            target_config_sha256=str(snapshot["target_config_sha256"]),
+            target_build_sha=snapshot.get("target_build_sha"),
+            target_image_digest=snapshot.get("target_image_digest"),
+            target_model_name=snapshot.get("target_model_name"),
+            target_prompt_version=snapshot.get("target_prompt_version"),
+            target_data_version=snapshot.get("target_data_version"),
+            target_tool_version=snapshot.get("target_tool_version"),
+            random_seed=(
+                str(snapshot["random_seed"])
+                if snapshot.get("random_seed") is not None
+                else None
+            ),
+            endpoint_fingerprint=snapshot.get("endpoint_fingerprint"),
+            target_evidence_level=str(snapshot["target_evidence_level"]),
+            rule_engine_version=str(snapshot["rule_engine_version"]),
+            judge_enabled=bool(judge.get("enabled")),
+            judge_provider=judge.get("provider"),
+            judge_model=judge.get("model"),
+            judge_prompt_version=judge.get("prompt_version"),
+            judge_prompt_sha256=judge.get("prompt_sha256"),
+            judge_evaluator_fingerprint=judge.get("evaluator_fingerprint"),
+            agentproof_code_sha=str(snapshot["agentproof_code_sha"]),
+            agentproof_image_digest=str(snapshot["agentproof_image_digest"]),
+            limits=dict(run.limits),
+            run_created_at=run.created_at,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Day5ContractError("Run snapshot cannot satisfy report v0.2") from exc
+
+
+def _report_breakdowns(
+    session: Any,
+    *,
+    run: EvaluationRun,
+    golden: GoldenSetVersion,
+    cutoff: datetime,
+) -> tuple[
+    tuple[ReportBreakdown, ...],
+    tuple[ReportBreakdown, ...],
+    dict[str, Any],
+]:
+    case_rows = _case_rows(session, run, cutoff=cutoff)
+    executions = tuple(execution for execution, _ in case_rows)
+    cases = {case.id: case for _, case in case_rows}
+    reviews = _latest_reviews(session, run.id, cutoff=cutoff)
+
+    def effective_outcome(execution: CaseExecution) -> HumanEffectiveVerdict | None:
+        human = _human_effective(execution, reviews.get(execution.id))
+        if human is not None:
+            return human
+        if execution.outcome in {CaseOutcome.PASS.value, CaseOutcome.FAIL.value}:
+            return HumanEffectiveVerdict(execution.outcome)
+        return None
+
+    capability_names = {
+        capability.stable_id: capability.name.strip() or capability.stable_id
+        for capability in session.scalars(
+            select(Capability)
+            .where(Capability.spec_version_id == golden.spec_version_id)
+            .order_by(Capability.stable_id)
+        )
+    }
+    capability_assignments: dict[str, list[CaseExecution]] = {}
+    for execution in executions:
+        case = cases.get(execution.test_case_id)
+        if case is None:
+            raise Day5ContractError("report CaseExecution references a missing TestCase")
+        for raw_id in case.requirement_ids:
+            if isinstance(raw_id, str) and raw_id.strip():
+                capability_assignments.setdefault(raw_id.strip(), []).append(execution)
+
+    def capability_entry(
+        stable_id: str,
+        assigned: Sequence[CaseExecution],
+    ) -> ReportBreakdown:
+        outcomes = [effective_outcome(execution) for execution in assigned]
+        passed = sum(outcome is HumanEffectiveVerdict.PASS for outcome in outcomes)
+        failed = sum(outcome is HumanEffectiveVerdict.FAIL for outcome in outcomes)
+        measured = passed + failed
+        return ReportBreakdown(
+            stable_id=stable_id,
+            name=capability_names.get(stable_id, stable_id),
+            basis="EFFECTIVE_CASE_OUTCOME",
+            assigned_cases=len(assigned),
+            measured_cases=measured,
+            passed_cases=passed,
+            failed_cases=failed,
+            unresolved_cases=len(assigned) - measured,
+            pass_rate=_report_rate(
+                {"numerator": passed, "denominator": measured}
+            ),
+        )
+
+    capability_rates = tuple(
+        capability_entry(stable_id, capability_assignments[stable_id])
+        for stable_id in sorted(capability_assignments)
+    )
+
+    judge_snapshot = dict(run.frozen_snapshot).get("judge")
+    evaluator_fingerprint = (
+        judge_snapshot.get("evaluator_fingerprint")
+        if isinstance(judge_snapshot, Mapping)
+        else None
+    )
+    judge_results: dict[tuple[uuid.UUID, str], JudgeResult] = {}
+    if executions and isinstance(evaluator_fingerprint, str):
+        frozen_judge_results = tuple(
+            session.scalars(
+                select(JudgeResult).where(
+                    JudgeResult.case_execution_id.in_(
+                        [execution.id for execution in executions]
+                    ),
+                    JudgeResult.evaluator_fingerprint == evaluator_fingerprint,
+                    JudgeResult.created_at <= cutoff,
+                )
+            )
+        )
+        if any(result.updated_at > cutoff for result in frozen_judge_results):
+            raise Day5ContractError(
+                "aggregation source JudgeResult changed after its frozen cutoff"
+            )
+        judge_results = {
+            (result.case_execution_id, result.criterion_id): result
+            for result in frozen_judge_results
+        }
+    rubric_version = session.get(RubricVersion, golden.rubric_version_id)
+    if rubric_version is None:
+        raise Day5ContractError("report RubricVersion is missing")
+    raw_dimensions = dict(rubric_version.config).get("dimensions")
+    if not isinstance(raw_dimensions, list):
+        raise Day5ContractError("report RubricVersion dimensions are invalid")
+    dimensions: dict[str, str] = {}
+    for raw_dimension in raw_dimensions:
+        if not isinstance(raw_dimension, Mapping):
+            raise Day5ContractError("report Rubric dimension must be an object")
+        dimension_id = raw_dimension.get("dimension_id")
+        dimension_name = raw_dimension.get("name")
+        if (
+            not isinstance(dimension_id, str)
+            or not dimension_id.strip()
+            or dimension_id.strip() in dimensions
+        ):
+            raise Day5ContractError("report Rubric dimension IDs are invalid")
+        dimensions[dimension_id.strip()] = (
+            dimension_name.strip()
+            if isinstance(dimension_name, str) and dimension_name.strip()
+            else dimension_id.strip()
+        )
+
+    frozen_checker_results = tuple(
+        session.scalars(
+            select(CheckerResult).where(
+                CheckerResult.case_execution_id.in_(
+                    [execution.id for execution in executions]
+                ),
+                CheckerResult.created_at <= cutoff,
+            )
+        )
+    )
+    if any(result.updated_at > cutoff for result in frozen_checker_results):
+        raise Day5ContractError(
+            "aggregation source CheckerResult changed after its frozen cutoff"
+        )
+    checker_results = {
+        (result.case_execution_id, result.checker_key): result
+        for result in frozen_checker_results
+    }
+    dimension_observations: dict[
+        str,
+        dict[uuid.UUID, list[HumanEffectiveVerdict | None]],
+    ] = {dimension_id: {} for dimension_id in dimensions}
+    mapped_criteria = 0
+    unmapped_criteria = 0
+    for execution in executions:
+        case = cases[execution.test_case_id]
+        for raw in case.rubric:
+            if not isinstance(raw, Mapping):
+                unmapped_criteria += 1
+                continue
+            kind = raw.get("kind", raw.get("type"))
+            criterion_id = raw.get("criterion_id")
+            dimension_id = raw.get("dimension_id")
+            if (
+                not isinstance(kind, str)
+                or kind.lower() not in {"semantic", "hard_rule"}
+                or not isinstance(criterion_id, str)
+                or not criterion_id.strip()
+                or not isinstance(dimension_id, str)
+                or dimension_id not in dimensions
+            ):
+                unmapped_criteria += 1
+                continue
+            observation: HumanEffectiveVerdict | None
+            if kind.lower() == "semantic":
+                result = judge_results.get((execution.id, criterion_id.strip()))
+                if result is not None and result.status == "SUCCEEDED":
+                    observation = (
+                        HumanEffectiveVerdict.PASS
+                        if result.verdict == "pass"
+                        else HumanEffectiveVerdict.FAIL
+                        if result.verdict == "fail"
+                        else None
+                    )
+                else:
+                    observation = None
+            else:
+                checker_keys = raw.get("checker_keys")
+                if not isinstance(checker_keys, list) or not checker_keys or any(
+                    not isinstance(key, str) or not key.strip() for key in checker_keys
+                ):
+                    unmapped_criteria += 1
+                    continue
+                results = [
+                    checker_results.get((execution.id, key.strip()))
+                    for key in checker_keys
+                ]
+                statuses = [result.status if result is not None else None for result in results]
+                observation = (
+                    HumanEffectiveVerdict.FAIL
+                    if "FAIL" in statuses
+                    else HumanEffectiveVerdict.PASS
+                    if statuses and all(status == "PASS" for status in statuses)
+                    else None
+                )
+            dimension_observations[dimension_id].setdefault(execution.id, []).append(
+                observation
+            )
+            mapped_criteria += 1
+
+    def dimension_entry(stable_id: str) -> ReportBreakdown:
+        assigned = dimension_observations[stable_id]
+        outcomes = [
+            HumanEffectiveVerdict.FAIL
+            if HumanEffectiveVerdict.FAIL in observations
+            else HumanEffectiveVerdict.PASS
+            if observations
+            and all(item is HumanEffectiveVerdict.PASS for item in observations)
+            else None
+            for observations in assigned.values()
+        ]
+        passed = sum(outcome is HumanEffectiveVerdict.PASS for outcome in outcomes)
+        failed = sum(outcome is HumanEffectiveVerdict.FAIL for outcome in outcomes)
+        measured = passed + failed
+        return ReportBreakdown(
+            stable_id=stable_id,
+            name=dimensions[stable_id],
+            basis="RUBRIC_CRITERIA",
+            assigned_cases=len(assigned),
+            measured_cases=measured,
+            passed_cases=passed,
+            failed_cases=failed,
+            unresolved_cases=len(assigned) - measured,
+            pass_rate=_report_rate(
+                {"numerator": passed, "denominator": measured}
+            ),
+        )
+
+    dimension_rates = tuple(
+        dimension_entry(stable_id) for stable_id in sorted(dimensions)
+    )
+    return (
+        capability_rates,
+        dimension_rates,
+        {
+            "declared_dimensions": len(dimensions),
+            "mapped_criteria": mapped_criteria,
+            "unmapped_criteria": unmapped_criteria,
+            "mapping_complete": unmapped_criteria == 0,
+        },
+    )
 
 
 def _pair(value: Mapping[str, Any]) -> ReportPair:
@@ -1067,7 +1638,9 @@ def _report_judge_calibration(
         agreement = ReportRate(
             numerator=agreement_metric.numerator,
             denominator=agreement_metric.denominator,
+            status="MEASURED",
             value=agreement_metric.value,
+            wilson_95=agreement_metric.wilson_95,
         )
     exclusions = calibration.exclusions
     counts = calibration.source_counts
@@ -1181,52 +1754,191 @@ def _artifact_hashes(run: EvaluationRun) -> dict[str, str]:
         and len(value) == 64
         and all(character in "0123456789abcdef" for character in value)
     }
+    harness = snapshot.get("harness_comparability")
+    if isinstance(harness, Mapping):
+        hashes["harness_comparability"] = canonical_sha256(harness)
     hashes["run_snapshot"] = canonical_sha256(run.frozen_snapshot)
     return hashes
 
 
+def _baseline_report_evidence(
+    session: Any,
+    baseline: EvaluationRun,
+) -> tuple[ReportVersionSnapshot, ReportRunStatistics]:
+    try:
+        _, document = load_report_document_by_run(session, baseline.id)
+    except ReportAccessError as exc:
+        raise Day5ContractError(
+            "baseline Run lacks a valid append-only report evidence snapshot"
+        ) from exc
+    if not isinstance(document, ReportDocument):
+        raise Day5ContractError(
+            "legacy baseline report cannot satisfy report v0.2 reproducibility"
+        )
+    snapshot = document.version_snapshot
+    expected_run_hash = canonical_sha256(baseline.frozen_snapshot)
+    if (
+        snapshot.frozen_snapshot_sha256 != expected_run_hash
+        or snapshot.target_version_id != str(baseline.target_version_id)
+        or snapshot.golden_set_version_id != str(baseline.golden_set_version_id)
+        or document.scope.run_id != str(baseline.id)
+        or document.scope.project_id != str(baseline.project_id)
+    ):
+        raise Day5ContractError(
+            "baseline report evidence does not match the frozen baseline Run"
+        )
+    return snapshot, document.resource_statistics.candidate
+
+
 def _build_report_document(session: Any, run: EvaluationRun) -> ReportDocument:
+    cutoff = _successful_aggregation_cutoff(session, run.id)
     aggregate_value = dict(run.summary).get("day5_aggregation")
     if not isinstance(aggregate_value, Mapping):
         raise Day5ContractError("render_report requires persisted aggregation facts")
-    aggregate = dict(aggregate_value)
-    counts = dict(aggregate.get("counts", {}))
-    rates = dict(aggregate.get("rates", {}))
-    gate = dict(aggregate.get("gate_result", {}))
-    facts = dict(aggregate.get("gate_facts", {}))
+    try:
+        GateAggregationResult.model_validate(aggregate_value)
+    except ValueError as exc:
+        raise Day5ContractError(
+            "persisted aggregation does not satisfy the frozen aggregation contract"
+        ) from exc
+    aggregate, comparison = _aggregation_from_frozen_sources(
+        session,
+        run,
+        cutoff=cutoff,
+    )
+    expected_aggregate = aggregate.model_dump(mode="json")
+    if canonical_sha256(dict(aggregate_value)) != canonical_sha256(expected_aggregate):
+        raise Day5ContractError(
+            "persisted aggregation does not exactly match its frozen source facts"
+        )
+    counts = aggregate.counts
+    rates = aggregate.rates
+    gate = aggregate.gate_result
+    facts = aggregate.gate_facts
     project = session.get(Project, run.project_id)
     target = session.get(TargetVersion, run.target_version_id)
     golden = session.get(GoldenSetVersion, run.golden_set_version_id)
     baseline = session.get(EvaluationRun, run.baseline_run_id) if run.baseline_run_id else None
     baseline_target = session.get(TargetVersion, baseline.target_version_id) if baseline else None
-    comparison = session.scalar(
-        select(Comparison).where(Comparison.candidate_run_id == run.id)
-    )
     if project is None or target is None or golden is None:
         raise Day5ContractError("report scope dependencies are missing")
-    diagnoses = list(
-        session.scalars(
-            select(Diagnosis)
+    baseline_version_snapshot = None
+    baseline_run_statistics = None
+    if baseline is not None:
+        baseline_version_snapshot, baseline_run_statistics = (
+            _baseline_report_evidence(session, baseline)
+        )
+    diagnosis_rows = list(
+        session.execute(
+            select(Diagnosis, CaseExecution, TestCase)
             .join(CaseExecution, CaseExecution.id == Diagnosis.case_execution_id)
-            .where(CaseExecution.run_id == run.id)
+            .join(TestCase, TestCase.id == CaseExecution.test_case_id)
+            .where(
+                CaseExecution.run_id == run.id,
+                Diagnosis.created_at <= cutoff,
+            )
         )
     )
+    if any(diagnosis.updated_at > cutoff for diagnosis, _, _ in diagnosis_rows):
+        raise Day5ContractError(
+            "report source Diagnosis changed after its frozen cutoff"
+        )
+    diagnoses = [diagnosis for diagnosis, _, _ in diagnosis_rows]
     reason_counts = Counter(item.reason_code for item in diagnoses)
-    decision = str(gate.get("decision"))
-    gate_reasons = tuple(str(value) for value in gate.get("reasons", []))
+    severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+    representative_failures = tuple(
+        ReportRepresentativeFailure(
+            stable_key=case.stable_key,
+            outcome=execution.outcome or "UNKNOWN",
+            severity=diagnosis.severity,
+            reason=f"{diagnosis.reason_code}: {diagnosis.symptom}"[:2_000],
+            owner=diagnosis.owner,
+            recommendations=tuple(
+                item
+                for item in diagnosis.recommendations
+                if isinstance(item, str) and item.strip() and len(item) <= 1_000
+            )[:10],
+        )
+        for diagnosis, execution, case in sorted(
+            diagnosis_rows,
+            key=lambda row: (
+                severity_order.get(row[0].severity, 99),
+                row[2].stable_key,
+                row[0].reason_code,
+            ),
+        )[:5]
+    )
+    decision = gate.decision
+    gate_reasons = gate.reasons
     calibration = _frozen_judge_calibration(run)
     confidence = "LOW"
     if decision == "NO_GO":
-        confidence = "HIGH" if int(facts.get("confirmed_critical_failures", 0)) else "MEDIUM"
+        confidence = "HIGH" if facts.confirmed_critical_failures else "MEDIUM"
     limitations = [
         *_calibration_limitations(calibration),
         "P0 covers text RAG and tool agents in Demo, JSONL Replay, or allowlisted HTTP test environments.",
     ]
+    raw_demo_provenance = dict(run.frozen_snapshot).get("bundled_demo_provenance")
+    demo_provenance = None
+    if raw_demo_provenance is not None:
+        try:
+            demo_provenance = BundledDemoProvenance.model_validate(raw_demo_provenance)
+        except ValueError as exc:
+            raise Day5ContractError(
+                "bundled Demo provenance in the frozen Run snapshot is invalid"
+            ) from exc
+        limitations.extend(
+            [
+                "Fully synthetic sample: no production system or real-user data is included.",
+                (
+                    f"Sample construction: {demo_provenance.authored_case_count} authored "
+                    f"synthetic cases repeated {demo_provenance.repetitions} times to produce "
+                    f"{demo_provenance.derived_case_count} deterministic executions; the "
+                    "repetitions are correlated and are not independent samples."
+                ),
+                (
+                    "Maintainer fixture review is not Judge-human calibration; "
+                    "Judge-human calibration is NOT_MEASURED."
+                ),
+                (
+                    "The template Judge is a deterministic fixture, not an LLM semantic "
+                    "Judge, and is not evidence of Judge validity."
+                ),
+                (
+                    "External user validation is NOT_MEASURED; this report makes no "
+                    "production-performance claim."
+                ),
+                (
+                    "Wilson 95% intervals are descriptive over the "
+                    f"{demo_provenance.derived_case_count} correlated executions only; "
+                    "the effective authored case set is "
+                    f"{demo_provenance.authored_case_count} and the intervals are not "
+                    "inferential evidence of product reliability."
+                ),
+            ]
+        )
     if comparison is not None and not comparison.strictly_comparable:
         limitations.append(
-            "Baseline and candidate frozen contracts or fixtures differ; paired counts are descriptive only."
+            "Baseline and candidate frozen contracts, fixtures, or harness settings "
+            "differ; paired counts are descriptive only."
+        )
+    resource_statistics = ReportResourceStatistics(
+        candidate=_report_run_statistics(session, run, cutoff=cutoff),
+        baseline=baseline_run_statistics,
+    )
+    capability_rates, dimension_rates, breakdown_metadata = _report_breakdowns(
+        session,
+        run=run,
+        golden=golden,
+        cutoff=cutoff,
+    )
+    if not breakdown_metadata["mapping_complete"]:
+        limitations.append(
+            "Some frozen Rubric criteria lack a valid dimension/evaluator binding; their "
+            "dimension observations remain unresolved and are not imputed from case outcomes."
         )
     return ReportDocument(
+        report_version="0.2",
         decision=decision,
         confidence=confidence,
         gate_reasons=gate_reasons,
@@ -1236,40 +1948,52 @@ def _build_report_document(session: Any, run: EvaluationRun) -> ReportDocument:
             target_version=target.name,
             baseline_version=baseline_target.name if baseline_target else None,
             golden_set_version=golden.name,
-            valid_cases=int(counts.get("effective_valid_cases", 0)),
-            invalid_cases=int(counts.get("automatic_invalid_cases", 0)),
-            inconclusive_cases=int(counts.get("automatic_inconclusive_cases", 0)),
+            valid_cases=counts.effective_valid_cases,
+            invalid_cases=counts.automatic_invalid_cases,
+            inconclusive_cases=counts.automatic_inconclusive_cases,
         ),
         metrics=ReportMetrics(
-            total_cases=int(counts.get("total_cases", 0)),
-            passed_cases=int(counts.get("effective_passed_cases", 0)),
-            failed_cases=int(counts.get("effective_failed_cases", 0)),
-            target_error_cases=int(counts.get("automatic_target_error_cases", 0)),
-            target_timeout_cases=int(counts.get("automatic_target_timeout_cases", 0)),
-            evaluator_error_cases=int(counts.get("automatic_evaluator_error_cases", 0)),
-            ambiguous_delivery_cases=int(
-                counts.get("automatic_ambiguous_delivery_cases", 0)
+            total_cases=counts.total_cases,
+            passed_cases=counts.effective_passed_cases,
+            failed_cases=counts.effective_failed_cases,
+            target_error_cases=counts.automatic_target_error_cases,
+            target_timeout_cases=counts.automatic_target_timeout_cases,
+            evaluator_error_cases=counts.automatic_evaluator_error_cases,
+            ambiguous_delivery_cases=counts.automatic_ambiguous_delivery_cases,
+            skipped_cases=counts.automatic_skipped_cases,
+            cancelled_cases=counts.automatic_cancelled_cases,
+            overall_pass_rate=_report_rate(
+                rates.overall_pass_rate.model_dump(mode="json")
             ),
-            skipped_cases=int(counts.get("automatic_skipped_cases", 0)),
-            cancelled_cases=int(counts.get("automatic_cancelled_cases", 0)),
-            overall_pass_rate=_report_rate(dict(rates["overall_pass_rate"])),
-            critical_case_pass_rate=_report_rate(dict(rates["critical_case_pass_rate"])),
-            infra_error_rate=_report_rate(dict(rates["infra_error_rate"])),
+            critical_case_pass_rate=_report_rate(
+                rates.critical_case_pass_rate.model_dump(mode="json")
+            ),
+            infra_error_rate=_report_rate(
+                rates.infra_error_rate.model_dump(mode="json")
+            ),
+            capability_pass_rates=capability_rates,
+            dimension_pass_rates=dimension_rates,
         ),
         risk_summary=ReportRiskSummary(
-            confirmed_critical_failures=int(facts.get("confirmed_critical_failures", 0)),
+            confirmed_critical_failures=facts.confirmed_critical_failures,
             critical_regressions=(
                 None
                 if comparison is not None and not comparison.strictly_comparable
-                else int(facts.get("critical_regressions", 0))
+                else facts.critical_regressions
             ),
-            unresolved_human_disagreements=int(
-                facts.get("unresolved_human_disagreements", 0)
-            ),
+            unresolved_human_disagreements=facts.unresolved_human_disagreements,
             diagnosis_reason_counts=dict(sorted(reason_counts.items())),
+            representative_failures=representative_failures,
         ),
         paired_changes=_paired_changes(comparison),
         judge_calibration=_report_judge_calibration(calibration),
+        version_snapshot=_report_version_snapshot(
+            run,
+            target=target,
+            golden=golden,
+        ),
+        baseline_version_snapshot=baseline_version_snapshot,
+        resource_statistics=resource_statistics,
         methodology={
             "gate_engine": "deterministic-v1",
             "comparison_engine": COMPARISON_VERSION,
@@ -1277,6 +2001,17 @@ def _build_report_document(session: Any, run: EvaluationRun) -> ReportDocument:
             "rule_engine_version": dict(run.frozen_snapshot).get("rule_engine_version"),
             "judge": dict(run.frozen_snapshot).get("judge"),
             "judge_calibration_snapshot": calibration.model_dump(mode="json"),
+            "bundled_demo_provenance": (
+                demo_provenance.model_dump(mode="json")
+                if demo_provenance is not None
+                else None
+            ),
+            "breakdown_basis": {
+                "capability": "effective whole-case outcome",
+                "semantic_rubric": "frozen Judge criterion result grouped by dimension",
+                "hard_rule_rubric": "frozen Checker results grouped by dimension",
+            },
+            "breakdown_mapping": breakdown_metadata,
         },
         limitations=tuple(limitations),
         artifact_hashes=_artifact_hashes(run),
@@ -1314,6 +2049,7 @@ def _process_render(*, job_id: uuid.UUID, owner: str, settings: Settings) -> Non
                 session,
                 workspace_id=job.workspace_id,
                 stored=stored_json,
+                artifact_store=store,
                 actor_id=owner,
                 request_id=None,
                 actor_type="WORKER",
@@ -1322,6 +2058,7 @@ def _process_render(*, job_id: uuid.UUID, owner: str, settings: Settings) -> Non
                 session,
                 workspace_id=job.workspace_id,
                 stored=stored_html,
+                artifact_store=store,
                 actor_id=owner,
                 request_id=None,
                 actor_type="WORKER",
@@ -1330,6 +2067,7 @@ def _process_render(*, job_id: uuid.UUID, owner: str, settings: Settings) -> Non
                 session,
                 workspace_id=job.workspace_id,
                 stored=stored_csv,
+                artifact_store=store,
                 actor_id=owner,
                 request_id=None,
                 actor_type="WORKER",
@@ -1355,6 +2093,13 @@ def _process_render(*, job_id: uuid.UUID, owner: str, settings: Settings) -> Non
                 risk_summary=document.risk_summary.model_dump(mode="json"),
                 paired_changes=document.paired_changes.model_dump(mode="json"),
                 judge_calibration=document.judge_calibration.model_dump(mode="json"),
+                version_snapshot=document.version_snapshot.model_dump(mode="json"),
+                baseline_version_snapshot=(
+                    document.baseline_version_snapshot.model_dump(mode="json")
+                    if document.baseline_version_snapshot is not None
+                    else None
+                ),
+                resource_statistics=document.resource_statistics.model_dump(mode="json"),
                 methodology=document.methodology,
                 limitations=list(document.limitations),
                 artifact_hashes=artifact_hashes,

@@ -57,6 +57,7 @@ def test_every_spec_reason_code_is_supported_directly(
         ("RETRY_LIMIT_EXCEEDED", DiagnosisReasonCode.RETRY_OR_LOOP),
         ("BUDGET_LIMIT_EXCEEDED", DiagnosisReasonCode.BUDGET_EXCEEDED),
         ("TRACE_MISSING", DiagnosisReasonCode.TRACE_GAP),
+        ("NUMERIC_GROUNDING_SOURCE_MISSING", DiagnosisReasonCode.TRACE_GAP),
         ("TARGET_TIMEOUT", DiagnosisReasonCode.HARNESS_OR_TRANSPORT),
         ("EXTERNAL_SERVICE_ERROR", DiagnosisReasonCode.EXTERNAL_DEPENDENCY),
         ("EVALUATOR_ERROR", DiagnosisReasonCode.JUDGE_UNCERTAIN),

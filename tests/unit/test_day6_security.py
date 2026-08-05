@@ -147,6 +147,46 @@ def test_plain_http_targets_cannot_be_enabled_outside_development() -> None:
     assert "ALLOW_HTTP_TARGETS" in str(error.value)
 
 
+def test_named_private_target_allowlist_is_development_only() -> None:
+    settings = Settings(
+        app_env="development",
+        allowed_target_hosts="target.example,demo-http-target",
+        allowed_http_target_hosts="demo-http-target",
+        allowed_private_target_hosts="demo-http-target",
+        _env_file=None,
+    )
+    assert settings.allowed_private_target_host_set == frozenset(
+        {"demo-http-target"}
+    )
+    assert settings.allowed_http_target_host_set == frozenset({"demo-http-target"})
+
+    with pytest.raises(ValidationError) as error:
+        Settings(
+            app_env="production",
+            allowed_http_target_hosts="",
+            allowed_private_target_hosts="demo-http-target",
+            share_signing_key=SecretStr(
+                "production-test-key-with-more-than-32-bytes"
+            ),
+            _env_file=None,
+        )
+
+    assert "ALLOWED_PRIVATE_TARGET_HOSTS" in str(error.value)
+
+    with pytest.raises(ValidationError) as http_error:
+        Settings(
+            app_env="production",
+            allowed_http_target_hosts="demo-http-target",
+            allowed_private_target_hosts="",
+            share_signing_key=SecretStr(
+                "production-test-key-with-more-than-32-bytes"
+            ),
+            _env_file=None,
+        )
+
+    assert "ALLOWED_HTTP_TARGET_HOSTS" in str(http_error.value)
+
+
 def test_operator_cannot_raise_p0_payload_caps_above_frozen_limits() -> None:
     with pytest.raises(ValidationError):
         Settings(max_jsonl_bytes=52_428_801, _env_file=None)

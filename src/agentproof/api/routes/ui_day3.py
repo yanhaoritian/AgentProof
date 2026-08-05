@@ -15,6 +15,10 @@ from agentproof.api.routes.ui import _render
 from agentproof.api.schemas.evaluations import HumanReviewCreate
 from agentproof.api.schemas.runs import GatePolicyInput, RunCreate, RunLimits
 from agentproof.api.schemas.targets import DryRunRequest, TargetCreate, TargetVersionCreate
+from agentproof.application.artifact_access import (
+    ArtifactContentUnavailableError,
+    load_live_artifact,
+)
 from agentproof.application.create_run import create_run
 from agentproof.application.human_review_workflow import (
     create_human_review,
@@ -35,7 +39,6 @@ from agentproof.application.target_workflow import (
 from agentproof.config import get_settings
 from agentproof.infrastructure.artifacts import LocalArtifactStore
 from agentproof.infrastructure.db.models import (
-    Artifact,
     EvaluationRun,
     GoldenSetVersion,
     Project,
@@ -752,8 +755,11 @@ def _raw_output_preview(
         artifact_uuid = uuid.UUID(str(artifact_id))
     except (TypeError, ValueError, AttributeError):
         return unavailable
-    artifact = session.get(Artifact, artifact_uuid)
-    if artifact is None or artifact.workspace_id != workspace_id:
+    try:
+        artifact = load_live_artifact(session, artifact_uuid)
+    except ArtifactContentUnavailableError:
+        return unavailable
+    if artifact.workspace_id != workspace_id:
         return unavailable
 
     try:

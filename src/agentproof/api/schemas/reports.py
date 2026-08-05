@@ -4,7 +4,12 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from agentproof.services.reporting import (
+    ReportResourceStatistics,
+    ReportVersionSnapshot,
+)
 
 
 class _StrictModel(BaseModel):
@@ -44,13 +49,33 @@ class ReportResponse(BaseModel):
     risk_summary: dict[str, Any]
     paired_changes: dict[str, Any]
     judge_calibration: dict[str, Any]
+    version_snapshot: ReportVersionSnapshot | None = None
+    baseline_version_snapshot: ReportVersionSnapshot | None = None
+    resource_statistics: ReportResourceStatistics | None = None
     methodology: dict[str, Any]
     limitations: list[str]
     artifact_hashes: dict[str, str]
     available_formats: list[Literal["json", "html", "csv"]]
     checksum: str
-    report_version: str
+    report_version: Literal["0.1", "0.2"]
     created_at: datetime
+
+    @model_validator(mode="after")
+    def versioned_extensions_match_report_version(self) -> "ReportResponse":
+        extensions = (
+            self.version_snapshot,
+            self.baseline_version_snapshot,
+            self.resource_statistics,
+        )
+        if self.report_version == "0.1":
+            if any(value is not None for value in extensions):
+                raise ValueError("v0.1 report responses cannot contain v0.2 extensions")
+            return self
+        if self.version_snapshot is None or self.resource_statistics is None:
+            raise ValueError(
+                "v0.2 report responses require version_snapshot and resource_statistics"
+            )
+        return self
 
 
 class ReportShareCreate(_StrictModel):

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from pydantic import ValidationError
 
+from agentproof.domain.checksums import case_contract_checksum
 from agentproof.services.comparison import (
     ComparabilityIssueCode,
     ComparisonCase,
@@ -34,10 +37,12 @@ def _snapshot(
     *,
     contract_hash: str = "a" * 64,
     fixture_hash: str = "b" * 64,
+    harness_hash: str = "c" * 64,
 ) -> ComparisonSnapshot:
     return ComparisonSnapshot(
         contract_hash=contract_hash,
         fixture_hash=fixture_hash,
+        harness_hash=harness_hash,
         cases=cases,
     )
 
@@ -108,6 +113,58 @@ def test_contract_or_fixture_changes_disable_strict_comparison_without_hiding_co
         ComparabilityIssueCode.FIXTURE_HASH_MISMATCH,
     ]
     assert result.counts.regressed == 1
+    assert result.strict_critical_regressions is None
+
+
+def test_harness_changes_disable_strict_comparison_without_hiding_counts() -> None:
+    baseline = _snapshot((_case("paired_case", "PASS", "CRITICAL"),))
+    candidate = _snapshot(
+        (_case("paired_case", "FAIL", "CRITICAL"),),
+        harness_hash="d" * 64,
+    )
+
+    result = compare_snapshots(baseline, candidate)
+
+    assert result.strictly_comparable is False
+    assert [issue.code for issue in result.comparability_issues] == [
+        ComparabilityIssueCode.HARNESS_HASH_MISMATCH,
+    ]
+    assert result.counts.regressed == 1
+    assert result.strict_critical_regressions is None
+
+
+def test_severity_only_case_change_changes_contract_and_disables_strict_comparison() -> None:
+    contract_fields = {
+        "suite_version": "v1",
+        "task": {"prompt": "synthetic task"},
+        "fixtures": {},
+        "expected": {"contains": "synthetic"},
+        "checker_plan": [],
+        "rubric": [],
+    }
+    baseline_hash = case_contract_checksum(
+        SimpleNamespace(**contract_fields, severity="HIGH")
+    )
+    candidate_hash = case_contract_checksum(
+        SimpleNamespace(**contract_fields, severity="CRITICAL")
+    )
+
+    result = compare_snapshots(
+        _snapshot(
+            (_case("severity_changed", "PASS", "HIGH"),),
+            contract_hash=baseline_hash,
+        ),
+        _snapshot(
+            (_case("severity_changed", "PASS", "CRITICAL"),),
+            contract_hash=candidate_hash,
+        ),
+    )
+
+    assert baseline_hash != candidate_hash
+    assert result.strictly_comparable is False
+    assert [issue.code for issue in result.comparability_issues] == [
+        ComparabilityIssueCode.CONTRACT_HASH_MISMATCH,
+    ]
     assert result.strict_critical_regressions is None
 
 

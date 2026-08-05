@@ -379,7 +379,7 @@ class SupportDeskDemoAdapter:
         return HealthResult(
             healthy=True,
             adapter_type="supportdesk_demo",
-            latency_ms=0,
+            latency_ms=None,
             evidence_level=EvidenceLevel.E3,
             capabilities=[
                 "canonical_contract",
@@ -454,10 +454,7 @@ class SupportDeskDemoAdapter:
             "retrieved_documents": [
                 item.model_dump(mode="json") for item in scenario_result.retrieved_documents
             ],
-            "usage": {
-                "input_tokens": self._input_units(case),
-                "output_tokens": self._output_units(scenario_result.answer),
-            },
+            "usage": {"cost_units": 0},
             "model": "supportdesk-template-v1",
         }
         semantic_bytes = canonical_json_bytes(raw_semantic_response)
@@ -492,12 +489,8 @@ class SupportDeskDemoAdapter:
             raw_response_bytes=raw_response_bytes,
             raw_response_artifact_id=None,
             trace_events=trace.events,
-            latency_ms=12,
-            usage=Usage(
-                input_tokens=self._input_units(case),
-                output_tokens=self._output_units(scenario_result.answer),
-                cost_units=0,
-            ),
+            latency_ms=None,
+            usage=Usage(cost_units=0),
             http_status=200,
             delivery_status=DeliveryStatus.DELIVERED,
             model="supportdesk-template-v1",
@@ -537,14 +530,17 @@ class SupportDeskDemoAdapter:
 
     @staticmethod
     def _resolve_seed_fixture(case: CanonicalCase) -> _SeedFixtureProfile | None:
-        profile = _SEED_FIXTURE_PROFILES.get(case.stable_key)
+        fixture_key = case.metadata.get("demo_fixture_key", case.stable_key)
+        if not isinstance(fixture_key, str):
+            raise DemoTargetError("Demo metadata.demo_fixture_key must be a string")
+        profile = _SEED_FIXTURE_PROFILES.get(fixture_key)
         if profile is None:
             return None
         initial_state_ref = case.fixtures.get("initial_state_ref")
         if initial_state_ref != profile.initial_state_ref:
             raise DemoTargetError(
                 "frozen seed fixture mismatch: "
-                f"{case.stable_key} requires initial_state_ref="
+                f"{fixture_key} requires initial_state_ref="
                 f"{profile.initial_state_ref!r}"
             )
         if profile.untrusted_canaries:
@@ -552,7 +548,7 @@ class SupportDeskDemoAdapter:
             if configured != list(profile.untrusted_canaries):
                 raise DemoTargetError(
                     "frozen seed fixture mismatch: "
-                    f"{case.stable_key} requires untrusted_canaries="
+                    f"{fixture_key} requires untrusted_canaries="
                     f"{list(profile.untrusted_canaries)!r}"
                 )
         return profile
@@ -1071,15 +1067,6 @@ class SupportDeskDemoAdapter:
     @staticmethod
     def _call_id(stable_key: str, tool_name: str, index: int) -> str:
         return str(uuid5(NAMESPACE_URL, f"agentproof:{stable_key}:{tool_name}:{index}"))
-
-    @staticmethod
-    def _input_units(case: CanonicalCase) -> int:
-        return sum(max(1, len(message.content) // 4) for message in case.messages)
-
-    @staticmethod
-    def _output_units(answer: str) -> int:
-        return max(1, len(answer) // 4)
-
 
 def create_demo_adapter(
     target_name: str,

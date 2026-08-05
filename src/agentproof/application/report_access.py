@@ -20,13 +20,16 @@ from agentproof.api.schemas.reports import (
     ReportShareCreate,
     ReportShareRevoke,
 )
+from agentproof.application.artifact_access import (
+    ArtifactContentUnavailableError,
+    load_live_artifact,
+)
 from agentproof.config import Settings
 from agentproof.domain.enums import ReportShareState
 from agentproof.domain.state_machines import transition_report_share
 from agentproof.infrastructure.artifacts import ArtifactIntegrityError, LocalArtifactStore
 from agentproof.infrastructure.audit import append_audit
 from agentproof.infrastructure.db.models import (
-    Artifact,
     Comparison,
     EvaluationRun,
     Project,
@@ -41,7 +44,10 @@ from agentproof.infrastructure.idempotency import (
 from agentproof.security.redaction import redact_text, redact_value
 from agentproof.services.reporting import (
     ReportDocument,
+    ReportDocumentLike,
+    ReportDocumentV01,
     report_checksum,
+    report_checksum_v01,
 )
 
 
@@ -168,7 +174,7 @@ def load_comparison_payload(
     return _bounded_redacted(payload, label="comparison")
 
 
-def _report_document(row: Report) -> ReportDocument:
+def _report_document(row: Report) -> ReportDocumentLike:
     persisted_hashes = dict(row.artifact_hashes)
     source_hashes = {
         key: value
@@ -200,12 +206,35 @@ def _report_document(row: Report) -> ReportDocument:
         "limitations": list(row.limitations),
         "artifact_hashes": source_hashes,
     }
+    if row.report_version == "0.2":
+        if row.version_snapshot is None or row.resource_statistics is None:
+            raise ReportContractError("report v0.2 evidence extensions are missing")
+        raw["version_snapshot"] = dict(row.version_snapshot)
+        raw["baseline_version_snapshot"] = (
+            dict(row.baseline_version_snapshot)
+            if row.baseline_version_snapshot is not None
+            else None
+        )
+        raw["resource_statistics"] = dict(row.resource_statistics)
+    elif (
+        row.version_snapshot is not None
+        or row.baseline_version_snapshot is not None
+        or row.resource_statistics is not None
+    ):
+        raise ReportContractError("legacy report contains unexpected v0.2 extensions")
     safe = _bounded_redacted(raw, label="report")
     try:
-        document = ReportDocument.model_validate(safe)
+        if row.report_version == "0.1":
+            document: ReportDocumentLike = ReportDocumentV01.model_validate(safe)
+            expected_checksum = report_checksum_v01(document)
+        elif row.report_version == "0.2":
+            document = ReportDocument.model_validate(safe)
+            expected_checksum = report_checksum(document)
+        else:
+            raise ReportContractError("report version is not supported")
     except (TypeError, ValueError) as exc:
         raise ReportContractError("report content does not satisfy the report schema") from exc
-    if not compare_digest(report_checksum(document), row.checksum):
+    if not compare_digest(expected_checksum, row.checksum):
         raise ReportContractError("report checksum does not match its frozen content")
     return document
 
@@ -215,7 +244,7 @@ def _report_row(
     report_id: uuid.UUID,
     *,
     for_update: bool = False,
-) -> tuple[Report, ReportDocument]:
+) -> tuple[Report, ReportDocumentLike]:
     if for_update:
         row = session.scalar(
             select(Report).where(Report.id == report_id).with_for_update()
@@ -273,6 +302,18 @@ def load_report_payload(session: Session, report_id: uuid.UUID) -> dict[str, Any
     return _bounded_redacted(payload, label="report response")
 
 
+def load_report_document_by_run(
+    session: Session,
+    run_id: uuid.UUID,
+) -> tuple[Report, ReportDocumentLike]:
+    """Load and checksum-validate the one append-only Report for a Run."""
+
+    row = session.scalar(select(Report).where(Report.run_id == run_id))
+    if row is None:
+        raise ReportNotFoundError("report not found for Run")
+    return _report_row(session, row.id)
+
+
 def _artifact_for_format(
     session: Session,
     *,
@@ -287,7 +328,10 @@ def _artifact_for_format(
     }[download_format]
     if artifact_id is None:
         raise ReportNotFoundError("requested report format is not available")
-    artifact = session.get(Artifact, artifact_id)
+    try:
+        artifact = load_live_artifact(session, artifact_id)
+    except ArtifactContentUnavailableError as exc:
+        raise ReportContractError("report artifact content is unavailable") from exc
     expected_mime = {
         "json": "application/json",
         "html": "text/html",
@@ -691,6 +735,7 @@ __all__ = [
     "create_report_share",
     "load_comparison_payload",
     "load_report_download",
+    "load_report_document_by_run",
     "load_report_payload",
     "load_shared_report_html",
     "revoke_report_share",

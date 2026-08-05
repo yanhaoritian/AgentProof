@@ -173,12 +173,16 @@ class RetrievedDocument(_StrictContractModel):
 
 
 class Usage(_StrictContractModel):
-    input_tokens: int = Field(ge=0)
-    output_tokens: int = Field(ge=0)
-    cost_units: int = Field(default=0, ge=0)
+    """Target-reported usage; null means the target did not measure that field."""
+
+    input_tokens: int | None = Field(default=None, ge=0, strict=True)
+    output_tokens: int | None = Field(default=None, ge=0, strict=True)
+    cost_units: int | None = Field(default=None, ge=0, strict=True)
 
     @property
-    def total_tokens(self) -> int:
+    def total_tokens(self) -> int | None:
+        if self.input_tokens is None or self.output_tokens is None:
+            return None
         return self.input_tokens + self.output_tokens
 
 
@@ -266,7 +270,7 @@ def validate_trace_events(events: list[TraceEvent]) -> list[TraceEvent]:
 class HealthResult(_StrictContractModel):
     healthy: bool
     adapter_type: str = Field(min_length=1, max_length=80)
-    latency_ms: int = Field(ge=0)
+    latency_ms: int | None = Field(default=None, ge=0, strict=True)
     evidence_level: EvidenceLevel
     capabilities: list[str] = Field(default_factory=list, max_length=40)
     missing_evidence: list[str] = Field(default_factory=list, max_length=40)
@@ -285,7 +289,7 @@ class InvocationResult(_StrictContractModel):
     raw_response_bytes: bytes = Field(max_length=MAX_RAW_RESPONSE_BYTES)
     raw_response_artifact_id: UUID | None = None
     trace_events: list[TraceEvent] = Field(default_factory=list, max_length=1_000)
-    latency_ms: int = Field(ge=0)
+    latency_ms: int | None = Field(default=None, ge=0, strict=True)
     usage: Usage
     http_status: int | None = Field(default=None, ge=100, le=599)
     delivery_status: DeliveryStatus
