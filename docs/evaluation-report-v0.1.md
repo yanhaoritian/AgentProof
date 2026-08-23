@@ -119,11 +119,86 @@ plaintext key was added to Git, Run, Job, Audit, Artifact, or report evidence. P
 deployment, external-user completion time, usability rate, demo video, Agent-quality
 percentage, and genuine Judge-human calibration remain `NOT_RECORDED` / `NOT_MEASURED`.
 
+## Current source checkpoint (not image-attested release, 2026-08-23)
+
+The following evidence applies to immutable application source commit
+`bc428b5b8caa2c1565fe27ac36cff7a8b63b41d4`, whose exact source content was verified
+before commit. It is intentionally not presented as an image-attested release: no new
+application-image digest, main-stack rebuild, release self-test, or same-image role
+attestation has been recorded for this checkpoint. The clean `0ab6b159...` application
+release above remains the latest image-attested release.
+
+This P0 checkpoint adds or hardens the following operator-facing contracts:
+
+- `scripts/local-up.ps1` provides a bounded one-command local startup path. It builds the
+  shared application image once, migrates, recreates roles without rebuilding, preserves
+  named data volumes, and can derive a narrow non-secret Target policy from an explicitly
+  supplied test Endpoint. It rejects ambient test/data-plane/provider/secret overrides and
+  never accepts or prints a credential.
+- `/health/ready` now requires PostgreSQL plus fresh, compatible `worker-control`,
+  `worker-runner`, and `scheduler` presence. Roles hold dedicated PostgreSQL advisory-lock
+  leases with a five-second heartbeat; missing, wholly stale, incompatible, mixed, or
+  malformed identities fail closed. Multiple live instances with the same compatible
+  identity remain ready. Presence exposes only role/capability status and a
+  one-way compatibility identity, not keys, raw URLs, hosts, PIDs, or secrets. Compose
+  waits are bounded and guided progress stops polling when a required role is unavailable,
+  while the durable task remains in PostgreSQL.
+- Missing optional CaseGen or Judge credentials no longer terminate the control worker.
+  Unavailable provider-dependent Jobs converge to fixed redacted errors, while rule-only
+  checking, diagnosis, aggregation, and Report v0.2 generation remain available. Runtime
+  descriptor mismatch remains a hard pre-network failure rather than a degraded mode.
+- Guided HTTP failure recovery resolves the exact frozen Dry Run/launch intent and creates
+  one new immutable TargetVersion. Browser-supplied Golden, baseline, scope, limits, Gate,
+  or Judge substitutions are ignored; Header and Secret fields are never copied or
+  reflected. Target URL validation continues through the unified SSRF validator.
+- Formal Runner and Day 4 processing verify the frozen Target configuration, adapter,
+  selected Case contracts, resource identities, and Secret-ref identity before Target,
+  Artifact, Checker, cache, or Judge access. A drifted input fails closed without exposing
+  content or hash values. Legacy Report v0.2 artifacts are read only through their original
+  checksum contract, then converted to a separately redacted response view; current report
+  checksums are not weakened.
+- Internally generated queue owners and free-form UI/Demo command or idempotency fragments
+  use a full-entropy letters-only encoding where their public contract permits it.
+  Guided operation IDs whose typed contract requires a canonical UUID remain UUIDs and are
+  resampled until the same strict validator accepts them. This prevents random machine
+  fragments from resembling a phone number while preserving the strict PII/credential
+  validator for all user-supplied identifiers.
+
+Final verification after the last fix used no API key, production Target, production
+Trace, or real user data:
+
+- Full unit suite: `1089 passed, 2 skipped` in 5.18 seconds. Both skips are Windows
+  directory-symlink hardening tests unavailable without symlink privilege.
+- Full isolated PostgreSQL integration suite: `126 passed, 1 skipped` in 309.41 seconds.
+  The skip is the bundled HTTP Target case that requires the Compose network.
+- Isolated Compose + Playwright: `3 passed` in 11.88 seconds. The added browser journey
+  used an explicitly `TEST-ONLY / NON-HUMAN / NON-PUBLIC` synthetic Golden and exercised
+  browser setup, real Compose DNS/HTTP Dry Run, durable guided launch, formal LIVE_HTTP
+  `SMOKE`, deterministic evaluation, Report v0.2 integrity validation, and automatic
+  report opening. Its dedicated containers, volumes, networks, and local images were
+  removed afterward.
+- A fresh isolated database passed `base -> head -> base -> head` at Alembic
+  `b4d9e7a1c206`; `alembic check` reported `No new upgrade operations detected`.
+- Python bytecode compilation, `git diff --check`, PowerShell AST parsing, and the local
+  Compose overlay configuration check passed.
+
+Two earlier full-integration attempts are retained as development evidence rather than
+silently discarded. One exposed an incorrect JSONL replay adapter-name comparison in the
+new frozen-input guard; another exposed an internally derived checksum fragment that
+randomly matched the generic phone-number detector. Both received focused regressions,
+the machine-identifier fix did not relax user input validation, and the complete final
+unit, PostgreSQL integration, and Compose browser suites above were rerun afterward.
+
+No external-user completion time, usability rate, Agent-quality percentage, public
+deployment, demo video, or genuine Judge-human agreement was measured by this checkpoint.
+Those outcomes remain `NOT_MEASURED` / `NOT_RECORDED`.
+
 ## P0 usability implementation and verification history
 
 The contracts below were recorded incrementally while the release was being built. Their
-focused counts overlap; the clean release evidence above is authoritative for the final
-full-suite and image result.
+focused counts overlap. The clean release section is authoritative only for the immutable
+`0ab6b159...` source/image evidence; the source checkpoint is authoritative for the newer
+but not yet image-attested full-suite counts.
 
 - Generic HTTP response evidence captured by AgentProof is separated from a Target's
   self-reported Trace. Final-output rules may use the captured response, while Trace-,
@@ -204,8 +279,8 @@ Non-additive verification checkpoints already completed during this working-tree
   automatically removed its dedicated containers, networks, volumes, and images.
 
 These focused counts overlap and must not be summed. The clean application release section
-above records the completed full-suite, migration, browser, image, readiness, and self-test
-evidence.
+records the `0ab6b159...` image-attested evidence; the source checkpoint separately records
+the newer committed-source full-suite, migration, and browser results.
 
 ## Fix log (local Meituan smoke)
 
