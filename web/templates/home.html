@@ -11,10 +11,19 @@
       并用规则、Judge 与人工复核共同解释是否出现回归。
     </p>
     <div class="landing-actions" aria-label="开始使用 AgentProof">
+      <form method="post" action="/ui/quick-demo/start" data-request-message="正在创建 Faulty 基线…">
+        <input type="hidden" name="generation_id" value="{{ quick_demo_generation_id|e }}">
+        <input type="hidden" name="idempotency_key" value="{{ quick_demo_idempotency_key|e }}">
+        <button class="button" type="submit">一键运行内置 Demo</button>
+      </form>
       <a class="button" href="/sample-report">查看样例报告</a>
+      <a class="button" href="/ui/test-my-agent">测试我的 Agent</a>
       <a class="button button--secondary" href="/ui/projects/new">创建评测项目</a>
     </div>
-    <p class="landing-assurance">先从内置 Demo 开始；无需连接生产系统，也不要提供真实用户数据或明文密钥。</p>
+    <p class="landing-assurance">
+      已完成一次正式 Human Gate 后，后续体验无需重复签署；无需连接生产系统，也不要提供真实用户数据或明文密钥。
+      <a href="/ui/quick-demo">查看快速体验边界</a>
+    </p>
   </header>
 
   <section class="landing-section" aria-labelledby="comparison-example-title">

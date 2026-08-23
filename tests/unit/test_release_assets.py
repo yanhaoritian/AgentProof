@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,6 +35,44 @@ def _top_level_block(compose: str, key: str) -> str:
     return match.group("body")
 
 
+def _render_local_compose(tmp_path: Path) -> dict[str, object]:
+    if shutil.which("docker") is None:
+        pytest.skip("Docker CLI is required to render the release Compose contract")
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("", encoding="utf-8")
+    process_env = os.environ.copy()
+    process_env.update(
+        {
+            "JUDGE_PROVIDER": "openai",
+            "JUDGE_MODEL": "synthetic-judge-v1",
+            "OPENAI_BASE_URL": "https://judge.example/v1",
+            "OPENAI_API_KEY": "synthetic-compose-key",
+        }
+    )
+    completed = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "--env-file",
+            str(empty_env),
+            "-f",
+            str(ROOT / "docker-compose.yml"),
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=ROOT,
+        env=process_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, "docker compose config failed"
+    rendered = json.loads(completed.stdout)
+    assert isinstance(rendered, dict)
+    return rendered
+
+
 def test_public_overlay_isolated_from_local_project_and_dotenv() -> None:
     overlay = _read("docker-compose.public.yml")
     base = _read("docker-compose.yml")
@@ -52,6 +96,9 @@ def test_compose_secrets_and_egress_are_role_scoped() -> None:
     assert "OPENAI_API_KEY" not in common
     assert "CASEGEN_PROVIDER" not in common
     assert "JUDGE_PROVIDER" not in common
+    assert "CONTROL_EVALUATOR_MODE" in common
+    assert "CONTROL_EVALUATOR_MODEL" in common
+    assert "CONTROL_EVALUATOR_BASE_URL" in common
 
     api = _service_block(base, "api")
     control = _service_block(base, "worker-control")
@@ -75,11 +122,14 @@ def test_compose_secrets_and_egress_are_role_scoped() -> None:
     public_runner = _top_level_block(public, "x-public-runner-environment")
     assert "SHARE_SIGNING_KEY" not in public_common
     assert "OPENAI_API_KEY" not in public_common
+    assert "CONTROL_EVALUATOR_MODE: template" in public_common
+    assert "CONTROL_EVALUATOR_MODEL: offline-exact-evidence-v1" in public_common
     assert "SHARE_SIGNING_KEY" in public_api
     assert "CASEGEN_PROVIDER" not in public_api
     assert "JUDGE_PROVIDER" not in public_api
     assert "CASEGEN_PROVIDER: template" in public_control
     assert "JUDGE_PROVIDER: template" in public_control
+    assert "JUDGE_MODEL: offline-exact-evidence-v1" in public_control
     assert "SHARE_SIGNING_KEY" not in public_control
     assert "SHARE_SIGNING_KEY" not in public_runner
     assert "OPENAI_API_KEY" not in public_runner
@@ -99,6 +149,32 @@ def test_compose_secrets_and_egress_are_role_scoped() -> None:
     assert "runner-egress" not in public_runner_service
     assert "not method GET HEAD" in caddy
     assert "respond @notReadOnly 405" in caddy
+
+
+def test_rendered_compose_shares_descriptor_without_sharing_judge_credentials(
+    tmp_path: Path,
+) -> None:
+    rendered = _render_local_compose(tmp_path)
+    services = rendered["services"]
+    assert isinstance(services, dict)
+    descriptor = {
+        "CONTROL_EVALUATOR_MODE": "openai",
+        "CONTROL_EVALUATOR_MODEL": "synthetic-judge-v1",
+        "CONTROL_EVALUATOR_BASE_URL": "https://judge.example/v1",
+    }
+    for service_name in ("api", "worker-runner", "worker-control"):
+        environment = services[service_name]["environment"]
+        for key, value in descriptor.items():
+            assert environment[key] == value
+
+    for service_name in ("api", "worker-runner", "migrate", "scheduler"):
+        environment = services[service_name]["environment"]
+        assert "OPENAI_API_KEY" not in environment
+        assert "JUDGE_PROVIDER" not in environment
+
+    control_environment = services["worker-control"]["environment"]
+    assert control_environment["OPENAI_API_KEY"] == "synthetic-compose-key"
+    assert control_environment["JUDGE_PROVIDER"] == "openai"
 
 
 def test_target_runtime_secret_example_injects_only_the_runner() -> None:

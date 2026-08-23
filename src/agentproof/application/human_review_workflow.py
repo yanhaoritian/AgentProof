@@ -251,13 +251,10 @@ def create_human_review(
 
     # The aggregate_run processor holds this same Run row lock while it reads
     # HumanReview facts and persists day5_aggregation. Whichever transaction
-    # commits first therefore defines the frozen input set: a committed review
-    # is visible to aggregation, while a review arriving after aggregation
-    # fails closed. Exact idempotent replays above remain read-only responses.
-    if "day5_aggregation" in dict(run.summary):
-        raise HumanReviewWorkflowError(
-            "human reviews are frozen after day5 aggregation"
-        )
+    # commits first defines the immutable Report input set. A later review is
+    # still valuable as an append-only calibration label, but it must never
+    # rewrite the already frozen Gate or Report.
+    applies_to_frozen_report = "day5_aggregation" not in dict(run.summary)
 
     _, checkers, judges, _ = _load_evaluation_rows(session, execution.id)
     automatic = _automatic_verdict(execution, judges)
@@ -361,6 +358,7 @@ def create_human_review(
             "original_verdict": automatic.value,
             "decision": review.decision,
             "review_round": review.review_round,
+            "applies_to_frozen_report": applies_to_frozen_report,
         },
     )
     append_run_event(
@@ -372,6 +370,7 @@ def create_human_review(
             "review_id": str(review.id),
             "decision": review.decision,
             "review_round": review.review_round,
+            "applies_to_frozen_report": applies_to_frozen_report,
         },
     )
     response = _review_payload(review, automatic)

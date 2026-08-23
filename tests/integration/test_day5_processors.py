@@ -46,6 +46,7 @@ from agentproof.infrastructure.db.models import (
 from agentproof.infrastructure.db.session import SessionLocal
 from agentproof.seed_demo import seed_demo
 from agentproof.services.aggregation import (
+    AutomaticFailureBasis,
     GateAggregationInput,
     GateAggregationResult,
     GateCaseFact,
@@ -412,6 +413,11 @@ def test_faulty_baseline_and_good_candidate_produce_diagnoses_comparison_and_rep
                         stable_key=stable_key,
                         severity="LOW",
                         automatic_outcome=tampered_outcome,
+                        automatic_failure_basis=(
+                            AutomaticFailureBasis.RULE
+                            if tampered_outcome == "FAIL"
+                            else None
+                        ),
                     )
                     for stable_key in candidate_run.frozen_snapshot[
                         "selected_case_stable_keys"

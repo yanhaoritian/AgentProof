@@ -33,7 +33,7 @@ from agentproof.adapters.judges.base import (
 )
 
 
-_DEFAULT_BASE_URL = "https://api.openai.com"
+DEFAULT_OPENAI_RESPONSES_BASE_URL = "https://api.openai.com"
 _RESPONSES_PATH = "/v1/responses"
 _TEMPERATURE = 0.0
 
@@ -72,7 +72,9 @@ def judge_output_json_schema() -> dict[str, Any]:
     return schema
 
 
-def _validated_base_url(value: str) -> str:
+def normalize_openai_responses_base_url(value: str) -> str:
+    """Return the exact HTTPS base URL shared by descriptor and runtime."""
+
     parsed = urlsplit(value)
     if parsed.scheme.lower() != "https":
         raise ValueError("OpenAI base_url must use HTTPS")
@@ -80,8 +82,40 @@ def _validated_base_url(value: str) -> str:
         raise ValueError("OpenAI base_url must contain a host and no user information")
     if parsed.query or parsed.fragment:
         raise ValueError("OpenAI base_url must not contain a query or fragment")
+    try:
+        host = parsed.hostname.encode("idna").decode("ascii").lower()
+        port = parsed.port
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError("OpenAI base_url contains an invalid host or port") from exc
+    authority_host = f"[{host}]" if ":" in host else host
+    authority = authority_host if port in {None, 443} else f"{authority_host}:{port}"
     path = parsed.path.rstrip("/")
-    return f"https://{parsed.netloc}{path}"
+    return f"https://{authority}{path}"
+
+
+def openai_responses_endpoint_sha256(base_url: str) -> str:
+    normalized = normalize_openai_responses_base_url(base_url)
+    return sha256_json(
+        {
+            "adapter_contract": "agentproof-openai-responses-judge-v1",
+            "base_url": normalized,
+            "responses_path": _RESPONSES_PATH,
+        }
+    )
+
+
+def openai_responses_evaluator_fingerprint(*, model: str, base_url: str) -> str:
+    normalized_model = model.strip()
+    if not normalized_model:
+        raise ValueError("Judge model must not be empty")
+    schema_sha256 = sha256_json(judge_output_json_schema())
+    return make_evaluator_fingerprint(
+        provider="openai_responses",
+        model=normalized_model,
+        temperature=_TEMPERATURE,
+        schema_sha256=schema_sha256,
+        provider_endpoint_sha256=openai_responses_endpoint_sha256(base_url),
+    )
 
 
 class OpenAIResponsesJudgeProvider:
@@ -92,7 +126,7 @@ class OpenAIResponsesJudgeProvider:
         *,
         model: str,
         api_key: str,
-        base_url: str = _DEFAULT_BASE_URL,
+        base_url: str = DEFAULT_OPENAI_RESPONSES_BASE_URL,
         timeout_seconds: float = 60.0,
         max_output_tokens: int = 2_000,
         max_response_bytes: int = 262_144,
@@ -113,18 +147,19 @@ class OpenAIResponsesJudgeProvider:
 
         self._model = model.strip()
         self._api_key = api_key.strip()
-        self._base_url = _validated_base_url(base_url)
+        self._base_url = normalize_openai_responses_base_url(base_url)
         self._timeout = httpx.Timeout(timeout_seconds)
         self._max_output_tokens = max_output_tokens
         self._max_response_bytes = max_response_bytes
         self._transport = transport
         self._schema = judge_output_json_schema()
         self._schema_sha256 = sha256_json(self._schema)
-        self._fingerprint = make_evaluator_fingerprint(
-            provider="openai_responses",
+        self._provider_endpoint_sha256 = openai_responses_endpoint_sha256(
+            self._base_url
+        )
+        self._fingerprint = openai_responses_evaluator_fingerprint(
             model=self._model,
-            temperature=_TEMPERATURE,
-            schema_sha256=self._schema_sha256,
+            base_url=self._base_url,
         )
 
     def __repr__(self) -> str:
@@ -140,6 +175,10 @@ class OpenAIResponsesJudgeProvider:
     @property
     def evaluator_fingerprint(self) -> str:
         return self._fingerprint
+
+    @property
+    def provider_endpoint_sha256(self) -> str:
+        return self._provider_endpoint_sha256
 
     def _request_payload(
         self,
@@ -347,4 +386,11 @@ class OpenAIResponsesJudgeProvider:
         raise AssertionError("unreachable Judge retry state")
 
 
-__all__ = ["OpenAIResponsesJudgeProvider", "judge_output_json_schema"]
+__all__ = [
+    "DEFAULT_OPENAI_RESPONSES_BASE_URL",
+    "OpenAIResponsesJudgeProvider",
+    "judge_output_json_schema",
+    "normalize_openai_responses_base_url",
+    "openai_responses_endpoint_sha256",
+    "openai_responses_evaluator_fingerprint",
+]

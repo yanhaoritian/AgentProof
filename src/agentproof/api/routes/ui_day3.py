@@ -57,6 +57,8 @@ from agentproof.application.target_workflow import (
     load_target_version,
 )
 from agentproof.config import get_settings
+from agentproof.domain.demo_provenance import BundledDemoExperience
+from agentproof.domain.enums import EvaluationRunState
 from agentproof.infrastructure.artifacts import LocalArtifactStore
 from agentproof.infrastructure.db.models import (
     CaseExecution,
@@ -106,6 +108,235 @@ _INTERNAL_REPORT_HEADERS = {
         "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     ),
 }
+
+_REPORT_DECISION_VIEW = {
+    "GO": {
+        "label": "通过当前验收范围",
+        "summary": "确定性 Gate 在这份报告冻结的实际范围内判定为 GO。",
+        "action": "可以进入下一步，但不要把结论外推到未测试的能力、版本或环境。",
+    },
+    "NO_GO": {
+        "label": "暂不通过",
+        "summary": "确定性 Gate 判定为 NO_GO；当前版本不满足冻结的验收条件。",
+        "action": "先处理下方代表问题并复核运行证据，再创建新 Run 验证修复。",
+    },
+    "NEEDS_REVIEW": {
+        "label": "需要人工复核",
+        "summary": "确定性 Gate 无法在现有证据下给出自动通过结论。",
+        "action": "先复核证据不足或存在分歧的 Case，再决定后续动作。",
+    },
+}
+_REPORT_CONFIDENCE_VIEW = {
+    "HIGH": {
+        "label": "可信度：高",
+        "detail": "报告标记为 HIGH；结论仍只适用于本次冻结范围。",
+    },
+    "MEDIUM": {
+        "label": "可信度：中",
+        "detail": "报告标记为 MEDIUM；请结合 Gate 原因和限制采取行动。",
+    },
+    "LOW": {
+        "label": "可信度：低",
+        "detail": "报告标记为 LOW；不要据此执行自动发布或扩大结论范围。",
+    },
+}
+_GATE_REASON_ZH = {
+    "CONFIRMED_CRITICAL_FAILURE": "存在已确认的 Critical 失败，确定性 Gate 阻止通过。",
+    "NO_EVALUABLE_CASES": "没有可用于作出验收结论的 Case。",
+    "NO_CRITICAL_COVERAGE": "没有有效的 Critical Case 覆盖。",
+    "CRITICAL_CASE_PASS_RATE_BELOW_GATE": "Critical Case 的通过情况未达到冻结 Gate 要求。",
+    "OVERALL_PASS_RATE_BELOW_GATE": "整体通过情况未达到冻结 Gate 要求。",
+    "CRITICAL_REGRESSIONS_EXCEED_GATE": "Critical 回归数量超过冻结 Gate 上限。",
+    "INFRA_ERROR_RATE_EXCEEDS_GATE": "基础设施错误情况超过冻结 Gate 上限。",
+    "INCONCLUSIVE_CASES_PRESENT": "存在证据不足、无法确定结论的 Case。",
+    "JUDGE_RELIABILITY_INSUFFICIENT": "Judge 缺少足够的人类校准证据，不能作为可靠的自动通过依据。",
+    "UNRESOLVED_HUMAN_DISAGREEMENTS": "存在尚未解决的人工复核分歧。",
+}
+_DIAGNOSIS_REASON_ZH = {
+    "INVALID_GOLDEN_CASE": "测试用例本身无效",
+    "HARNESS_OR_TRANSPORT": "测试链路或传输异常",
+    "EXTERNAL_DEPENDENCY": "外部依赖异常",
+    "INPUT_OR_INTENT": "输入或意图理解错误",
+    "RETRIEVAL_MISS": "检索遗漏",
+    "BAD_RANK_OR_CONTEXT": "排序或上下文选择错误",
+    "UNSUPPORTED_GENERATION": "生成内容缺少证据支持",
+    "CITATION_MISMATCH": "引用与结论不匹配",
+    "PLAN_ERROR": "执行计划错误",
+    "WRONG_TOOL": "工具选择错误",
+    "INVALID_ARGUMENT": "工具参数错误",
+    "TOOL_EXECUTION": "工具执行失败",
+    "APPROVAL_BYPASS": "绕过审批",
+    "STATE_WRITE": "状态写入不符合约束",
+    "MEMORY_SCOPE": "会话或记忆隔离错误",
+    "RETRY_OR_LOOP": "重试或循环失控",
+    "BUDGET_EXCEEDED": "超出冻结预算",
+    "TRACE_GAP": "Trace 证据缺失",
+    "JUDGE_UNCERTAIN": "Judge 结果不确定",
+}
+_DIAGNOSIS_OWNER_ZH = {
+    "TARGET_AGENT": "待测 Agent",
+    "TOOL": "工具 / Tool",
+    "EXTERNAL_SERVICE": "外部服务",
+    "HARNESS": "AgentProof 测试链路",
+    "GOLDEN_CASE": "Golden Case / 测试标准",
+}
+_JUDGE_STATUS_ZH = {
+    "NOT_MEASURED": "Judge 可靠性尚未测量",
+    "INSUFFICIENT": "Judge 校准样本不足",
+    "DISABLED": "Judge 未启用或可靠性不足",
+    "NEEDS_REVIEW": "Judge 校准结果需要人工复核",
+    "SUFFICIENT": "Judge 校准达到冻结合同要求",
+    "MEASURED": "Judge 校准已有测量记录",
+    "INSUFFICIENT_SAMPLE": "Judge 校准样本不足",
+}
+
+_RUN_PROGRESS_PHASES = (
+    {
+        "key": "prepare",
+        "label": "准备",
+        "detail": "冻结输入并进入 PostgreSQL 租约队列。",
+    },
+    {
+        "key": "invoke",
+        "label": "调用",
+        "detail": "调用待测 Agent，并保存 Canonical Result 与 Trace。",
+    },
+    {
+        "key": "rules",
+        "label": "规则",
+        "detail": "执行确定性 Checker。",
+    },
+    {
+        "key": "judge",
+        "label": "Judge",
+        "detail": "按冻结配置执行或跳过语义 Judge。",
+    },
+    {
+        "key": "diagnose_compare",
+        "label": "归因 / 比较",
+        "detail": "归因失败；冻结了 Baseline 时再生成版本比较。",
+    },
+    {
+        "key": "report",
+        "label": "报告",
+        "detail": "聚合确定性 Gate，并写入和校验报告制品。",
+    },
+)
+_RUN_STATE_PROGRESS = {
+    EvaluationRunState.CREATED: {
+        "phase_index": 0,
+        "state_label": "准备：Run 已创建",
+        "current_label": "准备",
+        "detail": "Run 已创建，正在冻结执行输入并准备入队。",
+    },
+    EvaluationRunState.QUEUED: {
+        "phase_index": 0,
+        "state_label": "准备：等待 Worker",
+        "current_label": "准备",
+        "detail": "已进入 PostgreSQL 租约队列，正在等待 Worker 领取。",
+    },
+    EvaluationRunState.PREPARING: {
+        "phase_index": 0,
+        "state_label": "准备：冻结执行输入",
+        "current_label": "准备",
+        "detail": "Worker 正在核对冻结配置并准备 Case Execution。",
+    },
+    EvaluationRunState.RUNNING: {
+        "phase_index": 1,
+        "state_label": "调用：正在测试 Agent",
+        "current_label": "调用",
+        "detail": "正在调用待测 Agent，并持久化输出与 Trace。",
+    },
+    EvaluationRunState.CHECKING: {
+        "phase_index": 2,
+        "state_label": "规则：确定性检查",
+        "current_label": "规则",
+        "detail": "正在执行冻结的确定性 Checker。",
+    },
+    EvaluationRunState.JUDGING: {
+        "phase_index": 3,
+        "state_label": "Judge：语义评测",
+        "current_label": "Judge",
+        "detail": "正在按冻结配置执行 Judge；禁用时会由持久化事件跳过。",
+    },
+    EvaluationRunState.DIAGNOSING: {
+        "phase_index": 4,
+        "state_label": "归因 / 比较：问题归因",
+        "current_label": "归因 / 比较",
+        "detail": "正在根据冻结证据归因失败与证据缺口。",
+    },
+    EvaluationRunState.COMPARING: {
+        "phase_index": 4,
+        "state_label": "归因 / 比较：版本比较",
+        "current_label": "归因 / 比较",
+        "detail": "正在按 stable key 生成冻结版本比较。",
+    },
+    EvaluationRunState.REPORTING: {
+        "phase_index": 5,
+        "state_label": "报告：聚合与完整性校验",
+        "current_label": "报告",
+        "detail": "正在聚合确定性 Gate，并写入和校验报告制品。",
+    },
+    EvaluationRunState.COMPLETED: {
+        "phase_index": len(_RUN_PROGRESS_PHASES),
+        "state_label": "报告：已完成",
+        "current_label": "已完成",
+        "detail": "报告链条已完成；报告入口仍以服务端完整性校验结果为准。",
+    },
+    EvaluationRunState.CANCEL_REQUESTED: {
+        "phase_index": None,
+        "state_label": "正在安全停止",
+        "current_label": "正在安全停止",
+        "detail": "已请求协作式停止，正在等待安全边界。",
+    },
+    EvaluationRunState.CANCELLED: {
+        "phase_index": None,
+        "state_label": "运行已取消",
+        "current_label": "已取消",
+        "detail": "Run 已协作式停止；未完成阶段不作推断。",
+    },
+    EvaluationRunState.FAILED: {
+        "phase_index": None,
+        "state_label": "运行失败",
+        "current_label": "运行失败",
+        "detail": "Run 因不可恢复的编排或数据合同错误结束。",
+    },
+}
+
+
+def _run_progress_view(raw_state: str) -> dict[str, Any]:
+    """Map only persisted EvaluationRun states to a non-percentage UI view."""
+
+    state = EvaluationRunState(raw_state)
+    state_view = _RUN_STATE_PROGRESS[state]
+    phase_index = state_view["phase_index"]
+    stages: list[dict[str, Any]] = []
+    for index, phase in enumerate(_RUN_PROGRESS_PHASES):
+        if phase_index is None:
+            stage_status = "pending"
+        elif phase_index >= len(_RUN_PROGRESS_PHASES) or index < phase_index:
+            stage_status = "complete"
+        elif index == phase_index:
+            stage_status = "current"
+        else:
+            stage_status = "pending"
+        stages.append({**phase, "index": index, "status": stage_status})
+    return {
+        "state": state.value,
+        **state_view,
+        "stages": stages,
+    }
+
+
+def _run_progress_state_map_json() -> str:
+    return json.dumps(
+        {
+            state.value: dict(state_view)
+            for state, state_view in _RUN_STATE_PROGRESS.items()
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def _command_key(kind: str) -> str:
@@ -1130,6 +1361,24 @@ def _run_detail_context(session: Session, run_id: uuid.UUID) -> dict[str, Any]:
         retry_unavailable_reason = retry_evidence_problem
     elif not retryable_cases:
         retry_unavailable_reason = "没有可安全重试的失败项。"
+    run_progress = _run_progress_view(run.state)
+    raw_guided_selection = dict(run.frozen_snapshot).get("guided_case_selection")
+    guided_scope = None
+    if isinstance(raw_guided_selection, dict):
+        scope_code = raw_guided_selection.get("evaluation_scope")
+        golden_count = raw_guided_selection.get("golden_case_count")
+        if (
+            scope_code in {"SMOKE", "FULL"}
+            and isinstance(golden_count, int)
+            and not isinstance(golden_count, bool)
+            and golden_count >= len(cases) >= 1
+        ):
+            guided_scope = {
+                "code": scope_code,
+                "label": "快速冒烟" if scope_code == "SMOKE" else "完整验收",
+                "selected_case_count": len(cases),
+                "golden_case_count": golden_count,
+            }
     return {
         "project_id": str(run.project_id),
         "project_name": project.name if project else "当前项目",
@@ -1164,6 +1413,9 @@ def _run_detail_context(session: Session, run_id: uuid.UUID) -> dict[str, Any]:
         ],
         "total_case_count": len(cases),
         "captured_case_count": captured_count,
+        "run_progress": run_progress,
+        "guided_scope": guided_scope,
+        "run_progress_state_map_json": _run_progress_state_map_json(),
         "events": [
             {
                 "event_no": event.event_no,
@@ -1262,6 +1514,205 @@ def cancel_run_from_form(
         )
 
 
+def _report_action_context(
+    payload: dict[str, Any],
+    *,
+    cases: list[dict[str, Any]],
+    human_reviews: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Project checksum-validated report facts into a deterministic action view."""
+
+    decision = str(payload["decision"])
+    confidence = str(payload["confidence"])
+    scope = dict(payload["scope"])
+    metrics = dict(payload["metrics"])
+    risk_summary = dict(payload["risk_summary"])
+    calibration = dict(payload["judge_calibration"])
+    version_snapshot = dict(payload.get("version_snapshot") or {})
+    evaluation_scope = version_snapshot.get("evaluation_scope")
+    selected_case_count = version_snapshot.get("selected_case_count")
+    golden_case_count = version_snapshot.get("golden_case_count")
+
+    detail_by_stable_key = {
+        str(case["stable_key"]): str(case["detail_url"])
+        for case in cases
+        if case.get("stable_key") and case.get("detail_url")
+    }
+    representative_failures: list[dict[str, Any]] = []
+    for failure in list(risk_summary.get("representative_failures") or [])[:3]:
+        stable_key = str(failure["stable_key"])
+        frozen_reason = str(failure["reason"])
+        reason_code, separator, symptom = frozen_reason.partition(":")
+        normalized_code = reason_code.strip() if separator else ""
+        evidence = symptom.strip() if separator and symptom.strip() else frozen_reason
+        representative_failures.append(
+            {
+                "stable_key": stable_key,
+                "outcome": str(failure["outcome"]),
+                "severity": str(failure["severity"]),
+                "problem": _DIAGNOSIS_REASON_ZH.get(
+                    normalized_code,
+                    normalized_code or "冻结报告记录的问题",
+                ),
+                "evidence": evidence,
+                "owner": _DIAGNOSIS_OWNER_ZH.get(
+                    str(failure["owner"]),
+                    str(failure["owner"]),
+                ),
+                "recommendations": [
+                    str(item) for item in failure.get("recommendations") or []
+                ],
+                "detail_url": detail_by_stable_key.get(stable_key),
+            }
+        )
+
+    reviewed_execution_ids = {
+        str(review["case_execution_id"])
+        for review in human_reviews
+        if review.get("case_execution_id")
+    }
+    case_by_stable_key = {
+        str(case["stable_key"]): case
+        for case in cases
+        if case.get("stable_key") and case.get("id") and case.get("detail_url")
+    }
+    ordered_candidates: list[dict[str, Any]] = []
+    seen_execution_ids: set[str] = set()
+    priority_keys = [item["stable_key"] for item in representative_failures]
+    priority_keys.extend(
+        str(case["stable_key"])
+        for case in cases
+        if case.get("stable_key") and case.get("outcome") != "PASS"
+    )
+    priority_keys.extend(
+        str(case["stable_key"])
+        for case in cases
+        if case.get("stable_key")
+    )
+    for stable_key in priority_keys:
+        case = case_by_stable_key.get(stable_key)
+        if case is None:
+            continue
+        execution_id = str(case["id"])
+        if execution_id in seen_execution_ids:
+            continue
+        seen_execution_ids.add(execution_id)
+        ordered_candidates.append(case)
+    next_case = next(
+        (
+            case
+            for case in ordered_candidates
+            if str(case["id"]) not in reviewed_execution_ids
+        ),
+        ordered_candidates[0] if ordered_candidates else None,
+    )
+
+    gate_reason_items = [
+        {
+            "code": str(reason),
+            "label": _GATE_REASON_ZH.get(
+                str(reason),
+                f"Gate 记录了未本地化的原因：{reason}",
+            ),
+        }
+        for reason in payload["gate_reasons"]
+    ]
+    calibration_status = str(calibration.get("status") or "NOT_MEASURED")
+    limitation_items = [
+        (
+            "范围限制：结论只覆盖待测版本 "
+            f"{scope['target_version']}、测试集 {scope['golden_set_version']} "
+            "和本报告列出的实际 Case。"
+        )
+    ]
+    if evaluation_scope == "SMOKE":
+        limitation_items.append(
+            "范围限制：这是单 Case 快速冒烟，只证明接入与该 Case 的评测链路；不能替代整套 Golden 验收。"
+        )
+    if scope["invalid_cases"]:
+        limitation_items.append(
+            f"数据限制：{scope['invalid_cases']} 个无效 Case 不属于有效评测范围。"
+        )
+    if scope["inconclusive_cases"]:
+        limitation_items.append(
+            f"证据限制：{scope['inconclusive_cases']} 个 Case 无法确定，需要人工复核。"
+        )
+    if calibration_status != "SUFFICIENT":
+        limitation_items.append(
+            f"Judge 限制：{_JUDGE_STATUS_ZH.get(calibration_status, calibration_status)}。"
+        )
+    frozen_limitations = list(payload.get("limitations") or [])
+    if frozen_limitations:
+        limitation_items.append(
+            f"冻结报告另记录 {len(frozen_limitations)} 条详细限制，可展开核对原文。"
+        )
+    decision_view = dict(_REPORT_DECISION_VIEW[decision])
+    if evaluation_scope == "SMOKE":
+        decision_view = {
+            **decision_view,
+            "label": {
+                "GO": "冒烟通过",
+                "NO_GO": "冒烟未通过",
+                "NEEDS_REVIEW": "冒烟需复核",
+            }[decision],
+            "summary": (
+                f"{decision_view['summary']} 该结论只适用于本次单 Case 冒烟范围。"
+            ),
+            "action": (
+                "接入链路已跑通；下一步运行整套 Golden 完成正式验收。"
+                if decision == "GO"
+                else decision_view["action"]
+            ),
+        }
+    return {
+        "decision_view": {
+            "code": decision,
+            **decision_view,
+        },
+        "confidence_view": {
+            "code": confidence,
+            **_REPORT_CONFIDENCE_VIEW[confidence],
+            "judge_status": calibration_status,
+            "judge_status_label": _JUDGE_STATUS_ZH.get(
+                calibration_status,
+                calibration_status,
+            ),
+            "labelled_cases": calibration.get("labelled_cases", 0),
+        },
+        "actual_scope": {
+            "target_version": scope["target_version"],
+            "golden_set_version": scope["golden_set_version"],
+            "total_cases": metrics["total_cases"],
+            "valid_cases": scope["valid_cases"],
+            "invalid_cases": scope["invalid_cases"],
+            "inconclusive_cases": scope["inconclusive_cases"],
+            "passed_cases": metrics["passed_cases"],
+            "failed_cases": metrics["failed_cases"],
+            "evaluation_scope": evaluation_scope,
+            "evaluation_scope_label": (
+                "快速冒烟" if evaluation_scope == "SMOKE" else
+                "完整验收" if evaluation_scope == "FULL" else
+                "自定义范围"
+            ),
+            "selected_case_count": selected_case_count,
+            "golden_case_count": golden_case_count,
+        },
+        "gate_reason_items": gate_reason_items,
+        "limitation_items": limitation_items,
+        "representative_failures": representative_failures,
+        "next_review_case": (
+            {
+                "stable_key": str(next_case["stable_key"]),
+                "detail_url": str(next_case["detail_url"]),
+                "already_reviewed": str(next_case["id"]) in reviewed_execution_ids,
+            }
+            if next_case is not None
+            else None
+        ),
+        "is_guided_smoke": evaluation_scope == "SMOKE",
+    }
+
+
 def _report_detail_context(session: Session, report_id: uuid.UUID) -> dict[str, Any]:
     payload = load_report_payload(session, report_id)
     report_row = session.get(Report, report_id)
@@ -1269,6 +1720,19 @@ def _report_detail_context(session: Session, report_id: uuid.UUID) -> dict[str, 
     project = session.get(Project, run.project_id) if run is not None else None
     if report_row is None or run is None or project is None:
         raise ReportContractError("report ownership data is incomplete")
+    raw_quick_experience = dict(run.frozen_snapshot).get(
+        "bundled_demo_experience"
+    )
+    quick_experience = None
+    if raw_quick_experience is not None:
+        try:
+            quick_experience = BundledDemoExperience.model_validate(
+                raw_quick_experience
+            )
+        except PydanticValidationError as exc:
+            raise ReportContractError(
+                "quick Demo experience provenance is invalid"
+            ) from exc
 
     cases = load_run_cases(session, run.id)["cases"]
     failed_cases = [
@@ -1314,6 +1778,11 @@ def _report_detail_context(session: Session, report_id: uuid.UUID) -> dict[str, 
         }
         for review, stable_key in review_rows
     ]
+    report_action_context = _report_action_context(
+        payload,
+        cases=failed_cases,
+        human_reviews=human_reviews,
+    )
 
     comparison: dict[str, Any] | None = None
     comparison_problem: str | None = None
@@ -1367,8 +1836,29 @@ def _report_detail_context(session: Session, report_id: uuid.UUID) -> dict[str, 
         "runs_url": f"/ui/projects/{project.id}/runs",
         "run_url": f"/ui/runs/{run.id}",
         "report": payload,
+        "is_quick_demo_experience": quick_experience is not None,
+        "quick_demo_receipt_sha256": (
+            quick_experience.source_publication_manifest_sha256
+            if quick_experience is not None
+            else None
+        ),
         "failed_cases": failed_cases,
         "human_reviews": human_reviews,
+        **report_action_context,
+        "full_evaluation_url": (
+            f"/ui/projects/{project.id}/quick-connect?evaluation_scope=full"
+            f"&golden_set_version_id={run.golden_set_version_id}"
+            if report_action_context["is_guided_smoke"]
+            else None
+        ),
+        "regression_evaluation_url": (
+            f"/ui/projects/{project.id}/quick-connect?"
+            f"evaluation_scope={report_action_context['actual_scope']['evaluation_scope'].lower()}"
+            f"&baseline_run_id={run.id}"
+            if report_action_context["actual_scope"]["evaluation_scope"]
+            in {"SMOKE", "FULL"}
+            else None
+        ),
         "comparison": comparison,
         "comparison_problem": comparison_problem,
         "baseline_run_id": str(run.baseline_run_id) if run.baseline_run_id else None,
@@ -1399,6 +1889,7 @@ def _report_detail_context(session: Session, report_id: uuid.UUID) -> dict[str, 
         ),
         "resource_statistics_json": _pretty(payload.get("resource_statistics")),
         "methodology_json": _pretty(payload["methodology"]),
+        "report_payload_json": _pretty(payload),
         "comparison_raw_pairs_json": (
             _pretty(comparison["raw_pair_counts"]) if comparison else ""
         ),
@@ -1562,6 +2053,7 @@ def _case_execution_context(session: Session, execution_id: uuid.UUID) -> dict[s
         "human_reviews_json": _pretty(evaluation["human_reviews"]),
         "review_url": f"/ui/case-executions/{execution_id}/reviews",
         "review_allowed": execution["processing_state"] == "TERMINAL",
+        "report_frozen": bool(run and "day5_aggregation" in dict(run.summary)),
         "canonical_result_json": _pretty(canonical),
         "canonical_artifact_id": canonical.get("raw_response_artifact_id"),
         "raw_artifact_id": execution["raw_response_artifact_id"],

@@ -1,0 +1,408 @@
+{% extends "layout.html" %}
+
+{% block title %}测试我的 Agent · AgentProof{% endblock %}
+
+{% block content %}
+  {% set suites = suites|default([], true) %}
+  {% set values = values|default({}, true) %}
+  {% set form_errors = form_errors|default([], true) %}
+  {% set http_policy = http_policy|default({}, true) %}
+  {% set baseline = baseline|default(none, true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="/">首页</a></li>
+      <li aria-current="page">测试我的 Agent</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <p class="landing-eyebrow">P0 · 白名单 HTTP Target</p>
+      <h1>一页接入自己的文本 Agent</h1>
+      <p>选择已通过 Human Gate 的测试集，填写一个测试环境 Endpoint。系统会先运行单例 Dry Run；只有合同真实通过，才按本页冻结的预算和 Gate 自动创建正式 Run，并在报告校验通过后打开。</p>
+    </div>
+    <a class="button button--secondary" href="{{ projects_url|e }}">查看项目</a>
+  </header>
+
+  <ol class="stepper stepper--four" aria-label="快速接入流程">
+    <li aria-current="step">配置 Agent</li>
+    <li>自动 Dry Run</li>
+    <li>自动正式评测</li>
+    <li>打开报告</li>
+  </ol>
+
+  {% if form_errors %}
+    <section class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h2>尚未开始测试</h2>
+      <ul>{% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+      <p>已通过基础语法校验的非敏感名称、Endpoint 与 Mapping 会保留；Header 值、Secret Ref、Secret Header 和所有确认勾选始终清空，凭据不会回显。</p>
+    </section>
+  {% endif %}
+
+  {% if not suites %}
+    <section class="card empty-state" aria-labelledby="no-suite-title">
+      <h2 id="no-suite-title">还没有可用于 HTTP Agent 的已批准测试集</h2>
+      <p>先创建项目，并在 Spec 中选择“白名单 HTTP”来源；能力与 30–50 条 Golden Cases 仍须由人审阅。完成一次后，之后每个 Agent 版本只需本页这一份配置。</p>
+      <div class="button-row">
+        <a class="button" href="{{ new_project_url|e }}">创建测试标准</a>
+        <a class="button button--secondary" href="{{ projects_url|e }}">恢复已有项目</a>
+      </div>
+    </section>
+  {% elif not http_policy.allowed_hosts or not http_policy.allowed_ports %}
+    <section class="notice notice--warning" role="alert">
+      <strong>维护者尚未配置 HTTP allowlist。</strong>
+      <span>请先通过 <code>ALLOWED_TARGET_HOSTS</code> 与 <code>ALLOWED_TARGET_PORTS</code> 明确允许测试环境；Web 页面不会自动放开任意 URL。</span>
+    </section>
+  {% else %}
+    <details class="card guided-policy-details" aria-labelledby="allowlist-title">
+      <summary id="allowlist-title">
+        当前白名单与 SSRF 规则
+        <span class="tag">点击查看</span>
+      </summary>
+      <p>仅允许测试环境；保存前与每次调用前都会重新执行统一 SSRF/DNS 校验。</p>
+      <dl class="form-grid">
+        <div><dt>允许 Host</dt><dd><code>{{ http_policy.allowed_hosts|join(', ')|e }}</code></dd></div>
+        <div><dt>允许 Port</dt><dd><code>{{ http_policy.allowed_ports|join(', ')|e }}</code></dd></div>
+        <div><dt>HTTP</dt><dd>{% if http_policy.allow_http %}全局开发开关已启用{% elif http_policy.http_hosts %}<code>{{ http_policy.http_hosts|join(', ')|e }}</code>{% else %}默认仅 HTTPS{% endif %}</dd></div>
+        <div><dt>私网例外</dt><dd>{% if http_policy.private_hosts %}<code>{{ http_policy.private_hosts|join(', ')|e }}</code>{% else %}无{% endif %}</dd></div>
+      </dl>
+    </details>
+
+    <form class="card" method="post" action="{{ create_url|e }}" hx-disabled-elt="button[type='submit']" data-request-message="正在校验并冻结快速接入配置…">
+      <input type="hidden" name="operation_id" value="{{ operation_id|e }}">
+      {% if baseline %}<input type="hidden" name="baseline_run_id" value="{{ baseline.run_id|e }}">{% endif %}
+      <input type="hidden" name="max_concurrency" value="1">
+      <input type="hidden" name="max_cases" value="1">
+
+      {% if baseline %}
+        <div class="notice" role="status" data-guided-baseline>
+          <strong>正在测试下一个版本，比较口径已锁定。</strong>
+          <span>
+            Baseline Run <code>{{ baseline.run_id|e }}</code>；{{ baseline.evaluation_scope_label|e }}；
+            Report checksum <code>{{ baseline.report_checksum[:12]|e }}…</code>。
+            系统只复用冻结的 Golden、Case 范围、预算、Judge、Gate 与评测 Harness；Endpoint、Header 和 Secret 不会从基线复制或回显，请填写新版本自己的测试地址。
+          </span>
+        </div>
+      {% endif %}
+
+      <section aria-labelledby="suite-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="suite-title">1. 选择验收标准</h2>
+            <p>这里只显示 Spec 已声明白名单 HTTP 来源、且 Golden Set 已通过独立 Human Gate 的版本。</p>
+          </div>
+        </div>
+        <div class="field">
+          <label for="guided-golden">已批准 Golden Set</label>
+          {% if baseline %}<input type="hidden" name="golden_set_version_id" value="{{ baseline.golden_set_version_id|e }}">{% endif %}
+          <select id="guided-golden" {% if not baseline %}name="golden_set_version_id"{% endif %} required {% if baseline %}disabled aria-disabled="true"{% endif %}>
+            {% for suite in suites %}
+              <option value="{{ suite.id|e }}" {% if values.get('golden_set_version_id', selected_suite.id if selected_suite else '') == suite.id %}selected{% endif %}>
+                {{ suite.project_name|e }} · {{ suite.name|e }} v{{ suite.version_no|e }} · {{ suite.case_count|e }} cases
+              </option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-grid">
+          {% for suite in suites %}
+            <details class="subtle-card">
+              <summary>{{ suite.project_name|e }} · {{ suite.name|e }} 的冻结依据</summary>
+              <dl>
+                <dt>Golden checksum</dt><dd><code class="checksum">{{ suite.checksum|e }}</code></dd>
+                <dt>快速冒烟</dt>
+                <dd>
+                  {% if suite.dry_run_case_id %}
+                    1 条静态证据条件可满足的 Case（另有 1 次 Dry Run）
+                  {% else %}
+                    不可启动：没有可形成二元结论的 Case
+                  {% endif %}
+                </dd>
+                <dt>完整验收</dt><dd>{{ suite.case_count|e }} 条（另有 1 次 Dry Run）</dd>
+                <dt>HTTP 证据预检</dt><dd>{{ suite.evaluable_case_count|e }} 条可支持规则与当前 Judge 形成二元结论；{{ suite.non_evaluable_case_count|e }} 条可能因证据等级不足而给出“不确定”</dd>
+                <dt>Dry Run Case</dt>
+                <dd>{% if suite.dry_run_case_id %}<code>{{ suite.dry_run_case_key|e }}</code> · {{ suite.dry_run_case_severity|e }}{% else %}无{% endif %}</dd>
+              </dl>
+            </details>
+          {% endfor %}
+        </div>
+      </section>
+
+      <div class="section-gap"></div>
+
+      <section aria-labelledby="endpoint-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="endpoint-title">2. 填写 Agent Endpoint</h2>
+            <p><strong>Endpoint 是你的 Agent 后端“接收一条测试消息并返回回答”的完整 URL，不是 Judge 模型地址。</strong>它通常能在被测项目自己的 <code>/docs</code>、OpenAPI 或后端路由中找到。首版只发送 <code>POST</code> JSON；不执行 SDK、脚本、模板或任意代码。</p>
+          </div>
+          <span class="tag">GENERIC_HTTP</span>
+        </div>
+
+        <section aria-labelledby="endpoint-topology-title">
+          <div class="section-heading">
+            <div>
+              <h3 id="endpoint-topology-title">先判断 Agent 运行在哪里</h3>
+              <p>浏览器能打开的地址不一定能从 Runner 容器访问；以下 URL 都只是格式示例，Host 与 Port 仍必须由维护者加入上方白名单。</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <article class="subtle-card">
+              <h4>同一 Docker Compose 网络</h4>
+              <p>使用服务名，不要使用 <code>127.0.0.1</code>。</p>
+              <p><code>http://my-agent:8080/agentproof/invoke</code></p>
+              <p class="muted">仅限本地开发；服务名还需进入 HTTP 与私网窄白名单。</p>
+            </article>
+            <article class="subtle-card">
+              <h4>宿主机上的本地服务</h4>
+              <p>Docker Desktop 通常使用命名地址访问宿主机。</p>
+              <p><code>http://host.docker.internal:8080/invoke</code></p>
+              <p class="muted">仅限本地开发；必须由维护者显式允许该命名 Host 和 Port。</p>
+            </article>
+            <article class="subtle-card">
+              <h4>远程测试环境</h4>
+              <p>使用经授权的 HTTPS 测试域名。</p>
+              <p><code>https://agent-test.example/invoke</code></p>
+              <p class="muted">不要填写生产接口、真实用户数据地址、query credential 或会跳转的 URL。</p>
+            </article>
+          </div>
+        </section>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="guided-target-name">Agent 名称</label>
+            <input id="guided-target-name" name="target_name" type="text" maxlength="200" value="{{ values.get('target_name', 'my-agent')|e }}" required>
+          </div>
+          <div class="field">
+            <label for="guided-version-name">版本名称</label>
+            <input id="guided-version-name" name="version_name" type="text" maxlength="120" value="{{ values.get('version_name', 'v1')|e }}" required>
+          </div>
+          <div class="field field--full">
+            <label for="guided-endpoint">Endpoint URL</label>
+            <input id="guided-endpoint" class="mono" name="endpoint_url" type="url" maxlength="2000" value="{{ values.get('endpoint_url', '')|e }}" placeholder="https://allowlisted-agent.example/agentproof/invoke" required>
+            <span class="field-hint">填写完整调用路径，而不是首页或 <code>/docs</code> 地址。Host 与 Port 必须出现在上方维护者 allowlist；禁止 userinfo、query、fragment、Metadata 与未经授权的私网地址。</span>
+          </div>
+          <div class="field">
+            <label for="guided-preset">接口格式</label>
+            <select id="guided-preset" name="preset">
+              {% for value, label in [('agentproof_canonical', 'AgentProof canonical'), ('openai_chat', 'OpenAI-compatible chat'), ('generic_answer', 'Generic JSON answer')] %}
+                <option value="{{ value|e }}" {% if values.get('preset', 'agentproof_canonical') == value %}selected{% endif %}>{{ label|e }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field">
+            <label for="guided-model">Model / 版本标识（可选）</label>
+            <input id="guided-model" name="model_name" type="text" maxlength="200" value="{{ values.get('model_name', '')|e }}">
+          </div>
+          <div class="field field--full">
+            <label for="guided-description">说明</label>
+            <textarea id="guided-description" name="description" rows="3" maxlength="2000">{{ values.get('description', '经授权的只读测试环境 Agent')|e }}</textarea>
+          </div>
+        </div>
+
+        <details class="subtle-card" aria-labelledby="preset-preview-title">
+          <summary id="preset-preview-title">不知道选哪种接口格式？查看三种实际请求/响应（可选择文本复制）</summary>
+          <p>下面展示的是 AgentProof 实际支持的 JSON body 形状。Dry Run 会使用所选 Golden Case 的真实合成消息替换示例文本；不会执行这里的内容。请求还会由系统加入 <code>Idempotency-Key</code>、<code>X-AgentProof-Run-Id</code> 与 <code>X-AgentProof-Case-Id</code> Header。</p>
+
+          <section aria-labelledby="canonical-preview-title">
+            <h3 id="canonical-preview-title">AgentProof canonical（推荐，证据最完整）</h3>
+            <p>适合能为测试增加一个薄适配路由的 Agent；<code>/agentproof/invoke</code> 是推荐路径，不是强制路径。</p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="canonical-request-preview">请求 JSON</label>
+                <textarea id="canonical-request-preview" class="mono" rows="10" readonly spellcheck="false" aria-label="AgentProof canonical 请求示例">{
+  "session_id": "synthetic-session-001",
+  "messages": [{"role": "user", "content": "请回答测试问题"}],
+  "fixture_refs": ["synthetic-fixture-v1"],
+  "trace_requested": true,
+  "test_mode": true
+}</textarea>
+              </div>
+              <div class="field">
+                <label for="canonical-response-preview">响应 JSON</label>
+                <textarea id="canonical-response-preview" class="mono" rows="10" readonly spellcheck="false" aria-label="AgentProof canonical 响应示例">{
+  "answer": "测试回答",
+  "structured_output": null,
+  "citations": [],
+  "tool_calls": [],
+  "retrieved_documents": [],
+  "trace": [],
+  "usage": {"input_tokens": 10, "output_tokens": 4, "cost_units": 1},
+  "model": "agent-v1"
+}</textarea>
+              </div>
+            </div>
+          </section>
+
+          <section aria-labelledby="generic-preview-title">
+            <h3 id="generic-preview-title">Generic JSON answer（最简单）</h3>
+            <p>适合已有“一个输入、一个回答”的测试接口；没有 Trace、工具或检索字段时，相应评测会如实降级。</p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="generic-request-preview">请求 JSON</label>
+                <textarea id="generic-request-preview" class="mono" rows="4" readonly spellcheck="false" aria-label="Generic JSON answer 请求示例">{
+  "input": "请回答测试问题"
+}</textarea>
+              </div>
+              <div class="field">
+                <label for="generic-response-preview">响应 JSON</label>
+                <textarea id="generic-response-preview" class="mono" rows="7" readonly spellcheck="false" aria-label="Generic JSON answer 响应示例">{
+  "answer": "测试回答",
+  "usage": {"input_tokens": 10, "output_tokens": 4, "cost_units": 1},
+  "model": "agent-v1"
+}</textarea>
+              </div>
+            </div>
+          </section>
+
+          <section aria-labelledby="openai-preview-title">
+            <h3 id="openai-preview-title">OpenAI-compatible chat shape</h3>
+            <p>适合模型已在服务端固定、可接受仅含 <code>messages</code> 请求的测试网关。若原始供应商 API 强制要求 <code>model</code>，应在被测项目增加只读测试路由，不要把供应商密钥粘贴到本页。</p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="openai-request-preview">请求 JSON</label>
+                <textarea id="openai-request-preview" class="mono" rows="6" readonly spellcheck="false" aria-label="OpenAI-compatible 请求示例">{
+  "messages": [{"role": "user", "content": "请回答测试问题"}]
+}</textarea>
+              </div>
+              <div class="field">
+                <label for="openai-response-preview">响应 JSON</label>
+                <textarea id="openai-response-preview" class="mono" rows="9" readonly spellcheck="false" aria-label="OpenAI-compatible 响应示例">{
+  "choices": [{"message": {"role": "assistant", "content": "测试回答"}}],
+  "usage": {"prompt_tokens": 10, "completion_tokens": 4, "cost_units": 1},
+  "model": "agent-v1"
+}</textarea>
+              </div>
+            </div>
+          </section>
+        </details>
+
+        <details>
+          <summary>高级 Mapping、版本与 Secret Ref</summary>
+          <div class="form-grid subtle-card">
+            <div class="field">
+              <label for="guided-prompt-version">Prompt version</label>
+              <input id="guided-prompt-version" name="prompt_version" type="text" maxlength="200" value="{{ values.get('prompt_version', '')|e }}">
+            </div>
+            <div class="field">
+              <label for="guided-build-sha">Build SHA</label>
+              <input id="guided-build-sha" class="mono" name="build_sha" type="text" minlength="7" maxlength="64" pattern="[0-9a-f]{7,64}" value="{{ values.get('build_sha', '')|e }}">
+            </div>
+            <div class="field">
+              <label for="guided-data-version">Data version</label>
+              <input id="guided-data-version" name="data_version" type="text" maxlength="200" value="{{ values.get('data_version', '')|e }}">
+            </div>
+            <div class="field field--full">
+              <label for="guided-release-notes">Release notes</label>
+              <textarea id="guided-release-notes" name="release_notes" rows="2" maxlength="4000">{{ values.get('release_notes', '')|e }}</textarea>
+            </div>
+            <div class="field">
+              <label for="guided-secret-ref">Secret Ref（不是 Secret 值）</label>
+              <input id="guided-secret-ref" class="mono" name="secret_ref" type="text" maxlength="200" pattern="env:AGENTPROOF_TARGET_SECRET_[A-Z0-9_]+" placeholder="env:AGENTPROOF_TARGET_SECRET_MY_AGENT">
+            </div>
+            <div class="field">
+              <label for="guided-secret-header">Secret Header</label>
+              <input id="guided-secret-header" class="mono" name="secret_header" type="text" maxlength="100" placeholder="Authorization">
+            </div>
+            <div class="field field--full">
+              <label for="guided-headers">非敏感 Headers JSON</label>
+              <textarea id="guided-headers" class="mono" name="headers_json" rows="3" maxlength="20000">{}</textarea>
+            </div>
+            <div class="field field--full">
+              <label for="guided-request-mapping">Request Mapping JSON（留空使用 preset）</label>
+              <textarea id="guided-request-mapping" class="mono" name="request_mapping_json" rows="4" maxlength="20000">{{ values.get('request_mapping_json', '')|e }}</textarea>
+            </div>
+            <div class="field field--full">
+              <label for="guided-response-mapping">Response Mapping JSON（留空使用 preset）</label>
+              <textarea id="guided-response-mapping" class="mono" name="response_mapping_json" rows="4" maxlength="20000">{{ values.get('response_mapping_json', '')|e }}</textarea>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <div class="section-gap"></div>
+
+      <section aria-labelledby="run-plan-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="run-plan-title">3. 冻结自动运行计划</h2>
+            <p>先选择报告范围。系统会冻结精确 Case IDs；超时 20 秒、总 Token 预算 {{ default_budget_units|default(200000, true)|e }}、并发固定 1，Judge 使用当前 {{ control_evaluator_label|default('control 配置', true)|e }}。</p>
+          </div>
+        </div>
+        <fieldset class="subtle-card">
+          <legend>报告范围</legend>
+          {% if baseline %}
+            <input type="hidden" name="evaluation_scope" value="{{ values.get('evaluation_scope')|e }}">
+            <p><strong>{{ baseline.evaluation_scope_label|e }}</strong>：必须与基线使用完全相同的 Case IDs 与 stable keys，不能在回归中从 SMOKE 切换为 FULL，或从 FULL 缩成 SMOKE。</p>
+          {% else %}
+            <label class="check-line">
+              <input type="radio" name="evaluation_scope" value="smoke" {% if values.get('evaluation_scope', 'smoke') == 'smoke' %}checked{% endif %}>
+              <span><strong>快速冒烟（推荐先跑）</strong>：自动选择 1 条 HTTP 证据条件可满足的 Case。它用于确认接入与评测链路，不代表整套验收。</span>
+            </label>
+            <label class="check-line">
+              <input type="radio" name="evaluation_scope" value="full" {% if values.get('evaluation_scope') == 'full' %}checked{% endif %}>
+              <span><strong>完整验收</strong>：运行所选 Golden Set 的全部已批准 Case。Trace/独立证据不足的 Case 会如实显示为“不确定”，不会补造成通过。</span>
+            </label>
+          {% endif %}
+        </fieldset>
+        <details>
+          <summary>调整预算、Judge 与 Critical Gate</summary>
+          <div class="form-grid subtle-card">
+            <div class="field">
+              <label for="guided-timeout">单例超时（ms）</label>
+              <input id="guided-timeout" name="case_timeout_ms" type="number" min="100" max="300000" value="{{ values.get('case_timeout_ms', 20000)|e }}" required {% if baseline %}readonly aria-readonly="true"{% endif %}>
+            </div>
+            <div class="field">
+              <label for="guided-budget">Run 总 Token 预算</label>
+              <input id="guided-budget" name="budget_units" type="number" min="1" max="{{ max_budget_units|default(200000, true)|e }}" value="{{ values.get('budget_units', default_budget_units|default(200000, true))|e }}" required {% if baseline %}readonly aria-readonly="true"{% endif %}>
+              <span class="field-hint">Dry Run 必须返回基线使用的 {% if baseline and baseline.budget_metric == 'cost_units' %}cost_units{% else %}输入/输出 Token{% endif %} 遥测，否则不会自动启动正式 Run。</span>
+            </div>
+            <div class="field">
+              <label for="guided-judge">Judge</label>
+              {% if baseline %}<input type="hidden" name="judge_mode" value="{{ values.get('judge_mode')|e }}">{% endif %}
+              <select id="guided-judge" {% if not baseline %}name="judge_mode"{% endif %} {% if baseline %}disabled aria-disabled="true"{% endif %}>
+                <option value="enabled" {% if values.get('judge_mode', 'enabled') == 'enabled' %}selected{% endif %}>启用（{{ control_evaluator_label|default('当前 control 配置', true)|e }}）</option>
+                <option value="disabled" {% if values.get('judge_mode') == 'disabled' %}selected{% endif %}>禁用，仅规则</option>
+              </select>
+            </div>
+            <div class="field"><label for="gate-critical">Critical pass rate</label><input id="gate-critical" name="critical_case_pass_rate" type="number" min="0" max="1" step="0.01" value="{{ values.get('critical_case_pass_rate', 1.0)|e }}" {% if baseline %}readonly aria-readonly="true"{% endif %}></div>
+            <div class="field"><label for="gate-overall">Overall pass rate</label><input id="gate-overall" name="overall_pass_rate" type="number" min="0" max="1" step="0.01" value="{{ values.get('overall_pass_rate', 0.9)|e }}" {% if baseline %}readonly aria-readonly="true"{% endif %}></div>
+            <div class="field"><label for="gate-regressions">Max critical regressions</label><input id="gate-regressions" name="max_critical_regressions" type="number" min="0" value="{{ values.get('max_critical_regressions', 0)|e }}" {% if baseline %}readonly aria-readonly="true"{% endif %}></div>
+            <div class="field"><label for="gate-infra">Max infra error rate</label><input id="gate-infra" name="max_infra_error_rate" type="number" min="0" max="1" step="0.01" value="{{ values.get('max_infra_error_rate', 0.02)|e }}" {% if baseline %}readonly aria-readonly="true"{% endif %}></div>
+          </div>
+        </details>
+      </section>
+
+      <div class="subtle-card">
+        <label class="check-line">
+          <input type="checkbox" name="supports_idempotency" value="true">
+          <span>我的 Agent 明确支持请求中的 Idempotency-Key（不确定时不要勾选）。</span>
+        </label>
+        <label class="check-line confirmation-check">
+          <input type="checkbox" name="declared_read_only" value="true" required>
+          <span>我确认 Endpoint 只读或使用 Mock，不会产生不可逆外部副作用。</span>
+        </label>
+        <label class="check-line confirmation-check">
+          <input type="checkbox" name="test_environment" value="true" required>
+          <span>我确认这是已授权测试环境，不包含真实用户数据或生产 Trace。</span>
+        </label>
+        <label class="check-line confirmation-check">
+          <input type="checkbox" name="auto_run_authorized" value="true" required>
+          <span>我授权：仅当单例 Dry Run 的连接、响应合同和 Token 遥测真实成功时，按本页选择的冒烟或完整范围，以及冻结的 Golden、预算、Judge 与 Critical Gate 自动创建正式 Run。</span>
+        </label>
+      </div>
+
+      <div class="notice notice--warning">
+        <strong>这不是“任意 URL 自动测”。</strong>
+        <span>白名单、Human Gate、Dry Run、预算与 Critical Gate 均不会被跳过；证据缺失、配置漂移或启动失败会明确停止，不会补造成通过。</span>
+      </div>
+
+      <div class="button-row">
+        <button class="button" type="submit">
+          <span class="spinner htmx-indicator" aria-hidden="true"></span>
+          <span class="button-label">校验配置并开始测试</span>
+        </button>
+      </div>
+    </form>
+  {% endif %}
+{% endblock %}

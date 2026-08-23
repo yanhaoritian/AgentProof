@@ -20,13 +20,20 @@ from agentproof.adapters.judges.base import (
     validate_decision_for_request,
 )
 from agentproof.adapters.judges.openai_responses import (
+    DEFAULT_OPENAI_RESPONSES_BASE_URL,
     OpenAIResponsesJudgeProvider,
     judge_output_json_schema,
+    normalize_openai_responses_base_url,
+    openai_responses_endpoint_sha256,
+    openai_responses_evaluator_fingerprint,
 )
 from agentproof.adapters.judges.template import TemplateJudgeProvider
 from agentproof.adapters.judges.factory import (
     JudgeConfigurationError,
+    JudgeEvaluatorDescriptor,
     JudgeRuntime,
+    build_control_judge_runtime,
+    build_judge_descriptor,
     build_judge_runtime,
 )
 
@@ -43,16 +50,23 @@ __all__ = [
     "JudgeRunStatus",
     "JudgeScore",
     "JudgeVerdict",
+    "DEFAULT_OPENAI_RESPONSES_BASE_URL",
     "OpenAIResponsesJudgeProvider",
     "RubricLevel",
     "SemanticRubric",
     "TemplateJudgeProvider",
     "JudgeConfigurationError",
+    "JudgeEvaluatorDescriptor",
     "JudgeRuntime",
+    "build_control_judge_runtime",
+    "build_judge_descriptor",
     "build_judge_runtime",
     "judge_output_json_schema",
     "make_evaluator_fingerprint",
     "make_judge_cache_key",
+    "normalize_openai_responses_base_url",
+    "openai_responses_endpoint_sha256",
+    "openai_responses_evaluator_fingerprint",
     "render_judge_input",
     "validate_decision_for_request",
 ]

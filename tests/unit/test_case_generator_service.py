@@ -11,6 +11,7 @@ from agentproof.services.case_generator import (
     CheckerType,
     DeterministicChecker,
     TemplateCaseGenProvider,
+    compile_checker_plan,
     validate_case_generation,
 )
 from agentproof.services.spec_normalizer import Severity, normalize_spec_text
@@ -87,6 +88,68 @@ def test_template_provider_supports_p0_upper_bound_without_duplicate_keys() -> N
 
     assert len(result.cases) == 50
     assert len({case.stable_key for case in result.cases}) == 50
+
+
+def test_template_checker_plans_compile_against_runtime_parameter_contract() -> None:
+    spec = normalize_spec_text(PRD)
+    result = asyncio.run(TemplateCaseGenProvider().generate_cases(spec))
+
+    for case in result.cases:
+        compiled = compile_checker_plan(case.checker_plan)
+        assert [item.checker_key for item in compiled] == [
+            item.checker_key for item in case.checker_plan
+        ]
+
+    trace_cases = [
+        case
+        for case in result.cases
+        if case.checker_plan[0].checker_type is CheckerType.TRACE_SEQUENCE
+    ]
+    assert len(trace_cases) == 2
+    for case in trace_cases:
+        assertion = case.model_dump(mode="json")["checker_plan"][0]["assertion"]
+        assert "minimum_count" not in assertion
+        assert "maximum_count" not in assertion
+
+    token_case = next(case for case in result.cases if "budget_tokens" in case.labels)
+    token_assertion = token_case.model_dump(mode="json")["checker_plan"][0][
+        "assertion"
+    ]
+    assert token_assertion["target"] == "usage.total_tokens"
+    assert token_assertion["expected_values"] == ["4096"]
+
+
+def test_cross_validation_rejects_trace_count_fields_runtime_does_not_accept() -> None:
+    spec = normalize_spec_text(PRD)
+    result = asyncio.run(TemplateCaseGenProvider().generate_cases(spec))
+    changed = result.model_copy(deep=True)
+    trace_case = next(
+        case
+        for case in changed.cases
+        if case.checker_plan[0].checker_type is CheckerType.TRACE_SEQUENCE
+    )
+    trace_case.checker_plan[0].assertion.minimum_count = 1
+    trace_case.checker_plan[0].assertion.maximum_count = 1
+
+    with pytest.raises(
+        CaseGenerationContractError,
+        match="INVALID_CHECKER_PARAMETERS",
+    ):
+        validate_case_generation(changed, spec)
+
+
+def test_cross_validation_rejects_symbolic_budget_limit() -> None:
+    spec = normalize_spec_text(PRD)
+    result = asyncio.run(TemplateCaseGenProvider().generate_cases(spec))
+    changed = result.model_copy(deep=True)
+    token_case = next(case for case in changed.cases if "budget_tokens" in case.labels)
+    token_case.checker_plan[0].assertion.expected_values = ["frozen_limit"]
+
+    with pytest.raises(
+        CaseGenerationContractError,
+        match="INVALID_CHECKER_PARAMETERS",
+    ):
+        validate_case_generation(changed, spec)
 
 
 @pytest.mark.parametrize("count", [0, 29, 51])

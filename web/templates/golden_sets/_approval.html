@@ -93,11 +93,12 @@
       <strong>版本已批准并锁定。</strong>
       <span>{% if approved_by|default('', true) %}批准人：{{ approved_by|e }}。{% endif %}{% if approved_at|default('', true) %}批准时间：{{ approved_at|e }}。{% endif %}</span>
     </div>
-    {% if clone_golden_set_url|default('', true) %}
-      <div class="button-row">
+    <div class="button-row">
+      {% if clone_golden_set_url|default('', true) %}
         <a class="button button--secondary" href="{{ clone_golden_set_url|e }}">复制为新版本</a>
-      </div>
-    {% endif %}
+      {% endif %}
+      <a class="button" href="{{ targets_url|default('#', true)|e }}">{{ targets_label|default('下一步：配置待测应用', true)|e }}</a>
+    </div>
   {% elif gs_state == 'DRAFT' %}
     <p class="muted">请先完成用例编辑并提交审核。草稿不能批准，也不能用于正式版本比较。</p>
   {% else %}

@@ -10,6 +10,9 @@ class RunLimits(BaseModel):
     max_concurrency: int = Field(default=5, ge=1, le=5)
     case_timeout_ms: int = Field(default=20_000, ge=100, le=300_000)
     budget_units: int = Field(default=200_000, ge=1)
+    # Existing API requests and frozen Runs remain cost-based unless callers
+    # explicitly opt into Canonical input/output token metering.
+    budget_metric: Literal["cost_units", "total_tokens"] = "cost_units"
 
 
 class GatePolicyInput(BaseModel):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from starlette.requests import Request
 
 from agentproof.api.routes import ui_day3
 from agentproof.application.report_access import ReportNotFoundError
+from agentproof.domain.enums import EvaluationRunState
 
 
 def _request(path: str) -> Request:
@@ -154,6 +156,8 @@ def test_run_templates_expose_optional_baseline_report_comparison_and_retry_api(
             "events": [],
             "captured_case_count": 1,
             "total_case_count": 1,
+            "run_progress": ui_day3._run_progress_view("COMPLETED"),
+            "run_progress_state_map_json": ui_day3._run_progress_state_map_json(),
             "cancel_allowed": False,
             "report": {
                 "id": report_id,
@@ -181,9 +185,115 @@ def test_run_templates_expose_optional_baseline_report_comparison_and_retry_api(
         },
     )
     assert f'href="/ui/reports/{report_id}"' in detail_html
+    assert "data-validated-report-link" in detail_html
     assert f'href="/ui/reports/{report_id}#comparison"' in detail_html
     assert f'action="/v1/runs/{run_id}/retry"' in detail_html
     assert 'data-idempotency-key="ui-day3-run-retry-test"' in detail_html
+
+
+def test_run_detail_keeps_streaming_after_capture_and_refreshes_for_validated_report() -> None:
+    run_id = str(uuid.uuid4())
+    detail_html = _render(
+        "runs/detail.html",
+        {
+            "project_name": "Synthetic project",
+            "runs_url": "/ui/projects/project/runs",
+            "run": {
+                "id": run_id,
+                "state": "CHECKING",
+                "mode": "DEMO",
+                "created_at": "2026-08-05T00:00:00+00:00",
+                "updated_at": "2026-08-05T00:01:00+00:00",
+                "baseline_run_id": None,
+                "retry_of_run_id": None,
+            },
+            "target_name": "Demo",
+            "target_version_name": "v1",
+            "golden_set_name": "Golden",
+            "cases": [],
+            "events": [],
+            "captured_case_count": 1,
+            "total_case_count": 1,
+            "run_progress": ui_day3._run_progress_view("CHECKING"),
+            "run_progress_state_map_json": ui_day3._run_progress_state_map_json(),
+            "cancel_allowed": False,
+            "report": None,
+            "report_problem": None,
+            "comparison": None,
+            "comparison_problem": None,
+            "comparison_pending": False,
+            "retry_allowed": False,
+            "retryable_cases": [],
+            "retry_unavailable_reason": "Run 尚未完成。",
+            "events_url": f"/v1/runs/{run_id}/events",
+            "limits_json": "{}",
+            "gate_policy_json": "{}",
+            "snapshot_json": "{}",
+            "summary_json": "{}",
+        },
+    )
+
+    assert 'data-watch-run="true"' in detail_html
+    assert "当前阶段：<span id=\"run-stage-label\">规则</span>" in detail_html
+    assert "正在执行冻结的确定性 Checker" in detail_html
+    assert detail_html.count("data-run-stage=") == 6
+    assert '<progress id="run-progress"' not in detail_html
+    assert "次级执行信息：Runner 已捕获 1 / 1 条" in detail_html
+    assert "不按耗时、Case 条数或预测值生成百分比" in detail_html
+    assert "updateRunProgress(data.state)" in detail_html
+    assert 'id="auto-open-report"' in detail_html
+    assert "报告通过完整性校验后自动打开" in detail_html
+    assert (
+        'const terminalEvents = new Set(["run.completed", "run.cancelled", "run.failed"]);'
+        in detail_html
+    )
+    assert '"run.capture_completed", "run.checkers_dispatched"' in detail_html
+    assert '"run.completed", "run.cancelled", "run.failed"' in detail_html
+    assert "window.location.reload()" in detail_html
+    assert "window.location.assign(validatedReportLink.href)" in detail_html
+
+
+def test_run_progress_projection_covers_every_persisted_state_without_percentages() -> None:
+    state_map = json.loads(ui_day3._run_progress_state_map_json())
+    assert set(state_map) == {state.value for state in EvaluationRunState}
+
+    expected_phase_indexes = {
+        "CREATED": 0,
+        "QUEUED": 0,
+        "PREPARING": 0,
+        "RUNNING": 1,
+        "CHECKING": 2,
+        "JUDGING": 3,
+        "DIAGNOSING": 4,
+        "COMPARING": 4,
+        "REPORTING": 5,
+        "COMPLETED": 6,
+        "CANCEL_REQUESTED": None,
+        "CANCELLED": None,
+        "FAILED": None,
+    }
+    for state, phase_index in expected_phase_indexes.items():
+        view = ui_day3._run_progress_view(state)
+        assert view["phase_index"] == phase_index
+        assert [stage["label"] for stage in view["stages"]] == [
+            "准备",
+            "调用",
+            "规则",
+            "Judge",
+            "归因 / 比较",
+            "报告",
+        ]
+        assert "percent" not in view
+        assert "percentage" not in view
+
+    assert all(
+        stage["status"] == "complete"
+        for stage in ui_day3._run_progress_view("COMPLETED")["stages"]
+    )
+    assert all(
+        stage["status"] == "pending"
+        for stage in ui_day3._run_progress_view("FAILED")["stages"]
+    )
 
 
 def test_run_form_passes_selected_baseline_to_create_run(monkeypatch) -> None:
@@ -261,9 +371,124 @@ def test_retry_ui_uses_frozen_effective_verdict_keys_not_automatic_outcomes(
     assert problem is None
 
 
+def test_report_action_projection_translates_frozen_facts_and_caps_failures() -> None:
+    execution_ids = [str(uuid.uuid4()) for _ in range(4)]
+    cases = [
+        {
+            "id": execution_ids[index],
+            "stable_key": f"CASE-{index + 1:03d}",
+            "outcome": "FAIL",
+            "detail_url": f"/ui/case-executions/{execution_ids[index]}",
+        }
+        for index in range(4)
+    ]
+    payload = {
+        "decision": "NO_GO",
+        "confidence": "HIGH",
+        "gate_reasons": [
+            "CONFIRMED_CRITICAL_FAILURE",
+            "JUDGE_RELIABILITY_INSUFFICIENT",
+        ],
+        "scope": {
+            "target_version": "candidate-v2",
+            "golden_set_version": "golden-v1",
+            "valid_cases": 4,
+            "invalid_cases": 0,
+            "inconclusive_cases": 0,
+        },
+        "metrics": {
+            "total_cases": 4,
+            "passed_cases": 0,
+            "failed_cases": 4,
+        },
+        "risk_summary": {
+            "representative_failures": [
+                {
+                    "stable_key": f"CASE-{index + 1:03d}",
+                    "outcome": "FAIL",
+                    "severity": "CRITICAL" if index == 0 else "HIGH",
+                    "reason": "WRONG_TOOL: 冻结证据显示调用了错误工具",
+                    "owner": "TARGET_AGENT",
+                    "recommendations": ["限制工具 allowlist"],
+                }
+                for index in range(4)
+            ]
+        },
+        "judge_calibration": {
+            "status": "NOT_MEASURED",
+            "labelled_cases": 0,
+        },
+    }
+
+    projected = ui_day3._report_action_context(
+        payload,
+        cases=cases,
+        human_reviews=[{"case_execution_id": execution_ids[0]}],
+    )
+
+    assert projected["decision_view"]["label"] == "暂不通过"
+    assert projected["confidence_view"]["label"] == "可信度：高"
+    assert projected["gate_reason_items"][0]["label"].startswith(
+        "存在已确认的 Critical 失败"
+    )
+    assert len(projected["representative_failures"]) == 3
+    assert projected["representative_failures"][0] == {
+        "stable_key": "CASE-001",
+        "outcome": "FAIL",
+        "severity": "CRITICAL",
+        "problem": "工具选择错误",
+        "evidence": "冻结证据显示调用了错误工具",
+        "owner": "待测 Agent",
+        "recommendations": ["限制工具 allowlist"],
+        "detail_url": f"/ui/case-executions/{execution_ids[0]}",
+    }
+    assert projected["next_review_case"]["stable_key"] == "CASE-002"
+    assert projected["next_review_case"]["already_reviewed"] is False
+
+
+def test_report_action_projection_discloses_one_case_smoke_scope() -> None:
+    payload = {
+        "decision": "GO",
+        "confidence": "MEDIUM",
+        "gate_reasons": [],
+        "scope": {
+            "target_version": "candidate-v2",
+            "golden_set_version": "golden-v1",
+            "valid_cases": 1,
+            "invalid_cases": 0,
+            "inconclusive_cases": 0,
+        },
+        "metrics": {"total_cases": 1, "passed_cases": 1, "failed_cases": 0},
+        "risk_summary": {"representative_failures": []},
+        "judge_calibration": {"status": "NOT_MEASURED", "labelled_cases": 0},
+        "version_snapshot": {
+            "evaluation_scope": "SMOKE",
+            "selected_case_count": 1,
+            "golden_case_count": 30,
+        },
+    }
+
+    projected = ui_day3._report_action_context(
+        payload,
+        cases=[],
+        human_reviews=[],
+    )
+
+    assert projected["is_guided_smoke"] is True
+    assert projected["decision_view"]["label"] == "冒烟通过"
+    assert "下一步运行整套 Golden" in projected["decision_view"]["action"]
+    assert projected["actual_scope"]["evaluation_scope_label"] == "快速冒烟"
+    assert projected["actual_scope"]["golden_case_count"] == 30
+    assert any(
+        "不能替代整套 Golden 验收" in item
+        for item in projected["limitation_items"]
+    )
+
+
 def test_internal_report_template_has_five_sections_and_no_store_headers() -> None:
     report_id = str(uuid.uuid4())
     run_id = str(uuid.uuid4())
+    golden_id = str(uuid.uuid4())
     malicious = '<script>window.reportEvidenceExecuted=true</script>'
     context = {
         "project_name": "Synthetic project",
@@ -279,6 +504,63 @@ def test_internal_report_template_has_five_sections_and_no_store_headers() -> No
             "gate_reasons": [malicious],
             "limitations": [],
             "baseline_version_snapshot": None,
+        },
+        "decision_view": {
+            "code": "NO_GO",
+            "label": "暂不通过",
+            "summary": "冻结报告判定当前版本不通过。",
+            "action": "先复核代表问题，再运行新的评测。",
+        },
+        "confidence_view": {
+            "label": "可信度：高",
+            "detail": "只适用于本次冻结范围。",
+            "judge_status_label": "Judge 可靠性尚未测量",
+            "labelled_cases": 0,
+        },
+        "actual_scope": {
+            "target_version": "candidate-v2",
+            "golden_set_version": "golden-v1",
+            "total_cases": 1,
+            "valid_cases": 1,
+            "invalid_cases": 0,
+            "inconclusive_cases": 0,
+            "passed_cases": 0,
+            "failed_cases": 1,
+            "evaluation_scope": "SMOKE",
+            "evaluation_scope_label": "快速冒烟",
+            "golden_case_count": 30,
+        },
+        "is_guided_smoke": True,
+        "full_evaluation_url": (
+            "/ui/projects/project/quick-connect?evaluation_scope=full"
+            f"&golden_set_version_id={golden_id}"
+        ),
+        "regression_evaluation_url": (
+            f"/ui/projects/project/quick-connect?evaluation_scope=smoke"
+            f"&baseline_run_id={run_id}"
+        ),
+        "gate_reason_items": [
+            {
+                "code": "CONFIRMED_CRITICAL_FAILURE",
+                "label": "存在已确认的 Critical 失败。",
+            }
+        ],
+        "representative_failures": [
+            {
+                "stable_key": "CASE-001",
+                "outcome": "FAIL",
+                "severity": "CRITICAL",
+                "problem": "工具选择错误",
+                "evidence": malicious,
+                "owner": "待测 Agent",
+                "recommendations": ["修正工具选择"],
+                "detail_url": "/ui/case-executions/case-1",
+            }
+        ],
+        "next_review_case": {
+            "stable_key": "CASE-001",
+            "detail_url": "/ui/case-executions/case-1",
+            "already_reviewed": False,
         },
         "failed_cases": [],
         "human_reviews": [],
@@ -307,6 +589,7 @@ def test_internal_report_template_has_five_sections_and_no_store_headers() -> No
         "comparison_raw_pairs_json": "",
         "comparison_categories_json": "",
         "comparison_statistics_json": "",
+        "report_payload_json": '{"decision":"NO_GO"}',
     }
 
     response = ui_day3._render_internal_report(_request(f"/ui/reports/{report_id}"), context)
@@ -323,8 +606,45 @@ def test_internal_report_template_has_five_sections_and_no_store_headers() -> No
         assert f'id="{anchor}"' in html
     assert f'action="/v1/reports/{report_id}/shares"' in html
     assert f'href="/v1/reports/{report_id}/download?format=json"' in html
+    assert "行动概览" in html
+    assert "本次实际范围" in html
+    assert "这是快速冒烟报告，不是完整验收" in html
+    assert "Golden 共 30 条" in html
+    assert "evaluation_scope=full" in html
+    assert f"golden_set_version_id={golden_id}" in html
+    assert "用相同冒烟范围测试下一版本" in html
+    assert f"baseline_run_id={run_id}" in html
+    assert (
+        f"evaluation_scope=full&amp;baseline_run_id={run_id}" not in html
+    )
+    assert "可信度与限制" in html
+    assert "为什么得到这个结论" in html
+    assert "存在已确认的 Critical 失败。" in html
+    assert html.count("data-representative-failure") == 1
+    for label in ("问题", "证据", "责任方", "建议"):
+        assert f"<dt>{label}</dt>" in html
+    assert 'href="/ui/case-executions/case-1">复核下一个 Case</a>' in html
+    assert "<details data-advanced-evidence>" in html
+    assert "高级证据：查看 checksum 校验后的原始结构化 JSON" in html
+    assert "报告完成后追加的人工复核用于 Judge 校准和后续 Run" in html
     assert malicious not in html
     assert "&lt;script&gt;window.reportEvidenceExecuted=true&lt;/script&gt;" in html
+
+    context["is_guided_smoke"] = False
+    context["actual_scope"]["evaluation_scope"] = "FULL"
+    context["actual_scope"]["evaluation_scope_label"] = "完整验收"
+    context["full_evaluation_url"] = None
+    context["regression_evaluation_url"] = (
+        f"/ui/projects/project/quick-connect?evaluation_scope=full"
+        f"&baseline_run_id={run_id}"
+    )
+    full_response = ui_day3._render_internal_report(
+        _request(f"/ui/reports/{report_id}"),
+        context,
+    )
+    full_html = full_response.body.decode("utf-8")
+    assert "用相同完整范围测试下一版本" in full_html
+    assert f"baseline_run_id={run_id}" in full_html
 
 
 def test_ui_api_forms_send_idempotency_headers() -> None:

@@ -19,6 +19,12 @@ from agentproof.api.schemas.targets import (
     TargetVersionCreate,
 )
 from agentproof.application.artifacts import register_artifact
+from agentproof.application.guided_http_run import (
+    GUIDED_HTTP_RUN_INTENT_KEY,
+    GuidedHttpRunIntent,
+    validate_guided_http_run_intent,
+    validating_guided_http_run_receipt,
+)
 from agentproof.domain.checksums import canonical_sha256
 from agentproof.domain.enums import JobState, TargetVersionState
 from agentproof.domain.state_machines import transition_target_version
@@ -350,6 +356,7 @@ def enqueue_target_validation(
     idempotency_key: str,
     actor_id: str,
     request_id: str | None,
+    guided_run_intent: GuidedHttpRunIntent | None = None,
 ) -> TargetWriteResult:
     version = session.scalar(
         select(TargetVersion)
@@ -364,6 +371,10 @@ def enqueue_target_validation(
         raise TargetWorkflowError("target dependencies are missing")
 
     request_payload = command.model_dump(mode="json")
+    if guided_run_intent is not None:
+        request_payload[GUIDED_HTTP_RUN_INTENT_KEY] = (
+            guided_run_intent.model_dump(mode="json")
+        )
     request_hash = canonical_request_hash(request_payload)
     route_key = f"POST /v1/target-versions/{version.id}/validate"
     stored = find_stored_response(
@@ -380,6 +391,19 @@ def enqueue_target_validation(
     if version.state == TargetVersionState.VALIDATING.value:
         raise TargetWorkflowError("target validation is already in progress")
 
+    if guided_run_intent is not None:
+        validate_guided_http_run_intent(
+            session,
+            intent=guided_run_intent,
+            target_version=version,
+            allowed_target_states=frozenset(
+                {
+                    TargetVersionState.DRAFT.value,
+                    TargetVersionState.VALIDATION_FAILED.value,
+                }
+            ),
+        )
+
     test_case = session.get(TestCase, command.test_case_id)
     golden = (
         session.get(GoldenSetVersion, test_case.golden_set_version_id)
@@ -388,6 +412,20 @@ def enqueue_target_validation(
     )
     if golden is None or golden.project_id != project.id:
         raise TargetWorkflowError("Dry Run case does not belong to target project")
+    if (
+        guided_run_intent is not None
+        and golden.id != guided_run_intent.golden_set_version_id
+    ):
+        raise TargetWorkflowError(
+            "guided HTTP Dry Run case does not belong to the frozen Golden Set"
+        )
+    if (
+        guided_run_intent is not None
+        and test_case.id not in guided_run_intent.selected_case_ids
+    ):
+        raise TargetWorkflowError(
+            "guided HTTP Dry Run case is not in the frozen evaluation scope"
+        )
 
     if version.state == TargetVersionState.VALIDATION_FAILED.value:
         failed = TargetVersionState(version.state)
@@ -420,23 +458,34 @@ def enqueue_target_validation(
         "status": "RUNNING",
         "test_case_id": str(test_case.id),
     }
+    if guided_run_intent is not None:
+        version.last_validation["guided_run"] = (
+            validating_guided_http_run_receipt(
+                guided_run_intent
+            ).model_dump(mode="json")
+        )
     dedupe_key = hashlib.sha256(
         (
             f"{version.id}:{test_case.id}:execute_case:dry_run:"
             f"{TARGET_VALIDATION_STAGE_VERSION}:{validation_no}"
         ).encode("utf-8")
     ).hexdigest()
+    job_payload: dict[str, Any] = {
+        "operation": "validate_target",
+        "target_version_id": str(version.id),
+        "test_case_id": str(test_case.id),
+        "stage_version": TARGET_VALIDATION_STAGE_VERSION,
+        "validation_no": validation_no,
+    }
+    if guided_run_intent is not None:
+        job_payload[GUIDED_HTTP_RUN_INTENT_KEY] = (
+            guided_run_intent.model_dump(mode="json")
+        )
     job = Job(
         workspace_id=project.workspace_id,
         run_id=None,
         kind="execute_case",
-        payload_json={
-            "operation": "validate_target",
-            "target_version_id": str(version.id),
-            "test_case_id": str(test_case.id),
-            "stage_version": TARGET_VALIDATION_STAGE_VERSION,
-            "validation_no": validation_no,
-        },
+        payload_json=job_payload,
         state=JobState.READY.value,
         dedupe_key=dedupe_key,
         priority=50,
@@ -456,7 +505,15 @@ def enqueue_target_validation(
         before_state=previous.value,
         after_state=version.state,
         request_id=request_id,
-        details={"job_id": str(job.id), "test_case_id": str(test_case.id)},
+        details={
+            "job_id": str(job.id),
+            "test_case_id": str(test_case.id),
+            **(
+                {"guided_run_operation_id": str(guided_run_intent.operation_id)}
+                if guided_run_intent is not None
+                else {}
+            ),
+        },
     )
     append_audit(
         session,
@@ -549,6 +606,16 @@ def finish_target_validation(
     safe_validation["status"] = "SUCCEEDED" if succeeded else "FAILED"
     version.last_validation = safe_validation
     version.validated_at = datetime.now(UTC)
+    guided_receipt = safe_validation.get("guided_run")
+    guided_details = (
+        {
+            "guided_run_operation_id": guided_receipt.get("operation_id"),
+            "guided_run_status": guided_receipt.get("status"),
+            "guided_run_error_code": guided_receipt.get("error_code"),
+        }
+        if isinstance(guided_receipt, dict)
+        else {}
+    )
     append_audit(
         session,
         workspace_id=project.workspace_id,
@@ -566,6 +633,7 @@ def finish_target_validation(
         details={
             "evidence_level": safe_validation.get("evidence_level"),
             "missing_evidence": safe_validation.get("missing_evidence", []),
+            **guided_details,
         },
     )
     session.flush()

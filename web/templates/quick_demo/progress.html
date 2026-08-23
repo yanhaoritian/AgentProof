@@ -1,0 +1,28 @@
+{% extends "layout.html" %}
+
+{% block title %}Demo 运行中 · AgentProof{% endblock %}
+
+{% block content %}
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="/">首页</a></li>
+      <li><a href="/ui/quick-demo">快速体验</a></li>
+      <li aria-current="page">运行进度</li>
+    </ol>
+  </nav>
+  <header class="page-heading">
+    <div>
+      <p class="landing-eyebrow">Faulty → Good</p>
+      <h1>正在生成真实比较报告</h1>
+      <p>可以保持此页打开；状态由数据库恢复，页面会在报告通过完整性校验后自动进入结果。</p>
+    </div>
+  </header>
+  {% if load_error|default('', true) %}
+    <section class="error-summary" role="alert">
+      <h2>无法读取快速体验</h2>
+      <p>{{ load_error|e }}</p>
+    </section>
+  {% else %}
+    {% include "quick_demo/_progress.html" %}
+  {% endif %}
+{% endblock %}

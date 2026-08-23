@@ -241,17 +241,23 @@ def make_evaluator_fingerprint(
     model: str,
     temperature: float,
     schema_sha256: str | None = None,
+    provider_endpoint_sha256: str | None = None,
 ) -> str:
-    return sha256_json(
-        {
-            "provider": provider,
-            "model": model,
-            "temperature": temperature,
-            "prompt_version": JUDGE_PROMPT_VERSION,
-            "prompt_sha256": JUDGE_PROMPT_SHA256,
-            "schema_sha256": schema_sha256 or judge_decision_schema_sha256(),
-        }
-    )
+    payload: dict[str, JsonValue] = {
+        "provider": provider,
+        "model": model,
+        "temperature": temperature,
+        "prompt_version": JUDGE_PROMPT_VERSION,
+        "prompt_sha256": JUDGE_PROMPT_SHA256,
+        "schema_sha256": schema_sha256 or judge_decision_schema_sha256(),
+    }
+    # Preserve the existing template fingerprint while binding network-backed
+    # evaluators to the normalized provider endpoint.  A silent gateway/vendor
+    # switch must create a different evaluator identity even if the model label
+    # happens to remain unchanged.
+    if provider_endpoint_sha256 is not None:
+        payload["provider_endpoint_sha256"] = provider_endpoint_sha256
+    return sha256_json(payload)
 
 
 def make_judge_cache_key(request: JudgeRequest, evaluator_fingerprint: str) -> str:

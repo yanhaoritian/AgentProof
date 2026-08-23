@@ -109,9 +109,37 @@ def _version_snapshot() -> ReportVersionSnapshot:
         judge_enabled=False,
         agentproof_code_sha="7" * 40,
         agentproof_image_digest="sha256:" + "8" * 64,
+        budget_metric="total_tokens",
         limits={"concurrency": 1},
         run_created_at=datetime(2026, 8, 5, tzinfo=UTC),
     )
+
+
+def test_report_snapshot_requires_honest_guided_scope_counts() -> None:
+    smoke = _version_snapshot().model_copy(
+        update={
+            "evaluation_scope": "SMOKE",
+            "selected_case_count": 1,
+            "golden_case_count": 30,
+        }
+    )
+    assert ReportVersionSnapshot.model_validate(smoke.model_dump()).evaluation_scope == "SMOKE"
+
+    with pytest.raises(ValidationError, match="SMOKE report scope"):
+        ReportVersionSnapshot.model_validate(
+            {
+                **smoke.model_dump(mode="python"),
+                "selected_case_count": 2,
+            }
+        )
+
+    with pytest.raises(ValidationError, match="FULL report scope"):
+        ReportVersionSnapshot.model_validate(
+            {
+                **smoke.model_dump(mode="python"),
+                "evaluation_scope": "FULL",
+            }
+        )
 
 
 def _report(**overrides: object) -> ReportDocument:
@@ -206,6 +234,42 @@ def test_report_contract_renders_canonical_secret_safe_artifacts() -> None:
     assert len(report_checksum(report)) == 64
 
 
+def test_report_redaction_preserves_machine_hashes_and_uuids() -> None:
+    digest_with_phone_like_digits = (
+        "d290b18678448645fbc23e51fa9c408747bb090819793601fb45c1a33de46eb4"
+    )
+    uuid_with_phone_like_digits = "00000000-0000-4000-8000-13812345678a"
+    source = _report(
+        artifact_hashes={"harness": digest_with_phone_like_digits},
+        methodology={
+            "gate_engine": "deterministic",
+            "token": "sk-proj-secretvalue",
+            "contact": "13812345678",
+        },
+    )
+    report = source.model_copy(
+        update={
+            "scope": source.scope.model_copy(
+                update={"run_id": uuid_with_phone_like_digits}
+            )
+        }
+    )
+
+    json_bytes = report_json_bytes(report)
+    html_bytes = report_html_bytes(report)
+    csv_bytes = report_csv_bytes(report)
+    combined = json_bytes + html_bytes + csv_bytes
+    parsed = json.loads(json_bytes)
+
+    assert parsed["artifact_hashes"]["harness"] == digest_with_phone_like_digits
+    assert parsed["scope"]["run_id"] == uuid_with_phone_like_digits
+    assert digest_with_phone_like_digits.encode() in html_bytes + csv_bytes
+    assert uuid_with_phone_like_digits.encode() in html_bytes + csv_bytes
+    assert b"sk-proj-secretvalue" not in combined
+    assert parsed["methodology"]["token"] == "[REDACTED]"
+    assert parsed["methodology"]["contact"] == "[REDACTED_PHONE]"
+
+
 def test_report_html_has_no_script_and_discloses_raw_denominators() -> None:
     rendered = report_html_bytes(_report()).decode("utf-8")
 
@@ -215,6 +279,8 @@ def test_report_html_has_no_script_and_discloses_raw_denominators() -> None:
     assert "JUDGE_RELIABILITY_INSUFFICIENT" in rendered
     assert "Raw pair counts" in rendered
     assert "Frozen version snapshot" in rendered
+    assert "Run budget metric" in rendered
+    assert "total_tokens" in rendered
     assert "Latency, token, and cost distributions" in rendered
 
 

@@ -25,6 +25,7 @@ from agentproof.domain.state_machines import (
     transition_run,
 )
 from agentproof.infrastructure.db.models import (
+    AuditLog,
     CaseExecution,
     EvaluationRun,
     ExecutionAttempt,
@@ -116,7 +117,16 @@ def _create_live_run(
     max_cases: int = 1,
     case_timeout_ms: int = 20_000,
     budget_units: int = 200_000,
+    budget_metric: str | None = None,
 ) -> dict[str, Any]:
+    limits: dict[str, Any] = {
+        "max_cases": max_cases,
+        "max_concurrency": 1,
+        "case_timeout_ms": case_timeout_ms,
+        "budget_units": budget_units,
+    }
+    if budget_metric is not None:
+        limits["budget_metric"] = budget_metric
     response = client.post(
         f"/v1/projects/{seeded.project_id}/runs",
         headers={"Idempotency-Key": f"runner-reliability-{uuid.uuid4()}"},
@@ -124,12 +134,7 @@ def _create_live_run(
             "golden_set_version_id": seeded.golden_set_version_id,
             "target_version_id": str(target_version_id),
             "mode": "LIVE_HTTP",
-            "limits": {
-                "max_cases": max_cases,
-                "max_concurrency": 1,
-                "case_timeout_ms": case_timeout_ms,
-                "budget_units": budget_units,
-            },
+            "limits": limits,
             "gate_policy": {
                 "critical_case_pass_rate": 1.0,
                 "overall_pass_rate": 0.9,
@@ -449,10 +454,12 @@ def test_missing_cost_telemetry_fails_budget_closed_before_next_dispatch(
         assert second.error_code == "RUN_BUDGET_TELEMETRY_UNAVAILABLE"
         assert second.delivery_status == DeliveryStatus.NOT_SENT.value
         assert evaluation_run.summary["budget"] == {
+            "metric": "cost_units",
             "status": "NOT_MEASURED",
             "limit_units": 5,
             "consumed_units": None,
             "known_consumed_units": 0,
+            "remaining_units": None,
             "unknown_observations": 1,
             "exhausted": None,
         }
@@ -531,8 +538,13 @@ def test_budget_exhaustion_skips_later_case_without_invocation(
         assert second.delivery_status == DeliveryStatus.NOT_SENT.value
         assert evaluation_run.state == "CHECKING"
         assert evaluation_run.summary["budget"] == {
+            "metric": "cost_units",
+            "status": "MEASURED",
             "limit_units": 5,
             "consumed_units": 5,
+            "known_consumed_units": 5,
+            "remaining_units": 0,
+            "unknown_observations": 0,
             "exhausted": True,
         }
         assert len(attempts) == 1
@@ -542,6 +554,81 @@ def test_budget_exhaustion_skips_later_case_without_invocation(
         assert checker_jobs[0].payload_json["case_execution_id"] == str(
             first_execution_id
         )
+    assert invocations == 1
+
+
+def test_total_token_budget_atomically_exhausts_without_cost_telemetry(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    seeded = _approved_seed()
+    target_version_id = _ready_http_target(
+        project_id=seeded.project_id,
+        supports_idempotency=False,
+    )
+    run = _create_live_run(
+        client,
+        seeded=seeded,
+        target_version_id=target_version_id,
+        max_cases=2,
+        budget_units=2,
+        budget_metric="total_tokens",
+    )
+    job_ids = [uuid.UUID(value) for value in run["job_ids"]]
+    with SessionLocal.begin() as session:
+        for priority, job_id in enumerate(job_ids, start=1):
+            job = session.get(Job, job_id)
+            assert job is not None
+            job.priority = priority
+
+    invocations = 0
+
+    async def token_only_usage(
+        _bundle: runner_processor.InvocationBundle,
+        _settings: Settings,
+    ) -> runner_processor.AdapterOutcome:
+        nonlocal invocations
+        invocations += 1
+        return _success_outcome(cost_units=None)
+
+    monkeypatch.setattr(runner_processor, "_invoke_adapter", token_only_usage)
+    settings = _runner_settings(tmp_path)
+    _process_one(settings, owner="runner-token-budget-first")
+    _process_one(settings, owner="runner-token-budget-second")
+
+    first_id, second_id = [uuid.UUID(value) for value in run["case_execution_ids"]]
+    run_id = uuid.UUID(run["id"])
+    with SessionLocal() as session:
+        first = session.get(CaseExecution, first_id)
+        second = session.get(CaseExecution, second_id)
+        evaluation_run = session.get(EvaluationRun, run_id)
+        audit = session.scalar(
+            select(AuditLog)
+            .where(
+                AuditLog.entity_id == run_id,
+                AuditLog.action == "run.budget_reconciled",
+            )
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+        )
+        assert first is not None and second is not None and evaluation_run is not None
+        assert first.usage == {"input_tokens": 1, "output_tokens": 1}
+        assert second.outcome == CaseOutcome.SKIPPED.value
+        assert second.error_code == "RUN_BUDGET_EXHAUSTED"
+        assert evaluation_run.limits["budget_metric"] == "total_tokens"
+        assert evaluation_run.summary["budget"] == {
+            "metric": "total_tokens",
+            "status": "MEASURED",
+            "limit_units": 2,
+            "consumed_units": 2,
+            "known_consumed_units": 2,
+            "remaining_units": 0,
+            "unknown_observations": 0,
+            "exhausted": True,
+        }
+        assert audit is not None
+        assert audit.details["metric"] == "total_tokens"
+        assert audit.details["case_budget_units"] == 2
     assert invocations == 1
 
 

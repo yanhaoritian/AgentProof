@@ -1,0 +1,98 @@
+{% extends "layout.html" %}
+
+{% block title %}快速体验 · AgentProof{% endblock %}
+
+{% block content %}
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="/">首页</a></li>
+      <li aria-current="page">快速体验</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <p class="landing-eyebrow">完全合成 · 不连接生产系统</p>
+      <h1>一次点击，自动比较 Faulty 与 Good</h1>
+      <p>
+        AgentProof 会复用已经通过正式 Human Gate 和完整性校验的内置 Demo，
+        依次运行故障版与正常版，并在比较报告可验证后自动打开。
+      </p>
+    </div>
+  </header>
+
+  {% if form_errors|default([], true) %}
+    <section class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h2>快速体验尚未启动</h2>
+      <ul>{% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+    </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="quick-start-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="quick-start-title">内置 SupportDesk 比较</h2>
+        <p>配置、预算和目标均使用安全的推荐默认值；后台仍由 PostgreSQL 租约任务与显式状态机驱动。</p>
+      </div>
+      {% if recipe_ready|default(false) %}
+        <span class="status-badge">可以启动</span>
+      {% else %}
+        <span class="status-badge">需要维护者准备</span>
+      {% endif %}
+    </div>
+
+    {% if recipe_ready|default(false) %}
+      <div class="notice notice--success" role="status">
+        <strong>已找到严格匹配的正式 Demo 收据。</strong>
+        <span>内容未变化时复用收据；本页面不会要求 reviewer ID，也不会代替人工签署。</span>
+      </div>
+      <dl class="metadata-grid">
+        <div>
+          <dt>数据范围</dt>
+          <dd>fully_synthetic</dd>
+        </div>
+        <div>
+          <dt>源 Fixture SHA-256</dt>
+          <dd><code class="checksum">{{ source_fixture_sha256|e }}</code></dd>
+        </div>
+        <div>
+          <dt>正式收据 Manifest SHA-256</dt>
+          <dd><code class="checksum">{{ publication_manifest_sha256|e }}</code></dd>
+        </div>
+      </dl>
+      <form method="post" action="{{ start_url|e }}" data-request-message="正在创建 Faulty 基线…">
+        <input type="hidden" name="generation_id" value="{{ generation_id|e }}">
+        <input type="hidden" name="idempotency_key" value="{{ idempotency_key|e }}">
+        <div class="button-row">
+          <button class="button" type="submit">运行 Faulty → Good 比较</button>
+          <a class="button button--quiet" href="/ui/projects">查看已有项目</a>
+        </div>
+      </form>
+    {% else %}
+      <div class="notice notice--warning" role="status">
+        {% if not template_judge_ready|default(false) %}
+          <strong>当前 Judge 不是内置 template，快速体验已安全禁用。</strong>
+          <span>切回 template provider 后再试，避免意外使用外部凭据或网络。</span>
+        {% else %}
+          <strong>当前数据库里没有可复用的正式 Demo 收据。</strong>
+          <span>维护者需先完成一次 fixture 人工审阅并运行正式演示脚本；网页不会替你签署 Human Gate。</span>
+        {% endif %}
+      </div>
+      <div class="button-row">
+        <a class="button button--quiet" href="/">返回首页</a>
+      </div>
+    {% endif %}
+  </section>
+
+  <aside class="landing-boundary" aria-labelledby="quick-demo-boundary">
+    <div>
+      <h2 id="quick-demo-boundary">快速体验不是正式发布证据</h2>
+      <p>正式镜像、Git provenance 与可发布证据仍由维护者流程生成；快速体验只减少本地操作步骤。</p>
+    </div>
+    <ul class="boundary-list">
+      <li>只使用版本库内的合成数据与 Demo Target。</li>
+      <li>不读取真实用户数据，不保存明文密钥，不执行任意代码。</li>
+      <li>只有通过 checksum 和归属校验的比较报告才会自动打开。</li>
+    </ul>
+  </aside>
+{% endblock %}

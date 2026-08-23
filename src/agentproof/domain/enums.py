@@ -54,6 +54,13 @@ class TargetVersionState(StrEnum):
     VALIDATION_FAILED = "VALIDATION_FAILED"
 
 
+class GuidedHttpRunStatus(StrEnum):
+    VALIDATING = "VALIDATING"
+    QUEUED = "QUEUED"
+    RUN_CREATED = "RUN_CREATED"
+    FAILED = "FAILED"
+
+
 class CaseExecutionState(StrEnum):
     PENDING = "PENDING"
     DISPATCHING = "DISPATCHING"

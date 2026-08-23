@@ -720,7 +720,10 @@ def _version_rubric_for_capability_change(
                 ),
             }
         )
-    config["criteria"] = criteria
+    from agentproof.domain.rubric_config import build_rubric_config
+
+    # Rebuild dimensions whenever criteria change; never mutate the prior version.
+    config = build_rubric_config(criteria)
     version = RubricVersion(
         spec_version_id=spec.id,
         version_no=version_no,

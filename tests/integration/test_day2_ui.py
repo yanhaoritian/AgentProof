@@ -15,6 +15,69 @@ from agentproof.services.case_generator import TemplateCaseGenProvider
 
 
 @pytest.mark.integration
+def test_http_onboarding_defaults_and_persists_the_http_target_source(
+    client, tmp_path, monkeypatch
+) -> None:
+    settings = Settings(
+        database_url=os.environ["DATABASE_URL"],
+        artifact_root=tmp_path / "http-onboarding-artifacts",
+        casegen_provider="template",
+    )
+    monkeypatch.setattr("agentproof.api.routes.ui.get_settings", lambda: settings)
+
+    created_project = client.post(
+        "/ui/projects",
+        data={
+            "name": "HTTP onboarding synthetic project",
+            "description": "只使用完全合成数据",
+            "application_purpose": "验收白名单 HTTP 文本 Agent",
+            "target_users": "虚构维护者",
+            "core_tasks": "回答冻结测试问题",
+            "flow": "http",
+            "return_to": "quick-connect",
+            "idempotency_key": "http-onboarding-project-v1",
+        },
+    )
+
+    assert created_project.status_code == 200, created_project.text
+    assert 'value="http_allowlisted" checked' in created_project.text
+    assert 'value="demo" checked' not in created_project.text
+    assert 'name="flow" value="http"' in created_project.text
+    assert 'name="return_to" value="quick-connect"' in created_project.text
+
+    with SessionLocal() as session:
+        project = session.scalar(
+            select(Project).where(Project.name == "HTTP onboarding synthetic project")
+        )
+        assert project is not None
+        project_id = project.id
+
+    created_spec = client.post(
+        f"/ui/projects/{project_id}/spec-versions",
+        data={
+            "prd_text": "仅允许白名单测试环境；证据不足时拒答；不得读取真实用户数据。",
+            "quality_dimensions": ["task_understanding"],
+            "target_source": "http_allowlisted",
+            "flow": "http",
+            "return_to": "quick-connect",
+            "idempotency_key": "http-onboarding-spec-v1",
+        },
+    )
+
+    assert created_spec.status_code == 200, created_spec.text
+    assert 'value="http_allowlisted" checked disabled' in created_spec.text
+    assert 'name="flow" value="http"' in created_spec.text
+    assert 'name="return_to" value="quick-connect"' in created_spec.text
+
+    with SessionLocal() as session:
+        spec = session.scalar(
+            select(SpecVersion).where(SpecVersion.project_id == project_id)
+        )
+        assert spec is not None
+        assert spec.input_metadata["target_source"] == "http_allowlisted"
+
+
+@pytest.mark.integration
 def test_ui_creates_and_restores_spec_with_escaped_untrusted_text(
     client, tmp_path, monkeypatch
 ) -> None:

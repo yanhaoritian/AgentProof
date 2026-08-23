@@ -17,11 +17,139 @@ AgentProof 是面向文本型 RAG / 工具调用 Agent 的验收与回归系统�
 
 ## Quick start
 
-需要 Docker Desktop / Docker Compose v2 与 PowerShell：
+需要 Docker Desktop / Docker Compose v2。默认配置使用离线 `template` provider，不需要 API key。
+
+### 日常体验：一个按钮
+
+如果当前数据库已经有一次通过正式 Human Gate 的内置 Demo 收据，只需启动服务：
 
 ```powershell
-Copy-Item .env.example .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 docker compose -p agentproof -f docker-compose.yml up --build -d --wait
+```
+
+打开 <http://127.0.0.1:8000/>，点击“**一键运行内置 Demo**”。系统会自动：
+
+1. 严格复核历史 publication、Fixture/Golden checksum、HUMAN approval audit、Good/Faulty Target 身份和报告 Artifact；
+2. 通过既有 PostgreSQL 租约队列运行 Faulty baseline；
+3. 仅在 baseline 报告真实落库后创建 Good candidate；
+4. 在比较报告通过 checksum 与归属校验后自动打开。
+
+相同 Fixture 内容不会重复要求 reviewer ID；Fixture digest 变化后会安全停止，并要求维护者重新完成 Human Gate。快速体验只生成本地体验报告，不会发布样例、导出正式证据或自动创建分享链接。若运行环境启用了外部 Judge，入口也会安全禁用，避免误用凭据或外呼。
+
+已有项目可从 <http://127.0.0.1:8000/ui/projects> 直接恢复；页面会按持久状态只给出一个下一步。Run 捕获结束后仍会继续跟进 Checker、Judge、归因和报告阶段，无需手工刷新。
+
+### 测试自己的 Agent：一页接入
+
+本地服务启动后打开 <http://127.0.0.1:8000/ui/test-my-agent>。对于已有 APPROVED Golden Set 的项目，日常测试一个新版本只需：
+
+1. 选择已批准的测试标准；
+2. 填写版本名称和测试环境 Endpoint；
+3. 选择“快速冒烟”或“完整验收”，确认只读测试环境，然后点击“校验配置并开始测试”。
+
+页面关闭不影响执行；PostgreSQL 租约任务会继续完成：
+
+```text
+统一 SSRF 校验 → 单例 Dry Run → READY → 冻结 Run/预算/Gate → Checker/Judge/归因 → checksum 校验报告
+```
+
+如果项目还没有测试标准，从页面里的“创建测试标准”开始。Spec 能力确认仍由人完成；Golden Set 在一个连续页面展示全部 Case，先提交逐条审核，再用第二个独立操作批准 exact checksum。系统不会代签 Human Gate。批准后会直接进入快速接入页。
+
+#### Endpoint 是什么，去哪里找
+
+Endpoint 是“被测 Agent 后端接收一条测试消息并返回 JSON 回答”的完整调用地址，不是 AgentProof 地址、网页聊天地址或 Judge 模型地址。通常可以在被测项目自己的 `/docs`、OpenAPI 文档或后端 `POST` 路由中找到，例如 `/invoke`、`/chat` 或 `/agentproof/invoke`。页面内置三种真实请求/响应预览：AgentProof Canonical、OpenAI-compatible chat shape 和 Generic JSON answer。
+
+如果现有 Agent 只有前端页面、SDK，或供应商接口要求在请求里传模型和密钥，应先在被测项目中增加一个只读、固定模型、专用于测试的薄路由；不要把供应商密钥粘贴到本页。
+
+Runner 在 Docker 容器中发请求，因此 Endpoint 取决于 Agent 所在位置：
+
+| Agent 所在位置 | Endpoint 例子 | 需要注意 |
+|---|---|---|
+| 与 Runner 共享 Docker 网络 | `http://my-agent:8080/agentproof/invoke` | 使用 Compose 服务名，不要写 `127.0.0.1`；服务还需接入 Runner 可达网络 |
+| Windows / macOS 宿主机 | `http://host.docker.internal:8080/invoke` | 使用 Docker Desktop 的宿主机命名地址；不要写 `localhost` |
+| 远程测试环境 | `https://agent-test.example/invoke` | 使用经授权的公网 HTTPS 测试域名，不要填写生产接口 |
+
+这三种 URL 都只是格式示例，不能绕过白名单。远程 HTTPS 通常只需把精确 Host 与 Port 加到 `.env` 的 `ALLOWED_TARGET_HOSTS`、`ALLOWED_TARGET_PORTS`。命名的本地 HTTP / 私网服务还必须同时进入仅开发环境有效的 `ALLOWED_HTTP_TARGET_HOSTS`、`ALLOWED_PRIVATE_TARGET_HOSTS`。修改 `.env` 后重新启动 Compose。`ALLOW_HTTP_TARGETS=true` 是更宽的开发开关，日常接入优先使用前述窄白名单。
+
+例如，Agent 在宿主机 `8080` 端口时，可在保留现有 Demo 项的基础上追加：
+
+```dotenv
+ALLOWED_TARGET_HOSTS=demo-agent,paperpilot-test,demo-http-target,host.docker.internal
+ALLOWED_TARGET_PORTS=443,8080,8081
+ALLOWED_HTTP_TARGET_HOSTS=demo-http-target,host.docker.internal
+ALLOWED_PRIVATE_TARGET_HOSTS=demo-http-target,host.docker.internal
+ALLOW_HTTP_TARGETS=false
+```
+
+同一 Docker 网络的 `my-agent` 也按相同方式加入四个窄白名单字段；公网 HTTPS Host 不要加入 HTTP/private 例外。
+
+保存时和每次调用前都会重新执行统一 SSRF 校验；loopback、Metadata、特殊用途地址、混合/重绑定 DNS、未授权私网、redirect、URL userinfo、query 和 fragment 都会被拒绝。首版只发送 `POST` JSON，不执行 SDK、脚本、模板或任意代码。认证只能选择 `env:AGENTPROOF_TARGET_SECRET_*` 引用，表单不接收或回显明文密钥。Endpoint 必须是已授权、只读或 Mock 的测试环境，不得包含真实用户数据或生产 Trace。
+
+#### Human Gate 什么时候需要再做
+
+- 内置 Demo Fixture：真实维护者只需对一个 exact Fixture digest 完成一次审核；相同 digest 的后续本地演示复用已验证收据。Fixture 内容或 digest 改变后必须重新审核。
+- 自己项目的 Golden Set：一个 Human Gate 包含“逐条审核”和“批准 exact checksum”两个独立操作，但每个不可变 Golden Set 版本只完成一次。之后可用同一批准版本测试多个 Agent 版本、重复运行 SMOKE/FULL，无需逐次批准。
+- 修改 Case、Checker、Rubric 或 Fixture 会产生新的 checksum/版本，必须重新审核；系统不会把旧批准迁移到新内容。
+
+Reviewer ID 不是从某个网站领取的账号，而是维护者自行管理的稳定 opaque 标识，例如 `reviewer-ops-01`。它不得包含姓名、邮箱或凭据。
+
+#### SMOKE 与 FULL 的精确含义
+
+- **快速冒烟（SMOKE）**：静态预检后，服务器选择 1 条在当前 Generic HTTP 证据条件下可形成二元结论的 Case，并冻结其 ID；正式 Run 只执行这一条，此外还会先执行 1 次 Dry Run。它只确认接入和这一条 Case 的评测链路，不代表整套 Golden 验收。
+- **完整验收（FULL）**：冻结并运行所选 Golden Set 的全部已批准 Case，此外也会先执行 1 次 Dry Run。证据等级不满足的 Case 会如实进入“不确定/需复核”，不会被删除或补造成通过。
+
+浏览器不能把 FULL 缩成任意子集。Run 页和报告页都会显示 `SMOKE/FULL` 以及“实际运行数 / Golden 总数”；SMOKE 报告使用“冒烟通过/未通过/需复核”，保留醒目范围提示，并提供运行完整验收的入口。
+
+#### 用报告测试下一个版本
+
+只有 guided HTTP 的 `SMOKE/FULL` 报告会提供此入口：
+
+- SMOKE 报告有两个不同动作。“运行完整验收”锁定本报告的 exact Golden Set、打开一个新的独立 FULL 配置，但不把单 Case 冒烟当作比较基线。“用相同冒烟范围测试下一版本”才会把这次 SMOKE Run 作为 baseline，并复用同一条 Case。
+- FULL 报告提供“用相同完整范围测试下一版本”，把这次 FULL Run 作为 baseline。
+
+回归入口只接受同项目中已 `COMPLETED`、Report v0.2 checksum 有效且报告范围与冻结 Run 一致的 baseline。服务器锁定同一个 Golden Set 版本、精确 Case IDs/stable keys、SMOKE/FULL 范围、超时、并发、预算指标与上限、Judge 开关、Gate 和完整评测 Harness；候选版本不能偷偷换口径。FULL CTA 和 baseline 参数若指向不匹配的 exact Golden，页面会失败关闭，不会回退到“最新版本”。
+
+回归页会显示 baseline Run、报告 checksum 和冻结范围。若启用 Judge，候选还必须使用同一 evaluator identity，并复用 baseline 已冻结的校准快照，不能让后来新增的人工标签悄悄改变两次 Run 的比较口径。
+
+Endpoint、Header、Secret Ref 和 Secret 值不会从 baseline 复制或回显。用户只为新 Agent 版本填写新的测试 Endpoint、版本信息和需要的认证引用；若报告、Golden、Case 或 Harness 漂移，系统会在创建候选正式 Run 及其执行 Jobs 前拒绝，不能生成一个伪装成可比的报告。成功创建后，普通比较链路按 stable key 展示 Fixed、Regressed、Persistently Failed 和 Newly Passed。
+
+#### 预算为什么要求 Token 遥测
+
+一页接入会冻结 `budget_metric=total_tokens`。Dry Run 必须返回可解析的非负输入/输出 Token 数，例如 Canonical/Generic 的 `usage.input_tokens` + `usage.output_tokens`，或 OpenAI-compatible shape 中可映射的 `prompt_tokens` + `completion_tokens`；否则正式 Run 不会创建。
+
+正式 Run 按已送达或交付状态不明的调用累计 Token。达到预算后，尚未派发的 Case 标记为 `SKIPPED`；如果正式响应后来缺失冻结指标的 Token 遥测，预算转为 `NOT_MEASURED`，后续 Case 同样失败关闭，不会继续无上限调用。通用 Run API 和旧快照仍可能冻结 `cost_units`，报告会显示实际使用的预算指标，不能混用两种单位。
+
+#### 失败后怎么继续
+
+- 表单校验失败时，只保留通过结构校验且不含 credential-like 内容的名称、Endpoint 和 Mapping；Header、Secret Ref、Secret Header 与确认勾选会清空。
+- Dry Run 失败时不会创建正式 Run。根据页面显示的合同、证据或安全错误修正配置，并创建新的不可变 TargetVersion。
+- Dry Run 成功但后续启动失败时，成功的 Dry Run 证据仍保留；失败页不会为了掩盖启动问题而重复调用 Agent。
+- 关闭进度页不会取消任务。进度页自动刷新；Run 页使用持久化 SSE 游标，断线后可重连，并会继续显示 Checker、Judge、归因和报告阶段，不用把“输出已捕获”误认为报告已完成。
+- 已完成 Run 的可安全重试失败项会创建一个新的子 Run；源 Run、原始自动结果和已冻结报告不会被原位修改。
+
+Advanced 区域可调整超时、总 Token 预算、Judge 和确定性 Gate；一页接入当前并发固定为已实现的 1。界面不会显示未测量的百分比进度，而是显示持久化状态机阶段和已捕获 Case 数。
+
+### 可选：启用外部 AI Judge
+
+默认 `template` Judge 是离线、确定性的合同实现。要让语义 Rubric 调用一个支持 OpenAI Responses `POST /v1/responses` 与严格 Structured Outputs 的外部模型，可在启动 Compose 的同一 PowerShell 进程中注入配置，不要把密钥写入仓库：
+
+```powershell
+$env:JUDGE_PROVIDER = "openai"
+$env:JUDGE_MODEL = "your-fixed-model-id"
+$env:OPENAI_BASE_URL = "https://your-provider.example"
+$env:OPENAI_API_KEY = "<runtime-only-secret>"
+docker compose -p agentproof -f docker-compose.yml up --build -d --wait
+```
+
+Compose 会把 provider、model 和非密钥 Base URL 作为 control 配置提供给 API 与 Runner，使它们能计算同一个 keyless descriptor；Run 只冻结 endpoint hash，不保存原始 URL。实际 Judge 外呼和 `OPENAI_API_KEY` 只存在于 `worker-control`。Control Worker 启动和每次 Judge 外呼前都会校验运行时 descriptor 与 Run 快照，配置不一致时在网络调用前失败关闭。原始 Base URL、密钥和 Authorization 不写入 Run、Job、Audit 或报告。
+
+Judge 只处理带语义 Rubric 且证据足够的 Case，输出必须通过 Schema 并引用冻结 Evidence IDs；Critical Gate 仍由确定性代码计算。新的外部 evaluator fingerprint 在没有真实人工校准时保持 `NOT_MEASURED`，因此报告会降级为 `NEEDS_REVIEW`，不会把一次模型打分包装成自动发布结论。
+
+### 首次可信初始化：维护者一次
+
+全新数据库没有可复用的正式收据。真实维护者必须先完成下面的一次性初始化；Web 页面不会代签或采集 reviewer ID：
+
+```powershell
 .\scripts\self-test.ps1
 # 先打开 Fixture，并打印与正式证据完全一致的 canonical checksum 和 10 个 stable key：
 docker compose -p agentproof -f docker-compose.yml run --rm --no-deps api `
@@ -34,6 +162,9 @@ docker compose -p agentproof -f docker-compose.yml run --rm --no-deps api `
 打开：
 
 - 首页：<http://127.0.0.1:8000/>
+- 测试自己的 Agent：<http://127.0.0.1:8000/ui/test-my-agent>
+- 快速体验：<http://127.0.0.1:8000/ui/quick-demo>
+- 项目恢复：<http://127.0.0.1:8000/ui/projects>
 - 样例报告：<http://127.0.0.1:8000/sample-report>
 - API 文档：<http://127.0.0.1:8000/docs>
 - 健康检查：<http://127.0.0.1:8000/health/live>、<http://127.0.0.1:8000/health/ready>
@@ -63,7 +194,7 @@ Demo 会创建一个由 10 条人工编写合成用例确定性派生的批次�
 ## Target 接入
 
 - **Demo**：仓库内置、确定性、完全合成；Good/Faulty 共用合同，仅打开明确 Fault Flag。
-- **Generic HTTP**：只允许维护者配置的 host/port；统一 SSRF 校验会拒绝 loopback、私网、metadata、重绑定和所有 redirect。Secret 仅保存 `env:` 引用，并只注入 Runner；见 [运行时 Secret overlay](ops/examples/runner-secret.override.example.yml)。
+- **Generic HTTP**：只允许维护者配置的 host/port；统一 SSRF 校验会拒绝 loopback、metadata、重绑定、未授权私网和所有 redirect。Secret 仅保存 `env:` 引用，并只注入 Runner；见 [运行时 Secret overlay](ops/examples/runner-secret.override.example.yml)。
 - **JSONL Replay**：离线导入；当前 Schema 只接受 `data_classification=fully_synthetic`，并校验大小、行号、字段、顺序与恶意 HTML。
 
 Canonical 请求/响应、创建流程和幂等请求头见 [docs/api.md](docs/api.md)。

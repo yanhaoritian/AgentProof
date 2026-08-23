@@ -21,10 +21,11 @@
     <div>
       <div class="inline-actions">
         <h1>验收报告</h1>
-        <span class="status-badge status-badge--{{ report.decision|lower|replace('_', '-')|e }}">{{ report.decision|e }}</span>
-        <span class="status-badge">{{ report.confidence|e }} confidence</span>
+        <span class="status-badge status-badge--{{ report.decision|lower|replace('_', '-')|e }}">{{ decision_view.label|default(report.decision, true)|e }}</span>
+        <span class="status-badge">{{ confidence_view.label|default(report.confidence, true)|e }}</span>
       </div>
-      <p><code>{{ report.id|e }}</code> · Report v{{ report.report_version|e }} · checksum {{ report.checksum[:12]|e }}…</p>
+      <p>{{ decision_view.summary|default('结论来自 checksum 校验后的冻结报告。', true)|e }}</p>
+      <p class="muted"><code>{{ report.id|e }}</code> · Report v{{ report.report_version|e }} · checksum {{ report.checksum[:12]|e }}…</p>
     </div>
     <a class="button button--secondary" href="{{ run_url|e }}">返回 Run</a>
   </header>
@@ -34,8 +35,33 @@
     <span>访问控制由部署入口负责；本页校验 Report checksum 与 workspace/project 归属，且禁止缓存。公开访问只能使用可撤销的分享链接。</span>
   </div>
 
+  {% if is_quick_demo_experience|default(false) %}
+    <div class="notice notice--warning" role="status">
+      <strong>本地快速体验，不是正式发布证据。</strong>
+      <span>
+        此报告复用了已验证的内置 Demo 收据
+        <code>{{ quick_demo_receipt_sha256[:12]|e }}…</code>；正式证据仍需维护者发布流程。
+      </span>
+    </div>
+  {% endif %}
+
+  {% if is_guided_smoke|default(false) %}
+    <div class="notice notice--warning" role="status" data-smoke-scope-warning>
+      <strong>这是快速冒烟报告，不是完整验收。</strong>
+      <span>本次只运行了 1 条经 HTTP 证据预检的 Case，用来确认接入、规则、Judge 与报告链路。整套结论仍需运行全部已批准 Golden Cases。</span>
+      {% if full_evaluation_url %}<a class="button button--secondary" href="{{ full_evaluation_url|e }}">用同一测试标准运行完整验收</a>{% endif %}
+      {% if regression_evaluation_url %}<a class="button button--secondary" href="{{ regression_evaluation_url|e }}">用相同冒烟范围测试下一版本</a>{% endif %}
+    </div>
+  {% elif regression_evaluation_url %}
+    <div class="notice" role="status" data-regression-cta>
+      <strong>要验证下一个 Agent 版本？</strong>
+      <span>继续使用本报告冻结的同一 Golden、全部 Case、预算、Judge、Gate 与评测 Harness；只需填写新版本 Endpoint。</span>
+      <a class="button button--secondary" href="{{ regression_evaluation_url|e }}">用相同完整范围测试下一版本</a>
+    </div>
+  {% endif %}
+
   <nav class="report-tabs" aria-label="报告内容" role="tablist" data-report-tabs>
-    <a id="tab-overview" href="#overview" role="tab" aria-controls="overview" aria-selected="true">概览</a>
+    <a id="tab-overview" href="#overview" role="tab" aria-controls="overview" aria-selected="true">行动概览</a>
     <a id="tab-failures" href="#failures" role="tab" aria-controls="failures" aria-selected="false">失败详情 <span>{{ failed_cases|length }}</span></a>
     <a id="tab-reviews" href="#reviews" role="tab" aria-controls="reviews" aria-selected="false">人工抽检 <span>{{ human_reviews|length }}</span></a>
     <a id="tab-comparison" href="#comparison" role="tab" aria-controls="comparison" aria-selected="false">版本对比</a>
@@ -45,40 +71,134 @@
   <section id="overview" class="card report-panel" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
     <div class="section-heading">
       <div>
-        <h2 id="overview-title">概览</h2>
-        <p>结论来自已冻结的确定性 Gate；Judge 只提供受约束的辅助证据。</p>
+        <p class="landing-eyebrow">确定性 Gate 决策 · {{ decision_view.code|default(report.decision, true)|e }}</p>
+        <h2 id="overview-title">{{ decision_view.label|default(report.decision, true)|e }}</h2>
+        <p>{{ decision_view.action|default('请结合实际范围与限制决定下一步。', true)|e }}</p>
       </div>
     </div>
-    {% if report.gate_reasons %}
-      <h3>Gate reasons</h3>
-      <ul>{% for reason in report.gate_reasons %}<li>{{ reason|e }}</li>{% endfor %}</ul>
+
+    {% if next_review_case|default(none) %}
+      <div class="button-row">
+        <a class="button" href="{{ next_review_case.detail_url|e }}">复核下一个 Case</a>
+        <span class="muted">
+          <code>{{ next_review_case.stable_key|e }}</code>
+          {% if next_review_case.already_reviewed %}已有复核记录，可追加新一轮{% else %}尚无人工复核记录{% endif %}
+        </span>
+      </div>
+      <p class="field-hint">报告冻结后新增的复核只作为追加记录用于后续 Run，不会改写当前结论。</p>
     {% else %}
-      <p class="muted">报告未记录 Gate reason。</p>
+      <p class="muted">当前报告没有可导航的 Case；页面不会虚构复核对象。</p>
     {% endif %}
 
     <div class="layout-sidebar">
-      <div>
-        <h3>已测量指标</h3>
-        <pre class="subtle-card mono report-json">{{ metrics_json|e }}</pre>
-      </div>
-      <div>
-        <h3>风险摘要</h3>
-        <pre class="subtle-card mono report-json">{{ risk_summary_json|e }}</pre>
-      </div>
+      <section class="subtle-card" aria-labelledby="actual-scope-title">
+        <h3 id="actual-scope-title">本次实际范围</h3>
+        <dl class="form-grid">
+          <div><dt>待测版本</dt><dd>{{ actual_scope.target_version|default('未记录', true)|e }}</dd></div>
+          <div><dt>测试集</dt><dd>{{ actual_scope.golden_set_version|default('未记录', true)|e }}</dd></div>
+          <div><dt>评测范围</dt><dd>{{ actual_scope.evaluation_scope_label|default('自定义范围', true)|e }}</dd></div>
+          <div>
+            <dt>实际运行 Case</dt>
+            <dd>
+              {{ actual_scope.total_cases|default(0)|e }}
+              {% if actual_scope.golden_case_count %} / Golden 共 {{ actual_scope.golden_case_count|e }} 条{% endif %}
+            </dd>
+          </div>
+          <div><dt>有效 Case</dt><dd>{{ actual_scope.valid_cases|default(0)|e }}</dd></div>
+          <div><dt>通过 / 失败</dt><dd>{{ actual_scope.passed_cases|default(0)|e }} / {{ actual_scope.failed_cases|default(0)|e }}</dd></div>
+          <div><dt>无效 / 无法确定</dt><dd>{{ actual_scope.invalid_cases|default(0)|e }} / {{ actual_scope.inconclusive_cases|default(0)|e }}</dd></div>
+        </dl>
+      </section>
+
+      <section class="subtle-card" aria-labelledby="confidence-title">
+        <h3 id="confidence-title">可信度与限制</h3>
+        <p><strong>{{ confidence_view.label|default(report.confidence, true)|e }}</strong></p>
+        <p>{{ confidence_view.detail|default('', true)|e }}</p>
+        <p>
+          {{ confidence_view.judge_status_label|default('Judge 状态未记录', true)|e }}
+          · 人工校准标签 {{ confidence_view.labelled_cases|default(0)|e }} 条
+        </p>
+        {% if limitation_items|default([], true) %}
+          <ul>{% for limitation in limitation_items %}<li>{{ limitation|e }}</li>{% endfor %}</ul>
+        {% else %}
+          <p class="muted">报告未记录额外限制。</p>
+        {% endif %}
+        {% if report.limitations %}
+          <details>
+            <summary>查看冻结报告记录的 {{ report.limitations|length|e }} 条原始限制</summary>
+            <ul>{% for limitation in report.limitations %}<li>{{ limitation|e }}</li>{% endfor %}</ul>
+          </details>
+        {% endif %}
+      </section>
     </div>
 
-    <details><summary>评测范围</summary><pre class="subtle-card mono report-json">{{ scope_json|e }}</pre></details>
-    <details><summary>版本快照</summary><pre class="subtle-card mono report-json">{{ version_snapshot_json|e }}</pre></details>
-    {% if report.baseline_version_snapshot %}<details><summary>Baseline 版本快照</summary><pre class="subtle-card mono report-json">{{ baseline_version_snapshot_json|e }}</pre></details>{% endif %}
-    <details><summary>资源统计</summary><pre class="subtle-card mono report-json">{{ resource_statistics_json|e }}</pre></details>
-    <details><summary>Judge calibration</summary><pre class="subtle-card mono report-json">{{ judge_calibration_json|e }}</pre></details>
-    <details><summary>方法</summary><pre class="subtle-card mono report-json">{{ methodology_json|e }}</pre></details>
-    <h3>限制</h3>
-    {% if report.limitations %}
-      <ul>{% for limitation in report.limitations %}<li>{{ limitation|e }}</li>{% endfor %}</ul>
-    {% else %}
-      <p class="muted">报告未记录额外限制。</p>
-    {% endif %}
+    <div class="section-gap"></div>
+
+    <section aria-labelledby="gate-reasons-title">
+      <h3 id="gate-reasons-title">为什么得到这个结论</h3>
+      {% if gate_reason_items|default([], true) %}
+        <ul class="plain-list">
+          {% for reason in gate_reason_items %}
+            <li class="subtle-card">
+              <strong>{{ reason.label|e }}</strong>
+              <small><code>{{ reason.code|e }}</code></small>
+            </li>
+          {% endfor %}
+        </ul>
+      {% elif report.gate_reasons %}
+        <ul>{% for reason in report.gate_reasons %}<li>{{ reason|e }}</li>{% endfor %}</ul>
+      {% else %}
+        <p class="muted">报告没有记录 Gate 阻断或复核原因。</p>
+      {% endif %}
+    </section>
+
+    <div class="section-gap"></div>
+
+    <section aria-labelledby="representative-failures-title">
+      <div class="section-heading">
+        <div>
+          <h3 id="representative-failures-title">最先处理的代表问题（最多 3 个）</h3>
+          <p>只展示冻结报告中已有的代表失败，不根据当前页面内容重新归因。</p>
+        </div>
+      </div>
+      {% if representative_failures|default([], true) %}
+        <ol class="plain-list">
+          {% for failure in representative_failures %}
+            <li class="subtle-card" data-representative-failure>
+              <div class="inline-actions">
+                <strong><code>{{ failure.stable_key|e }}</code></strong>
+                <span class="status-badge">{{ failure.severity|e }} · {{ failure.outcome|e }}</span>
+              </div>
+              <dl>
+                <dt>问题</dt><dd>{{ failure.problem|e }}</dd>
+                <dt>证据</dt>
+                <dd>
+                  {{ failure.evidence|e }}
+                  {% if failure.detail_url %}<br><a href="{{ failure.detail_url|e }}">查看该 Case 的完整证据</a>{% endif %}
+                </dd>
+                <dt>责任方</dt><dd>{{ failure.owner|e }}</dd>
+                <dt>建议</dt>
+                <dd>
+                  {% if failure.recommendations %}
+                    <ul>{% for recommendation in failure.recommendations %}<li>{{ recommendation|e }}</li>{% endfor %}</ul>
+                  {% else %}
+                    报告未记录修复建议；请先查看 Case 证据再决定动作。
+                  {% endif %}
+                </dd>
+              </dl>
+            </li>
+          {% endfor %}
+        </ol>
+      {% else %}
+        <div class="empty-state"><p>冻结报告未记录代表失败；页面不会从原始输出猜测问题、责任方或修复建议。</p></div>
+      {% endif %}
+    </section>
+
+    <details data-advanced-evidence>
+      <summary>高级证据：查看 checksum 校验后的原始结构化 JSON</summary>
+      <p class="field-hint">用于审计和排障；日常决策请优先阅读上方行动信息。</p>
+      <pre class="subtle-card mono report-json">{{ report_payload_json|default('{}', true)|e }}</pre>
+    </details>
   </section>
 
   <section id="failures" class="card report-panel" role="tabpanel" aria-labelledby="tab-failures" tabindex="0">
@@ -113,6 +233,10 @@
   <section id="reviews" class="card report-panel" role="tabpanel" aria-labelledby="tab-reviews" tabindex="0">
     <div class="section-heading">
       <div><h2 id="reviews-title">人工抽检</h2><p>展示 append-only HumanReview；人工决定不会覆盖原始自动结果。</p></div>
+    </div>
+    <div class="notice notice--warning" role="status">
+      <strong>报告决策使用冻结时点内的审核记录。</strong>
+      <span>报告完成后追加的人工复核用于 Judge 校准和后续 Run，不会原位改写这份不可变报告。</span>
     </div>
     {% if human_reviews %}
       <div role="region" aria-label="人工抽检列表" tabindex="0">

@@ -7,9 +7,10 @@
   <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true}'>
   <title>{% block title %}AgentProof{% endblock %}</title>
   <meta name="description" content="AgentProof：从需求到证据的 AI 应用验收与回归工具">
-  <link rel="stylesheet" href="{{ (static_base_url|default('/static', true) ~ '/app.css')|e }}">
+  {% set asset_version = static_version|default('development', true) %}
+  <link rel="stylesheet" href="{{ (static_base_url|default('/static', true) ~ '/app.css?v=' ~ asset_version)|e }}">
   <script src="{{ (static_base_url|default('/static', true) ~ '/vendor/htmx.min.js')|e }}" defer></script>
-  <script src="{{ (static_base_url|default('/static', true) ~ '/app.js')|e }}" defer></script>
+  <script src="{{ (static_base_url|default('/static', true) ~ '/app.js?v=' ~ asset_version)|e }}" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳到主要内容</a>

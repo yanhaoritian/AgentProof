@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -13,7 +14,11 @@ from jinja2 import select_autoescape
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from agentproof.adapters.judges import build_judge_runtime
+from agentproof.adapters.judges import (
+    JUDGE_PROMPT_VERSION,
+    JudgeEvaluatorDescriptor,
+    TemplateJudgeProvider,
+)
 from agentproof.api.dependencies import get_db
 from agentproof.api.schemas.golden_sets import TestCaseUpdate
 from agentproof.api.schemas.projects import ProjectCreate
@@ -49,17 +54,40 @@ from agentproof.application.spec_workflow import (
 from agentproof.config import get_settings
 from agentproof.domain.enums import TestCaseReviewState
 from agentproof.infrastructure.artifacts import LocalArtifactStore
-from agentproof.infrastructure.db.models import Capability, Project, SpecVersion
+from agentproof.infrastructure.db.models import (
+    Capability,
+    EvaluationRun,
+    GoldenSetVersion,
+    Project,
+    Report,
+    SpecVersion,
+    Target,
+    TargetVersion,
+)
 
 
 router = APIRouter(tags=["ui"])
 template_root = Path(__file__).resolve().parents[4] / "web" / "templates"
+static_root = Path(__file__).resolve().parents[4] / "web" / "static"
 templates = Jinja2Templates(directory=template_root)
 templates.env.autoescape = select_autoescape(enabled_extensions=("html", "xml"), default=True)
+_static_hasher = hashlib.sha256()
+for _static_name in ("app.css", "app.js"):
+    _static_hasher.update(_static_name.encode("utf-8"))
+    _static_hasher.update((static_root / _static_name).read_bytes())
+_STATIC_ASSET_VERSION = _static_hasher.hexdigest()[:12]
 
 _SAMPLE_REPORT_UNAVAILABLE_REASON = (
     "当前环境还没有生成可公开复核的真实样例报告。为避免把演示文案误当成评测结果，"
     "AgentProof 不展示伪造的结论、计数或成功指标。"
+)
+_SAMPLE_REPORT_TEMPLATE_PROVIDER = TemplateJudgeProvider()
+_SAMPLE_REPORT_JUDGE_DESCRIPTOR = JudgeEvaluatorDescriptor(
+    provider_name="template",
+    model_name="offline-exact-evidence-v1",
+    prompt_version=JUDGE_PROMPT_VERSION,
+    prompt_sha256=_SAMPLE_REPORT_TEMPLATE_PROVIDER.prompt_sha256,
+    evaluator_fingerprint=_SAMPLE_REPORT_TEMPLATE_PROVIDER.evaluator_fingerprint,
 )
 _SAMPLE_REPORT_INLINE_HEADERS = {
     "Cache-Control": "no-store",
@@ -99,6 +127,7 @@ def _render(
     base = {
         "home_url": "/",
         "projects_url": "/ui/projects",
+        "static_version": _STATIC_ASSET_VERSION,
         "nav_items": [
             {"label": "新建验收项目", "url": "/ui/projects/new", "current": False},
         ],
@@ -128,6 +157,248 @@ def _split_lines(value: str) -> list[str]:
     ]
 
 
+_HTTP_ONBOARDING_FLOW = "http"
+_QUICK_CONNECT_RETURN_TO = "quick-connect"
+
+
+def _http_onboarding_context(
+    flow: str | None,
+    return_to: str | None,
+) -> dict[str, str]:
+    """Keep the browser continuation contract closed to one known-safe path."""
+
+    if flow == _HTTP_ONBOARDING_FLOW and return_to == _QUICK_CONNECT_RETURN_TO:
+        return {
+            "flow": _HTTP_ONBOARDING_FLOW,
+            "return_to": _QUICK_CONNECT_RETURN_TO,
+        }
+    return {"flow": "", "return_to": ""}
+
+
+def _spec_target_source(spec: object | None) -> str | None:
+    metadata = getattr(spec, "input_metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    source = metadata.get("target_source")
+    return source if isinstance(source, str) else None
+
+
+def _target_setup_url(project_id: uuid.UUID | str, spec: object | None) -> str:
+    if _spec_target_source(spec) == "http_allowlisted":
+        return f"/ui/projects/{project_id}/quick-connect"
+    return f"/ui/projects/{project_id}/targets"
+
+
+def _project_progress(
+    project: Project,
+    *,
+    spec: SpecVersion | None,
+    golden_set: GoldenSetVersion | None,
+    targets: list[Target],
+    target_versions: list[TargetVersion],
+    run: EvaluationRun | None,
+    report: Report | None,
+) -> dict[str, Any]:
+    """Return the single resumable P0 step for one project.
+
+    This is navigation-only projection.  It never mutates persisted state and
+    deliberately derives progress from the domain states already stored by the
+    explicit state machines.
+    """
+
+    if spec is None:
+        stage = "定义验收标准"
+        stage_detail = "尚未录入 Spec"
+        continue_label = "录入 Spec"
+        continue_url = f"/ui/projects/{project.id}/spec-versions/new"
+    elif spec.status != "CONFIRMED":
+        stage = "定义验收标准"
+        stage_detail = f"Spec v{spec.version_no} · {spec.status}"
+        continue_label = "确认能力与风险"
+        continue_url = f"/ui/spec-versions/{spec.id}"
+    elif golden_set is None:
+        stage = "形成 Golden Set"
+        stage_detail = f"Spec v{spec.version_no} 已确认"
+        continue_label = "生成 Golden Set"
+        continue_url = f"/ui/spec-versions/{spec.id}"
+    elif golden_set.state != "APPROVED":
+        stage = "形成 Golden Set"
+        stage_detail = f"Golden Set v{golden_set.version_no} · {golden_set.state}"
+        continue_label = "审核 Golden Set"
+        continue_url = f"/ui/golden-set-versions/{golden_set.id}"
+    elif not targets:
+        stage = "准备待测应用"
+        stage_detail = "Golden Set 已批准，尚未配置 Target"
+        if _spec_target_source(spec) == "http_allowlisted":
+            continue_label = "快速接入 Agent"
+        else:
+            continue_label = "配置待测应用"
+        continue_url = _target_setup_url(project.id, spec)
+    elif not any(version.state == "READY" for version in target_versions):
+        stage = "准备待测应用"
+        stage_detail = "Target 尚未通过 Dry Run"
+        continue_label = "完成 Target Dry Run"
+        continue_url = f"/ui/projects/{project.id}/targets"
+    elif run is None:
+        stage = "运行评测"
+        stage_detail = "Golden Set 与 Target 已就绪"
+        continue_label = "创建评测 Run"
+        continue_url = f"/ui/projects/{project.id}/runs"
+    elif run.state not in {"COMPLETED", "CANCELLED", "FAILED"}:
+        stage = "运行评测"
+        stage_detail = f"最新 Run · {run.state}"
+        continue_label = "查看运行进度"
+        continue_url = f"/ui/runs/{run.id}"
+    elif run.state == "COMPLETED" and report is not None:
+        stage = "查看评测报告"
+        stage_detail = f"最新报告 · {report.decision}"
+        continue_label = "查看最新报告"
+        continue_url = f"/ui/reports/{report.id}"
+    elif run.state == "COMPLETED":
+        stage = "查看评测结果"
+        stage_detail = "Run 已完成，报告仍在生成或不可用"
+        continue_label = "查看运行结果"
+        continue_url = f"/ui/runs/{run.id}"
+    else:
+        stage = "运行评测"
+        stage_detail = f"最新 Run · {run.state}"
+        continue_label = "创建下一次 Run"
+        continue_url = f"/ui/projects/{project.id}/runs"
+
+    activity_candidates = [
+        item.updated_at
+        for item in (project, spec, golden_set, run, report)
+        if item is not None and item.updated_at is not None
+    ]
+    activity_candidates.extend(
+        item.updated_at
+        for item in (*targets, *target_versions)
+        if item.updated_at is not None
+    )
+    last_activity = max(activity_candidates) if activity_candidates else project.created_at
+    return {
+        "id": str(project.id),
+        "name": project.name,
+        "description": project.description,
+        "stage": stage,
+        "stage_detail": stage_detail,
+        "continue_label": continue_label,
+        "continue_url": continue_url,
+        "last_activity_at": last_activity.isoformat(),
+        "_last_activity": last_activity,
+    }
+
+
+def _project_list_context(session: Session) -> dict[str, Any]:
+    projects = list(
+        session.scalars(
+            select(Project).order_by(Project.created_at.desc(), Project.name)
+        )
+    )
+    project_ids = [project.id for project in projects]
+    if not project_ids:
+        return {
+            "projects": [],
+            "recent_project": None,
+            "remaining_projects": [],
+            "new_project_url": "/ui/projects/new",
+        }
+
+    specs = list(
+        session.scalars(
+            select(SpecVersion)
+            .where(SpecVersion.project_id.in_(project_ids))
+            .order_by(SpecVersion.project_id, SpecVersion.version_no.desc())
+        )
+    )
+    latest_spec_by_project: dict[uuid.UUID, SpecVersion] = {}
+    for spec in specs:
+        latest_spec_by_project.setdefault(spec.project_id, spec)
+
+    golden_sets = list(
+        session.scalars(
+            select(GoldenSetVersion)
+            .where(GoldenSetVersion.project_id.in_(project_ids))
+            .order_by(GoldenSetVersion.project_id, GoldenSetVersion.version_no.desc())
+        )
+    )
+    latest_golden_by_project: dict[uuid.UUID, GoldenSetVersion] = {}
+    for golden_set in golden_sets:
+        latest_golden_by_project.setdefault(golden_set.project_id, golden_set)
+
+    targets = list(
+        session.scalars(
+            select(Target)
+            .where(Target.project_id.in_(project_ids))
+            .order_by(Target.project_id, Target.created_at.desc())
+        )
+    )
+    targets_by_project: dict[uuid.UUID, list[Target]] = {}
+    target_project_by_id: dict[uuid.UUID, uuid.UUID] = {}
+    for target in targets:
+        targets_by_project.setdefault(target.project_id, []).append(target)
+        target_project_by_id[target.id] = target.project_id
+
+    target_versions = (
+        list(
+            session.scalars(
+                select(TargetVersion)
+                .where(TargetVersion.target_id.in_(list(target_project_by_id)))
+                .order_by(TargetVersion.target_id, TargetVersion.version_no.desc())
+            )
+        )
+        if target_project_by_id
+        else []
+    )
+    versions_by_project: dict[uuid.UUID, list[TargetVersion]] = {}
+    for version in target_versions:
+        project_id = target_project_by_id[version.target_id]
+        versions_by_project.setdefault(project_id, []).append(version)
+
+    runs = list(
+        session.scalars(
+            select(EvaluationRun)
+            .where(EvaluationRun.project_id.in_(project_ids))
+            .order_by(EvaluationRun.project_id, EvaluationRun.created_at.desc())
+        )
+    )
+    latest_run_by_project: dict[uuid.UUID, EvaluationRun] = {}
+    for run in runs:
+        latest_run_by_project.setdefault(run.project_id, run)
+
+    latest_run_ids = [run.id for run in latest_run_by_project.values()]
+    reports = (
+        list(session.scalars(select(Report).where(Report.run_id.in_(latest_run_ids))))
+        if latest_run_ids
+        else []
+    )
+    report_by_run = {report.run_id: report for report in reports}
+
+    cards = []
+    for project in projects:
+        run = latest_run_by_project.get(project.id)
+        cards.append(
+            _project_progress(
+                project,
+                spec=latest_spec_by_project.get(project.id),
+                golden_set=latest_golden_by_project.get(project.id),
+                targets=targets_by_project.get(project.id, []),
+                target_versions=versions_by_project.get(project.id, []),
+                run=run,
+                report=report_by_run.get(run.id) if run is not None else None,
+            )
+        )
+    cards.sort(key=lambda item: item["_last_activity"], reverse=True)
+    for card in cards:
+        card.pop("_last_activity")
+    return {
+        "projects": cards,
+        "recent_project": cards[0],
+        "remaining_projects": cards[1:],
+        "new_project_url": "/ui/projects/new",
+    }
+
+
 def _spec_context(
     session: Session,
     spec_version_id: uuid.UUID,
@@ -138,6 +409,14 @@ def _spec_context(
     input_metadata = SpecInputMetadata.model_validate(
         payload.get("input_metadata") or {}
     ).model_dump(mode="json")
+    onboarding = (
+        _http_onboarding_context(
+            _HTTP_ONBOARDING_FLOW,
+            _QUICK_CONNECT_RETURN_TO,
+        )
+        if input_metadata["target_source"] == "http_allowlisted"
+        else _http_onboarding_context(None, None)
+    )
     spec = session.get(SpecVersion, spec_version_id)
     project = session.get(Project, spec.project_id)
     raw_text = ""
@@ -173,6 +452,7 @@ def _spec_context(
         "spec_edit_url": f"/ui/spec-versions/{spec.id}",
         "idempotency_key": f"ui-spec-{uuid.uuid4()}",
         "form_errors": errors or [],
+        **onboarding,
     }
 
 
@@ -218,6 +498,8 @@ def _golden_context(
 ) -> dict[str, Any]:
     payload = load_golden_set_payload(session, golden_set_version_id)
     project = session.get(Project, uuid.UUID(payload["project_id"]))
+    spec = session.get(SpecVersion, uuid.UUID(payload["spec_version_id"]))
+    target_setup_url = _target_setup_url(payload["project_id"], spec)
     capability_rows = list(
         session.scalars(
             select(Capability)
@@ -314,6 +596,12 @@ def _golden_context(
         "approval_blocked": any(not item["passed"] for item in approval_checks),
         "approved_by": payload.get("approved_by"),
         "approved_at": payload.get("approved_at"),
+        "targets_url": target_setup_url,
+        "targets_label": (
+            "下一步：快速接入 Agent"
+            if _spec_target_source(spec) == "http_allowlisted"
+            else "下一步：配置待测应用"
+        ),
         "editor_errors": errors or [],
         "golden_approval_error": errors[0] if errors else "",
         "filter_cases_url": f"/ui/golden-set-versions/{golden_set_version_id}",
@@ -328,8 +616,12 @@ def landing_page(request: Request) -> HTMLResponse:
         request,
         "home.html",
         {
+            "quick_demo_generation_id": uuid.uuid4().hex,
+            "quick_demo_idempotency_key": f"quick-demo-ui-{uuid.uuid4().hex}",
             "nav_items": [
                 {"label": "首页", "url": "/", "current": True},
+                {"label": "快速体验", "url": "/ui/quick-demo", "current": False},
+                {"label": "测试我的 Agent", "url": "/ui/test-my-agent", "current": False},
                 {"label": "查看样例报告", "url": "/sample-report", "current": False},
                 {"label": "创建评测项目", "url": "/ui/projects/new", "current": False},
             ],
@@ -360,14 +652,13 @@ def sample_report(
     session: Session = Depends(get_db),
 ) -> Response:
     settings = get_settings()
-    judge_runtime = build_judge_runtime(settings)
     sample = load_latest_builtin_sample_report_html(
         session,
         artifact_store=LocalArtifactStore(settings.artifact_root),
         agentproof_code_sha=settings.agentproof_code_sha,
         agentproof_image_digest=settings.agentproof_image_digest,
-        judge_provider=judge_runtime.provider_name,
-        judge_model=judge_runtime.model_name,
+        judge_provider=_SAMPLE_REPORT_JUDGE_DESCRIPTOR.provider_name,
+        judge_model=_SAMPLE_REPORT_JUDGE_DESCRIPTOR.model_name,
     )
     if sample is None:
         return _render_sample_report_unavailable(request)
@@ -378,13 +669,66 @@ def sample_report(
     )
 
 
-@router.get("/ui/projects", response_class=HTMLResponse)
 @router.get("/ui/projects/new", response_class=HTMLResponse)
-def project_form(request: Request) -> HTMLResponse:
+def project_form(
+    request: Request,
+    flow: str | None = None,
+    return_to: str | None = None,
+) -> HTMLResponse:
+    onboarding = _http_onboarding_context(flow, return_to)
     return _render(
         request,
         "projects/new.html",
-        {"create_project_url": "/ui/projects", "idempotency_key": f"ui-project-{uuid.uuid4()}"},
+        {
+            "create_project_url": "/ui/projects",
+            "idempotency_key": f"ui-project-{uuid.uuid4()}",
+            **onboarding,
+            "nav_items": [
+                {"label": "项目", "url": "/ui/projects", "current": False},
+                {"label": "新建验收项目", "url": "/ui/projects/new", "current": True},
+            ],
+        },
+    )
+
+
+@router.get("/ui/projects", response_class=HTMLResponse)
+def project_list_page(
+    request: Request,
+    session: Session = Depends(get_db),
+) -> HTMLResponse:
+    context = _project_list_context(session)
+    context["nav_items"] = [
+        {"label": "项目", "url": "/ui/projects", "current": True},
+        {"label": "新建验收项目", "url": "/ui/projects/new", "current": False},
+    ]
+    return _render(request, "projects/index.html", context)
+
+
+@router.get("/ui/projects/{project_id}/spec-versions/new", response_class=HTMLResponse)
+def new_spec_page(
+    project_id: uuid.UUID,
+    request: Request,
+    flow: str | None = None,
+    return_to: str | None = None,
+    session: Session = Depends(get_db),
+) -> HTMLResponse:
+    project = session.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    onboarding = _http_onboarding_context(flow, return_to)
+    target_source = "http_allowlisted" if onboarding["flow"] else "demo"
+    return _render(
+        request,
+        "specs/edit.html",
+        {
+            "project_id": str(project.id),
+            "project_name": project.name,
+            "project_url": "/ui/projects",
+            "values": {"target_source": target_source, "quality_dimensions": []},
+            "save_spec_url": f"/ui/projects/{project.id}/spec-versions",
+            "idempotency_key": f"ui-spec-{uuid.uuid4()}",
+            **onboarding,
+        },
     )
 
 
@@ -396,9 +740,13 @@ def create_project_from_form(
     application_purpose: str = Form(""),
     target_users: str = Form(""),
     core_tasks: str = Form(""),
+    flow: str | None = Form(None),
+    return_to: str | None = Form(None),
     idempotency_key: str | None = Form(None),
     session: Session = Depends(get_db),
 ) -> HTMLResponse:
+    onboarding = _http_onboarding_context(flow, return_to)
+    target_source = "http_allowlisted" if onboarding["flow"] else "demo"
     values = {
         "name": name,
         "description": description,
@@ -429,9 +777,13 @@ def create_project_from_form(
             {
                 "project_id": project_id,
                 "project_name": name,
-                "values": {"target_source": "demo", "quality_dimensions": []},
+                "values": {
+                    "target_source": target_source,
+                    "quality_dimensions": [],
+                },
                 "save_spec_url": f"/ui/projects/{project_id}/spec-versions",
                 "idempotency_key": f"ui-spec-{uuid.uuid4()}",
+                **onboarding,
             },
         )
     except Exception as exc:
@@ -443,6 +795,7 @@ def create_project_from_form(
                 "idempotency_key": idempotency_key or f"ui-project-{uuid.uuid4()}",
                 "values": values,
                 "form_errors": [str(exc)],
+                **onboarding,
             },
             status_code=status.HTTP_409_CONFLICT,
         )
@@ -455,9 +808,14 @@ def create_spec_from_form(
     prd_text: str = Form(...),
     quality_dimensions: list[str] | None = Form(None),
     target_source: str = Form("demo"),
+    flow: str | None = Form(None),
+    return_to: str | None = Form(None),
     idempotency_key: str | None = Form(None),
     session: Session = Depends(get_db),
 ) -> HTMLResponse:
+    onboarding = _http_onboarding_context(flow, return_to)
+    if target_source != "http_allowlisted":
+        onboarding = _http_onboarding_context(None, None)
     try:
         input_metadata = SpecInputMetadata.model_validate(
             {
@@ -500,6 +858,7 @@ def create_spec_from_form(
                     "target_source": target_source,
                 },
                 "form_errors": [str(exc)],
+                **onboarding,
             },
             status_code=status.HTTP_409_CONFLICT,
         )

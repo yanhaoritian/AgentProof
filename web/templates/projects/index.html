@@ -1,0 +1,84 @@
+{% extends "layout.html" %}
+
+{% block title %}验收项目 · AgentProof{% endblock %}
+
+{% block content %}
+  {% set projects = projects|default([], true) %}
+  {% set recent_project = recent_project|default(none, true) %}
+  {% set remaining_projects = remaining_projects|default([], true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ home_url|default('/', true)|e }}">首页</a></li>
+      <li aria-current="page">项目</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <h1>验收项目</h1>
+      <p>从最近一次活动继续，不必重新创建项目或记住各阶段页面地址。</p>
+    </div>
+    <a class="button" href="{{ new_project_url|default('/ui/projects/new', true)|e }}">新建验收项目</a>
+  </header>
+
+  {% if recent_project %}
+    <section class="card" aria-labelledby="recent-project-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="recent-project-title">最近项目</h2>
+          <p>按数据库中最近一次项目活动排序。</p>
+        </div>
+        <span class="status-badge">{{ recent_project.stage|e }}</span>
+      </div>
+      <article class="subtle-card">
+        <h3>{{ recent_project.name|e }}</h3>
+        {% if recent_project.description %}<p>{{ recent_project.description|e }}</p>{% endif %}
+        <p><strong>当前阶段：</strong>{{ recent_project.stage|e }}</p>
+        <p class="muted">{{ recent_project.stage_detail|e }} · 最近活动：{{ recent_project.last_activity_at|e }}</p>
+        <div class="button-row">
+          <a class="button" href="{{ recent_project.continue_url|e }}">继续：{{ recent_project.continue_label|e }}</a>
+        </div>
+      </article>
+    </section>
+
+    {% if remaining_projects %}
+      <section class="card" aria-labelledby="all-projects-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="all-projects-title">其他项目</h2>
+            <p>{{ remaining_projects|length }} 个可恢复项目</p>
+          </div>
+        </div>
+        <ul class="plain-list">
+          {% for project in remaining_projects %}
+            <li class="subtle-card">
+              <div class="section-heading">
+                <div>
+                  <h3>{{ project.name|e }}</h3>
+                  {% if project.description %}<p>{{ project.description|e }}</p>{% endif %}
+                </div>
+                <span class="status-badge">{{ project.stage|e }}</span>
+              </div>
+              <p><strong>当前阶段：</strong>{{ project.stage|e }}</p>
+              <p class="muted">{{ project.stage_detail|e }} · 最近活动：{{ project.last_activity_at|e }}</p>
+              <div class="button-row">
+                <a class="button" href="{{ project.continue_url|e }}">继续：{{ project.continue_label|e }}</a>
+              </div>
+            </li>
+          {% endfor %}
+        </ul>
+      </section>
+    {% endif %}
+  {% else %}
+    <section class="card empty-state" aria-labelledby="empty-projects-title">
+      <div>
+        <h2 id="empty-projects-title">还没有验收项目</h2>
+        <p>创建项目后，后续每个阶段都可以从这里继续。</p>
+        <div class="button-row">
+          <a class="button" href="{{ new_project_url|default('/ui/projects/new', true)|e }}">创建第一个验收项目</a>
+        </div>
+      </div>
+    </section>
+  {% endif %}
+{% endblock %}

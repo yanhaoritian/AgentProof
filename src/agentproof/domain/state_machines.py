@@ -16,6 +16,7 @@ from agentproof.domain.enums import (
     CaseOutcome,
     EvaluationRunState,
     GoldenSetState,
+    GuidedHttpRunStatus,
     JobState,
     ReportShareState,
     RunFailureKind,
@@ -77,6 +78,19 @@ _TARGET_VERSION_TRANSITIONS: Mapping[TargetVersionState, frozenset[TargetVersion
     ),
     TargetVersionState.VALIDATION_FAILED: frozenset({TargetVersionState.DRAFT}),
     TargetVersionState.READY: frozenset(),
+}
+
+_GUIDED_HTTP_RUN_TRANSITIONS: Mapping[
+    GuidedHttpRunStatus, frozenset[GuidedHttpRunStatus]
+] = {
+    GuidedHttpRunStatus.VALIDATING: frozenset(
+        {GuidedHttpRunStatus.QUEUED, GuidedHttpRunStatus.FAILED}
+    ),
+    GuidedHttpRunStatus.QUEUED: frozenset(
+        {GuidedHttpRunStatus.RUN_CREATED, GuidedHttpRunStatus.FAILED}
+    ),
+    GuidedHttpRunStatus.RUN_CREATED: frozenset(),
+    GuidedHttpRunStatus.FAILED: frozenset(),
 }
 
 _CASE_EXECUTION_TRANSITIONS: Mapping[CaseExecutionState, frozenset[CaseExecutionState]] = {
@@ -326,6 +340,34 @@ def transition_target_version(
         is_current=False,
     )
     return _validated_edge("target_version", current, target, _TARGET_VERSION_TRANSITIONS)
+
+
+def transition_guided_http_run(
+    current_state: GuidedHttpRunStatus | str,
+    target_state: GuidedHttpRunStatus | str,
+) -> GuidedHttpRunStatus:
+    """Validate the persistent guided HTTP Run orchestration receipt."""
+
+    current = _coerce_state(
+        current_state,
+        GuidedHttpRunStatus,
+        machine="guided_http_run",
+        other_state=target_state,
+        is_current=True,
+    )
+    target = _coerce_state(
+        target_state,
+        GuidedHttpRunStatus,
+        machine="guided_http_run",
+        other_state=current,
+        is_current=False,
+    )
+    return _validated_edge(
+        "guided_http_run",
+        current,
+        target,
+        _GUIDED_HTTP_RUN_TRANSITIONS,
+    )
 
 
 def transition_case_execution(

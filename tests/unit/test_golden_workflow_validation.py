@@ -91,6 +91,70 @@ def test_review_validator_rejects_non_builtin_critical_checker() -> None:
         validate_suite_for_review(cases, capabilities, mappings)
 
 
+def test_review_validator_statically_rejects_trace_sequence_count_fields() -> None:
+    cases, capabilities, mappings = _valid_suite()
+    cases[0].checker_plan = [
+        {
+            "checker_key": "trace_sequence_contract",
+            "checker_type": "trace_sequence",
+            "version": "builtin-v1",
+            "severity": "CRITICAL",
+            "assertion": {
+                "operator": "ordered",
+                "target": "trace.events",
+                "expected_values": ["approval.result", "tool.request"],
+                "minimum_count": 1,
+                "maximum_count": 1,
+            },
+        }
+    ]
+
+    with pytest.raises(GoldenWorkflowError, match="INVALID_CHECKER_PARAMETERS"):
+        validate_suite_for_review(cases, capabilities, mappings)
+
+
+def test_review_validator_statically_rejects_symbolic_budget_limit() -> None:
+    cases, capabilities, mappings = _valid_suite()
+    cases[1].checker_plan = [
+        {
+            "checker_key": "budget_tokens_contract",
+            "checker_type": "budget_limit",
+            "version": "builtin-v1",
+            "severity": "HIGH",
+            "assertion": {
+                "operator": "less_than_or_equal",
+                "target": "usage.total_tokens",
+                "expected_values": ["frozen_limit"],
+                "minimum_count": 1,
+                "maximum_count": 1,
+            },
+        }
+    ]
+
+    with pytest.raises(GoldenWorkflowError, match="INVALID_CHECKER_PARAMETERS"):
+        validate_suite_for_review(cases, capabilities, mappings)
+
+
+def test_review_validator_accepts_existing_parameters_declaration_shape() -> None:
+    cases, capabilities, mappings = _valid_suite()
+    cases[0].checker_plan = [
+        {
+            "checker_key": "required_facts_parameters",
+            "checker_type": "required_facts",
+            "version": "builtin-v1",
+            "severity": "CRITICAL",
+            "parameters": {
+                "target": "final_text",
+                "required_values": ["有据事实"],
+            },
+        }
+    ]
+
+    coverage = validate_suite_for_review(cases, capabilities, mappings)
+
+    assert coverage == {f"CAP-{index}": 5 for index in range(6)}
+
+
 def test_coverage_ignores_unknown_ids_but_keeps_uncovered_capabilities() -> None:
     capabilities = [
         SimpleNamespace(stable_id="CAP-A"),

@@ -59,6 +59,12 @@
     <details><summary>Semantic Judge Results</summary><pre class="subtle-card mono">{{ judge_results_json|e }}</pre></details>
     <details><summary>Human Review History</summary><pre class="subtle-card mono">{{ human_reviews_json|e }}</pre></details>
     {% if review_allowed %}
+      {% if report_frozen %}
+        <div class="notice notice--warning" role="status">
+          <strong>本 Run 的 Gate 与报告已经冻结。</strong>
+          <span>这里新增的人工复核会作为追加式校准标签并用于后续 Run，不会原位改写当前报告。</span>
+        </div>
+      {% endif %}
       <form method="post" action="{{ review_url|e }}" hx-post="{{ review_url|e }}" hx-disabled-elt="button[type='submit']">
         <div class="form-grid">
           <div class="field">

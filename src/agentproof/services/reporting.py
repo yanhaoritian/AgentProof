@@ -12,6 +12,7 @@ import hashlib
 import html
 import io
 import json
+import re
 from datetime import datetime
 from typing import Any, Literal, Self, TypeAlias
 
@@ -256,6 +257,10 @@ class ReportVersionSnapshot(_FrozenModel):
     )
     agentproof_code_sha: str = Field(min_length=1, max_length=200)
     agentproof_image_digest: str = Field(min_length=1, max_length=200)
+    budget_metric: Literal["cost_units", "total_tokens"] = "cost_units"
+    evaluation_scope: Literal["SMOKE", "FULL"] | None = None
+    selected_case_count: int | None = Field(default=None, ge=1, le=50)
+    golden_case_count: int | None = Field(default=None, ge=1, le=50)
     limits: dict[str, Any]
     run_created_at: datetime
 
@@ -272,6 +277,25 @@ class ReportVersionSnapshot(_FrozenModel):
             raise ValueError("enabled Judge snapshot requires complete provenance")
         if not self.judge_enabled and any(value is not None for value in judge_values):
             raise ValueError("disabled Judge snapshot cannot contain provider provenance")
+        if self.evaluation_scope is None:
+            if self.golden_case_count is not None:
+                raise ValueError(
+                    "Golden Case count is only available for a typed evaluation scope"
+                )
+        else:
+            if self.selected_case_count is None or self.golden_case_count is None:
+                raise ValueError(
+                    "typed evaluation scope requires selected and Golden Case counts"
+                )
+            if self.selected_case_count > self.golden_case_count:
+                raise ValueError("selected Case count cannot exceed Golden Case count")
+            if self.evaluation_scope == "SMOKE" and self.selected_case_count != 1:
+                raise ValueError("SMOKE report scope requires exactly one selected Case")
+            if (
+                self.evaluation_scope == "FULL"
+                and self.selected_case_count != self.golden_case_count
+            ):
+                raise ValueError("FULL report scope must cover the entire Golden Set")
         return self
 
 
@@ -530,10 +554,84 @@ class ReportDocumentV01(_FrozenModel):
 ReportDocumentLike: TypeAlias = ReportDocument | ReportDocumentV01
 
 
+_REPORT_MACHINE_TOKEN = re.compile(
+    r"(?<![0-9A-Za-z])(?:"
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|[0-9a-fA-F]{16,64}"
+    r")(?![0-9A-Za-z])"
+)
+
+
+def _protect_report_machine_tokens(value: Any, tokens: list[str]) -> Any:
+    """Hide typed UUID/hash material from free-text PII false positives.
+
+    Report provenance intentionally contains UUIDs and cryptographic digests.  A
+    digest can randomly contain an 11-digit substring that resembles a phone
+    number; mutating it would make the checksum-bound report irreproducible.
+    Purely numeric strings are not protected, so actual phone-like free text is
+    still redacted.  Sensitive mapping names remain authoritative in
+    ``redact_value`` and replace their complete value after this pass.
+    """
+
+    if isinstance(value, dict):
+        return {
+            _protect_report_machine_tokens(str(key), tokens): (
+                _protect_report_machine_tokens(item, tokens)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_protect_report_machine_tokens(item, tokens) for item in value]
+    if not isinstance(value, str):
+        return value
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if "-" not in token and re.search(r"[a-fA-F]", token) is None:
+            return token
+        marker = f"\ue000{len(tokens):x}\ue001"
+        tokens.append(token)
+        return marker
+
+    return _REPORT_MACHINE_TOKEN.sub(replace, value)
+
+
+def _restore_report_machine_tokens(value: Any, tokens: list[str]) -> Any:
+    if isinstance(value, dict):
+        return {
+            _restore_report_machine_tokens(str(key), tokens): (
+                _restore_report_machine_tokens(item, tokens)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_restore_report_machine_tokens(item, tokens) for item in value]
+    if not isinstance(value, str):
+        return value
+    restored = value
+    for index, token in enumerate(tokens):
+        restored = restored.replace(f"\ue000{index:x}\ue001", token)
+    return restored
+
+
+def _redacted_report_payload(report: ReportDocumentLike) -> dict[str, Any]:
+    tokens: list[str] = []
+    protected = _protect_report_machine_tokens(
+        report.model_dump(mode="json"),
+        tokens,
+    )
+    redacted = redact_value(protected)
+    restored = _restore_report_machine_tokens(redacted, tokens)
+    if not isinstance(restored, dict):  # pragma: no cover - model_dump is a mapping
+        raise ValueError("report payload must be a mapping")
+    return restored
+
+
 def _canonical_report_json_bytes(report: ReportDocumentLike) -> bytes:
     """Return canonical, UTF-8 JSON after recursively redacting credentials."""
 
-    safe = redact_value(report.model_dump(mode="json"))
+    safe = _redacted_report_payload(report)
     return json.dumps(
         safe,
         ensure_ascii=False,
@@ -604,7 +702,7 @@ def _fmt_change(
 def report_html_bytes(report: ReportDocument) -> bytes:
     """Render a self-contained read-only HTML report without active content."""
 
-    safe = ReportDocument.model_validate(redact_value(report.model_dump(mode="json")))
+    safe = ReportDocument.model_validate(_redacted_report_payload(report))
     reasons = "".join(
         f"<li><code>{html.escape(reason.value)}</code></li>"
         for reason in safe.gate_reasons
@@ -734,6 +832,7 @@ def report_html_bytes(report: ReportDocument) -> bytes:
                 ),
                 ("AgentProof code", snapshot.agentproof_code_sha),
                 ("AgentProof image", snapshot.agentproof_image_digest),
+                ("Run budget metric", snapshot.budget_metric),
                 (
                     "Run limits",
                     json.dumps(snapshot.limits, ensure_ascii=False, sort_keys=True),
@@ -935,7 +1034,7 @@ def _csv_safe_cell(value: object) -> object:
 def report_csv_bytes(report: ReportDocument) -> bytes:
     """Render a spreadsheet-safe, UTF-8 report surface."""
 
-    safe = ReportDocument.model_validate(redact_value(report.model_dump(mode="json")))
+    safe = ReportDocument.model_validate(_redacted_report_payload(report))
     stream = io.StringIO(newline="")
     writer = csv.writer(stream, lineterminator="\n")
     column_count = 8

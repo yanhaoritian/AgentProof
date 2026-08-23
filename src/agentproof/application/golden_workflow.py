@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import ValidationError
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
@@ -40,7 +39,11 @@ from agentproof.security.identifiers import (
     OpaqueIdentifierError,
     validate_opaque_identifier,
 )
-from agentproof.services.case_generator import DeterministicChecker, Severity
+from agentproof.services.case_generator import (
+    CheckerPlanCompilationError,
+    Severity,
+    compile_checker_plan,
+)
 
 
 CASE_GENERATION_STAGE_VERSION = "casegen-day2-v1"
@@ -162,14 +165,12 @@ def _validate_checker_plan(case: Any) -> None:
             f"case {case.stable_key} requires at least one deterministic checker"
         )
 
-    validated: list[DeterministicChecker] = []
-    for index, checker in enumerate(case.checker_plan):
-        try:
-            validated.append(DeterministicChecker.model_validate(checker))
-        except ValidationError as exc:
-            raise GoldenWorkflowError(
-                f"case {case.stable_key} checker {index} is not a legal builtin-v1 checker"
-            ) from exc
+    try:
+        validated = compile_checker_plan(case.checker_plan)
+    except CheckerPlanCompilationError as exc:
+        raise GoldenWorkflowError(
+            f"case {case.stable_key} does not have a legal builtin-v1 checker plan: {exc}"
+        ) from exc
 
     if case.severity == "CRITICAL" and not any(
         checker.version == "builtin-v1" and checker.severity is Severity.CRITICAL

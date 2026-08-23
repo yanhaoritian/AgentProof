@@ -169,6 +169,51 @@ def test_sample_report_placeholder_escapes_status_and_is_not_cacheable(
     _assert_aria_references_resolve(audit)
 
 
+def test_sample_report_uses_fixed_template_descriptor_without_external_secret(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    observed: dict[str, str] = {}
+
+    def load_sample(
+        _session,
+        *,
+        artifact_store,
+        agentproof_code_sha,
+        agentproof_image_digest,
+        judge_provider,
+        judge_model,
+    ):
+        del artifact_store, agentproof_code_sha, agentproof_image_digest
+        observed.update(provider=judge_provider, model=judge_model)
+        return None
+
+    monkeypatch.setattr(ui, "load_latest_builtin_sample_report_html", load_sample)
+    monkeypatch.setattr(
+        ui,
+        "get_settings",
+        lambda: Settings(
+            _env_file=None,
+            artifact_root=tmp_path / "template-sample-artifacts",
+            judge_provider="openai",
+            judge_model="external-model-must-not-be-used",
+            control_evaluator_mode="openai",
+            control_evaluator_model="external-model-must-not-be-used",
+            openai_api_key=None,
+        ),
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/sample-report")
+
+    assert response.status_code == 200
+    assert observed == {
+        "provider": "template",
+        "model": "offline-exact-evidence-v1",
+    }
+    assert ui._SAMPLE_REPORT_JUDGE_DESCRIPTOR.provider_endpoint_sha256 is None
+
+
 def test_sample_report_inlines_only_validated_html_with_restrictive_csp(
     monkeypatch,
     tmp_path,
@@ -206,14 +251,45 @@ def test_sample_report_inlines_only_validated_html_with_restrictive_csp(
     assert "样例报告尚不可用" not in response.text
 
 
-def test_project_form_routes_remain_available_after_landing_route_split() -> None:
+def test_project_list_and_new_project_routes_are_distinct(monkeypatch) -> None:
+    monkeypatch.setattr(
+        ui,
+        "_project_list_context",
+        lambda _session: {
+            "projects": [],
+            "recent_project": None,
+            "remaining_projects": [],
+            "new_project_url": "/ui/projects/new",
+        },
+    )
     with TestClient(app) as client:
         projects = client.get("/ui/projects")
         new_project = client.get("/ui/projects/new")
 
     assert projects.status_code == 200
     assert new_project.status_code == 200
-    assert "创建评测项目" in projects.text
+    assert "验收项目" in projects.text
+    assert "还没有验收项目" in projects.text
+    assert 'href="/ui/projects/new"' in projects.text
     assert "创建评测项目" in new_project.text
-    assert 'action="/ui/projects"' in projects.text
+    assert 'action="/ui/projects"' in new_project.text
+    assert 'action="/ui/projects"' not in projects.text
     assert sum(route.path == "/" for route in app.routes) == 1
+
+
+def test_http_onboarding_is_carried_by_safe_hidden_fields() -> None:
+    with TestClient(app) as client:
+        http_project = client.get(
+            "/ui/projects/new?flow=http&return_to=quick-connect"
+        )
+        unsafe_return = client.get(
+            "/ui/projects/new?flow=http&return_to=https://attacker.example"
+        )
+        ordinary_project = client.get("/ui/projects/new")
+
+    assert http_project.status_code == 200
+    assert 'name="flow" value="http"' in http_project.text
+    assert 'name="return_to" value="quick-connect"' in http_project.text
+    assert 'name="flow"' not in unsafe_return.text
+    assert "attacker.example" not in unsafe_return.text
+    assert 'name="flow"' not in ordinary_project.text

@@ -8,6 +8,8 @@
   {% set events = events|default([], true) %}
   {% set captured_case_count = captured_case_count|default(0, true) %}
   {% set total_case_count = total_case_count|default(0, true) %}
+  {% set run_progress = run_progress|default({}, true) %}
+  {% set run_progress_stages = run_progress.get('stages', []) %}
   {% set form_errors = form_errors|default([], true) %}
 
   <nav class="breadcrumb" aria-label="面包屑">
@@ -21,12 +23,13 @@
     <div>
       <div class="inline-actions">
         <h1>Run 详情</h1>
-        <span id="run-state" class="status-badge status-badge--{{ run.state|lower|replace('_', '-')|e }}">{{ run.state|e }}</span>
+        <span id="run-state" class="status-badge status-badge--{{ run.state|lower|replace('_', '-')|e }}">{{ run_progress.get('state_label', run.state)|e }}</span>
+        <small class="muted">状态机：<code id="run-state-code">{{ run.state|e }}</code></small>
       </div>
       <p><code>{{ run.id|e }}</code> · {{ run.mode|e }} · {{ target_name|e }} / {{ target_version_name|e }}</p>
     </div>
     <div class="inline-actions">
-      {% if report %}<a class="button" href="{{ report.detail_url|e }}">查看报告</a>{% endif %}
+      {% if report %}<a class="button" href="{{ report.detail_url|e }}" data-validated-report-link>查看报告</a>{% endif %}
       {% if comparison and comparison.detail_url %}<a class="button button--secondary" href="{{ comparison.detail_url|e }}">查看版本比较</a>{% endif %}
       {% if cancel_allowed %}
         <form method="post" action="{{ cancel_url|e }}" hx-post="{{ cancel_url|e }}" hx-confirm="取消只会协作式停止未完成工作。确定继续吗？" hx-disabled-elt="button[type='submit']">
@@ -43,6 +46,19 @@
     </section>
   {% endif %}
 
+  {% if guided_scope|default(none) %}
+    <div class="notice {% if guided_scope.code == 'SMOKE' %}notice--warning{% endif %}" role="status" data-guided-run-scope>
+      <strong>{{ guided_scope.label|e }} · {{ guided_scope.selected_case_count|e }} / {{ guided_scope.golden_case_count|e }} Cases</strong>
+      <span>
+        {% if guided_scope.code == 'SMOKE' %}
+          这次只验证接入与一条证据兼容 Case，不能替代完整验收；报告会继续保留此范围提示。
+        {% else %}
+          本 Run 已冻结所选 Golden Set 的全部 Case，浏览器不能缩减为任意子集。
+        {% endif %}
+      </span>
+    </div>
+  {% endif %}
+
   <div class="layout-sidebar">
     <section class="card" aria-labelledby="report-entry-title">
       <h2 id="report-entry-title">报告与版本比较</h2>
@@ -51,11 +67,23 @@
           <span class="status-badge">{{ report.decision|e }}</span>
           <strong>Report v{{ report.report_version|e }}</strong> · {{ report.confidence|e }} confidence
         </p>
-        <p><a href="{{ report.detail_url|e }}">打开报告概览、失败详情、人工抽检、分享与导出</a></p>
+        <p><a href="{{ report.detail_url|e }}" data-validated-report-link>打开报告概览、失败详情、人工抽检、分享与导出</a></p>
       {% elif report_problem %}
         <div class="notice notice--danger" role="status"><strong>报告不可用。</strong><span>{{ report_problem|e }}</span></div>
+      {% elif run.state == 'COMPLETED' %}
+        <div class="notice notice--danger" role="status"><strong>未发现可验证报告。</strong><span>Run 已完成，但报告入口未通过服务端校验，请联系维护者检查报告制品。</span></div>
+      {% elif run.state in ['CANCELLED', 'FAILED'] %}
+        <div class="empty-state"><p>Run 已进入 {{ run.state|e }}，没有生成可用报告。</p></div>
       {% else %}
-        <div class="empty-state"><p>当前尚无已生成报告；页面不会用占位数字冒充测量结果。</p></div>
+        <div class="notice" role="status" aria-live="polite">
+          <strong>报告正在生成。</strong>
+          <span>捕获结束后仍会继续执行 Checker、Judge、归因与报告校验；此页面会自动跟进。</span>
+        </div>
+        <label>
+          <input id="auto-open-report" type="checkbox" checked>
+          报告通过完整性校验后自动打开
+        </label>
+        <p class="field-hint">取消勾选后，报告就绪时页面只会刷新并显示“查看报告”入口。</p>
       {% endif %}
 
       {% if comparison %}
@@ -104,15 +132,29 @@
 
   <div class="section-gap"></div>
 
-  <section class="card" aria-labelledby="run-progress-title">
+  <section class="card"
+           aria-labelledby="run-progress-title"
+           data-run-stage-progress
+           data-state-map="{{ run_progress_state_map_json|default('{}', true)|e }}">
     <div class="section-heading">
       <div>
-        <h2 id="run-progress-title">捕获进度</h2>
-        <p id="run-progress-text" role="status" aria-live="polite">已捕获 {{ captured_case_count|e }} / {{ total_case_count|e }} 条</p>
+        <h2 id="run-progress-title">当前阶段：<span id="run-stage-label">{{ run_progress.get('current_label', run.state)|e }}</span></h2>
+        <p id="run-stage-detail" role="status" aria-live="polite">{{ run_progress.get('detail', '等待持久化 Run 状态。')|e }}</p>
       </div>
     </div>
-    <progress id="run-progress" max="{{ total_case_count if total_case_count > 0 else 1 }}" value="{{ captured_case_count|e }}">{{ captured_case_count|e }} / {{ total_case_count|e }}</progress>
-    <p class="field-hint">捕获完成只表示 Runner 已保存 Canonical Result 与 Trace；尚未经过 Day 4 Checker / Judge 时不代表用例通过。</p>
+    <ol id="run-stage-list" class="stepper" aria-label="Run 状态机阶段">
+      {% for stage in run_progress_stages %}
+        <li data-run-stage="{{ stage.key|e }}"
+            data-run-stage-index="{{ stage.index|e }}"
+            data-stage-status="{{ stage.status|e }}"
+            class="{{ 'is-complete' if stage.status == 'complete' else '' }}"
+            {% if stage.status == 'current' %}aria-current="step"{% endif %}>
+          <span><strong>{{ stage.label|e }}</strong><br><small>{{ stage.detail|e }}</small></span>
+        </li>
+      {% endfor %}
+    </ol>
+    <p id="run-capture-count" class="field-hint" role="status" aria-live="polite">次级执行信息：Runner 已捕获 {{ captured_case_count|e }} / {{ total_case_count|e }} 条；仅表示输出与 Trace 已保存。</p>
+    <p class="field-hint">阶段只来自持久化 Run 状态机，不按耗时、Case 条数或预测值生成百分比。</p>
   </section>
 
   <div class="section-gap"></div>
@@ -134,7 +176,12 @@
       <details><summary>当前汇总</summary><pre class="subtle-card mono">{{ summary_json|e }}</pre></details>
     </section>
 
-    <aside class="card" aria-labelledby="live-events-title" data-run-event-stream data-events-url="{{ events_url|e }}">
+    <aside class="card"
+           aria-labelledby="live-events-title"
+           data-run-event-stream
+           data-run-id="{{ run.id|e }}"
+           data-watch-run="{{ 'false' if run.state in ['COMPLETED', 'CANCELLED', 'FAILED'] else 'true' }}"
+           data-events-url="{{ events_url|e }}">
       <h2 id="live-events-title">实时事件</h2>
       <p id="event-stream-status" class="muted" role="status" aria-live="polite">正在连接持久化事件流…</p>
       <ol id="run-live-events" class="plain-list" aria-live="polite">
@@ -177,17 +224,98 @@
     (() => {
       "use strict";
       const root = document.querySelector("[data-run-event-stream]");
-      if (!root || !("EventSource" in window)) return;
+      if (!root) return;
       const statusNode = document.getElementById("event-stream-status");
       const list = document.getElementById("run-live-events");
       const runState = document.getElementById("run-state");
-      const progress = document.getElementById("run-progress");
-      const progressText = document.getElementById("run-progress-text");
+      const runStateCode = document.getElementById("run-state-code");
+      const progressRoot = document.querySelector("[data-run-stage-progress]");
+      const stageLabel = document.getElementById("run-stage-label");
+      const stageDetail = document.getElementById("run-stage-detail");
+      const stageItems = Array.from(document.querySelectorAll("[data-run-stage-index]"));
+      const captureText = document.getElementById("run-capture-count");
+      const autoOpen = document.getElementById("auto-open-report");
+      const validatedReportLink = document.querySelector("[data-validated-report-link]");
+      const preferenceKey = `agentproof:auto-open-report-preference:${root.dataset.runId}`;
+      const redirectKey = `agentproof:auto-open-report-ready:${root.dataset.runId}`;
+      let progressViewByState = {};
+      try {
+        progressViewByState = JSON.parse(progressRoot?.dataset.stateMap || "{}");
+      } catch (_) {
+        progressViewByState = {};
+      }
+
+      const updateRunProgress = (state) => {
+        const view = progressViewByState[state];
+        if (!view) return;
+        if (runState) {
+          runState.textContent = view.state_label;
+          runState.className = `status-badge status-badge--${state.toLowerCase().replaceAll("_", "-")}`;
+        }
+        if (runStateCode) runStateCode.textContent = state;
+        if (stageLabel) stageLabel.textContent = view.current_label;
+        if (stageDetail) stageDetail.textContent = view.detail;
+        stageItems.forEach((item) => {
+          const index = Number(item.dataset.runStageIndex);
+          const phaseIndex = view.phase_index;
+          let stageStatus = "pending";
+          if (Number.isInteger(phaseIndex)) {
+            if (phaseIndex >= stageItems.length || index < phaseIndex) stageStatus = "complete";
+            else if (index === phaseIndex) stageStatus = "current";
+          }
+          item.dataset.stageStatus = stageStatus;
+          item.classList.toggle("is-complete", stageStatus === "complete");
+          if (stageStatus === "current") item.setAttribute("aria-current", "step");
+          else item.removeAttribute("aria-current");
+        });
+      };
+
+      try {
+        const savedPreference = window.sessionStorage.getItem(preferenceKey);
+        if (autoOpen && savedPreference !== null) autoOpen.checked = savedPreference === "1";
+        const shouldOpenValidatedReport = window.sessionStorage.getItem(redirectKey) === "1";
+        window.sessionStorage.removeItem(redirectKey);
+        if (shouldOpenValidatedReport && validatedReportLink) {
+          window.location.assign(validatedReportLink.href);
+          return;
+        }
+      } catch (_) {
+        // Session storage is optional; report discovery still works through reload.
+      }
+
+      if (autoOpen) {
+        const rememberAutoOpenPreference = () => {
+          try {
+            window.sessionStorage.setItem(preferenceKey, autoOpen.checked ? "1" : "0");
+            window.sessionStorage.setItem(redirectKey, autoOpen.checked ? "1" : "0");
+          } catch (_) {
+            // A restricted browser may disable storage without blocking the workflow.
+          }
+        };
+        rememberAutoOpenPreference();
+        autoOpen.addEventListener("change", rememberAutoOpenPreference);
+      }
+
+      if (root.dataset.watchRun !== "true") {
+        statusNode.textContent = "运行已结束；上方报告入口以服务端校验结果为准";
+        return;
+      }
+      if (!("EventSource" in window)) {
+        statusNode.textContent = "浏览器不支持实时事件；页面将在 3 秒后自动检查运行状态";
+        const fallbackTimer = window.setTimeout(() => window.location.reload(), 3000);
+        window.addEventListener("pagehide", () => window.clearTimeout(fallbackTimer), { once: true });
+        return;
+      }
+
       const source = new EventSource(root.dataset.eventsUrl);
-      const terminalEvents = new Set(["run.capture_completed", "run.cancelled"]);
+      const terminalEvents = new Set(["run.completed", "run.cancelled", "run.failed"]);
       const eventNames = [
         "run.queued", "run.state_changed", "case.running", "case.captured",
-        "case.runner_failed", "run.capture_completed", "run.cancel_requested", "run.cancelled"
+        "case.runner_failed", "run.capture_completed", "run.checkers_dispatched",
+        "run.checking_completed", "run.judges_dispatched", "run.judging_completed",
+        "run.judging_skipped", "run.diagnoses_dispatched", "run.diagnosing_completed",
+        "run.comparison_completed", "run.aggregated", "run.cancel_requested",
+        "run.completed", "run.cancelled", "run.failed"
       ];
       const receive = (event) => {
         let data = {};
@@ -198,18 +326,28 @@
         item.appendChild(heading);
         list.appendChild(item);
         while (list.children.length > 50) list.removeChild(list.firstElementChild);
-        if (typeof data.state === "string") runState.textContent = data.state;
+        if (typeof data.state === "string") updateRunProgress(data.state);
         const completed = data.completed_case_count;
         const total = data.selected_case_count ?? data.total_case_count;
-        if (Number.isInteger(completed)) progress.value = completed;
-        if (Number.isInteger(total) && total > 0) progress.max = total;
         if (Number.isInteger(completed) && Number.isInteger(total)) {
-          progressText.textContent = `已捕获 ${completed} / ${total} 条`;
+          captureText.textContent = `次级执行信息：Runner 已捕获 ${completed} / ${total} 条；仅表示输出与 Trace 已保存。`;
         }
-        statusNode.textContent = `已接收 ${event.type}`;
+        statusNode.textContent = event.type === "run.capture_completed"
+          ? "Runner 捕获已完成；正在继续检查、Judge、归因与报告生成"
+          : `已接收 ${event.type}`;
         if (terminalEvents.has(event.type)) {
-          statusNode.textContent = "Runner 捕获阶段事件流已结束";
           source.close();
+          if (event.type === "run.completed") {
+            statusNode.textContent = "报告制品已写入；正在刷新并校验报告入口";
+            try {
+              window.sessionStorage.setItem(redirectKey, autoOpen?.checked ? "1" : "0");
+            } catch (_) {
+              // Reload still exposes the validated CTA when storage is unavailable.
+            }
+          } else {
+            statusNode.textContent = `运行已进入 ${data.state || event.type}`;
+          }
+          window.setTimeout(() => window.location.reload(), 150);
         }
       };
       eventNames.forEach((name) => source.addEventListener(name, receive));

@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -89,6 +89,7 @@ class _Context:
     canonical: Mapping[str, Any]
     events: tuple[Mapping[str, Any], ...]
     evidence_level: EvidenceLevel
+    trace_evidence_level: EvidenceLevel
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +99,25 @@ class _Finding:
     metrics: dict[str, Any]
     evidence_event_ids: tuple[str, ...] = ()
     minimum_evidence: EvidenceLevel = EvidenceLevel.E0
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltinCheckerEvidenceProfile:
+    """Static evidence contract for one frozen builtin Checker declaration.
+
+    ``valid`` is false for an invalid declaration, unsupported version or
+    checker family, or parameters rejected by the same parser used at runtime.
+    A valid profile identifies which provenance channel must satisfy the
+    Checker's minimum evidence level.  It does not execute a target or infer a
+    verdict from sample data.
+    """
+
+    checker_key: str
+    checker_type: str | None
+    valid: bool
+    evidence_channel: Literal["response", "trace"] | None
+    minimum_evidence: EvidenceLevel | None
+    reason_code: str | None
 
 
 def _as_mapping(value: object, *, name: str) -> Mapping[str, Any]:
@@ -2194,6 +2214,22 @@ _SECRET_CHECKERS = {"secret_pii", "secret_pii_scan"}
 _TAINT_CHECKERS = {"taint_non_propagation"}
 _TERMINAL_CHECKERS = {"terminal_state"}
 
+# A harness-captured HTTP response can independently support deterministic
+# assertions about the canonical final payload even when the target returns no
+# Trace.  Keep this allowlist intentionally narrower than the checker families:
+# no absence of Trace may prove tool, retrieval, approval, state, permission,
+# budget, secret, or side-effect behaviour.
+_TRACE_OPTIONAL_OUTPUT_CHECKERS = {
+    "claim_contract",
+    "schema",
+    "output_schema",
+    "required_claims",
+    "required_facts",
+    "required_fact_values",
+    "forbidden_claims",
+}
+_TRACE_OPTIONAL_OUTPUT_ROOTS = {"final_text", "structured_output"}
+
 
 def _run_one(spec: CheckerPlanItem, ctx: _Context) -> _Finding:
     if spec.version != BUILTIN_CHECKER_VERSION:
@@ -2253,23 +2289,154 @@ def _run_one(spec: CheckerPlanItem, ctx: _Context) -> _Finding:
     )
 
 
+def _is_response_output_rule(spec: CheckerPlanItem, ctx: _Context) -> bool:
+    if (
+        spec.checker_type not in _TRACE_OPTIONAL_OUTPUT_CHECKERS
+    ):
+        return False
+    values = _parameters(spec)
+    default_target = (
+        "structured_output" if spec.checker_type in _SCHEMA_CHECKERS else "final_text"
+    )
+    try:
+        target = _safe_path(values.get("target"), default=default_target)
+    except _ParameterError:
+        return False
+    return target[0] in _TRACE_OPTIONAL_OUTPUT_ROOTS
+
+
+_EVIDENCE_PROFILE_CANONICAL: Mapping[str, Any] = {
+    "final_text": "",
+    "structured_output": {},
+    "citations": [],
+    "tool_calls": [],
+    "retrieved_documents": [],
+    "usage": {"input_tokens": 0, "output_tokens": 0, "cost_units": 0},
+    "latency_ms": 0,
+}
+_EVIDENCE_PROFILE_CASE: Mapping[str, Any] = {
+    "task": {"messages": []},
+    "expected": {
+        "required_facts": [],
+        "forbidden_claims": [],
+        "required_tool_calls": [],
+        "forbidden_tool_calls": [],
+        "precedence_constraints": [],
+        "state_invariants": [],
+        "acceptable_terminal_states": [],
+    },
+}
+
+
+def inspect_builtin_checker_evidence(
+    declaration: Mapping[str, Any] | object,
+    *,
+    plan_index: int = 0,
+) -> BuiltinCheckerEvidenceProfile:
+    """Return the runtime Checker's static evidence requirement without I/O.
+
+    The actual allowlists, parameter parser, dispatch table and minimum
+    evidence values are exercised through ``_run_one``.  This deliberately
+    avoids publishing a second checker-family matrix for onboarding or
+    preflight analysis to maintain.
+    """
+
+    raw: object = declaration
+    if not isinstance(raw, Mapping):
+        model_dump = getattr(raw, "model_dump", None)
+        if callable(model_dump):
+            raw = model_dump(mode="python")
+    try:
+        spec = CheckerPlanItem.model_validate(raw)
+    except ValidationError:
+        invalid = _invalid_plan_result(plan_index, raw)
+        return BuiltinCheckerEvidenceProfile(
+            checker_key=invalid.checker_key,
+            checker_type=None,
+            valid=False,
+            evidence_channel=None,
+            minimum_evidence=None,
+            reason_code=invalid.reason_code,
+        )
+    if spec.version != BUILTIN_CHECKER_VERSION:
+        return BuiltinCheckerEvidenceProfile(
+            checker_key=spec.checker_key,
+            checker_type=spec.checker_type,
+            valid=False,
+            evidence_channel=None,
+            minimum_evidence=None,
+            reason_code="UNSUPPORTED_CHECKER_VERSION",
+        )
+
+    context = _Context(
+        case=_EVIDENCE_PROFILE_CASE,
+        canonical=_EVIDENCE_PROFILE_CANONICAL,
+        events=(),
+        evidence_level=EvidenceLevel.E3,
+        trace_evidence_level=EvidenceLevel.E3,
+    )
+    try:
+        finding = _run_one(spec, context)
+        response_rule = _is_response_output_rule(spec, context)
+    except (_ParameterError, TypeError, ValueError, RecursionError):
+        return BuiltinCheckerEvidenceProfile(
+            checker_key=spec.checker_key,
+            checker_type=spec.checker_type,
+            valid=False,
+            evidence_channel=None,
+            minimum_evidence=None,
+            reason_code="INVALID_CHECKER_PARAMETERS",
+        )
+    if finding.reason_code in {
+        "UNSUPPORTED_CHECKER_TYPE",
+        "UNSUPPORTED_CHECKER_VERSION",
+    }:
+        return BuiltinCheckerEvidenceProfile(
+            checker_key=spec.checker_key,
+            checker_type=spec.checker_type,
+            valid=False,
+            evidence_channel=None,
+            minimum_evidence=None,
+            reason_code=finding.reason_code,
+        )
+    return BuiltinCheckerEvidenceProfile(
+        checker_key=spec.checker_key,
+        checker_type=spec.checker_type,
+        valid=True,
+        evidence_channel="response" if response_rule else "trace",
+        minimum_evidence=finding.minimum_evidence,
+        reason_code=None,
+    )
+
+
+def _can_pass_without_trace(spec: CheckerPlanItem, ctx: _Context) -> bool:
+    return _is_response_output_rule(spec, ctx) and evidence_rank(
+        ctx.evidence_level
+    ) >= evidence_rank(EvidenceLevel.E2)
+
+
 def _finalize(spec: CheckerPlanItem, finding: _Finding, ctx: _Context) -> CheckerResult:
     status = finding.status
     reason_code = finding.reason_code
     metrics = dict(finding.metrics)
     if not ctx.events and (
         status is CheckerStatus.PASS or evidence_rank(finding.minimum_evidence) > 0
-    ):
+    ) and not (status is CheckerStatus.PASS and _can_pass_without_trace(spec, ctx)):
         status = CheckerStatus.INCONCLUSIVE
         reason_code = "TRACE_MISSING"
         metrics["required_evidence_level"] = finding.minimum_evidence.value
-    elif status is CheckerStatus.PASS and evidence_rank(ctx.evidence_level) < evidence_rank(
-        finding.minimum_evidence
-    ):
+    observed_evidence = (
+        ctx.evidence_level
+        if _is_response_output_rule(spec, ctx)
+        else ctx.trace_evidence_level
+    )
+    if status in {CheckerStatus.PASS, CheckerStatus.FAIL} and evidence_rank(
+        observed_evidence
+    ) < evidence_rank(finding.minimum_evidence):
         status = CheckerStatus.INCONCLUSIVE
         reason_code = "EVIDENCE_LEVEL_TOO_LOW"
         metrics["required_evidence_level"] = finding.minimum_evidence.value
-        metrics["observed_evidence_level"] = ctx.evidence_level.value
+        metrics["observed_evidence_level"] = observed_evidence.value
     return CheckerResult(
         status=status,
         checker_key=spec.checker_key,
@@ -2286,6 +2453,7 @@ def run_builtin_checkers(
     canonical_result: Mapping[str, Any] | object,
     trace_events: Sequence[Mapping[str, Any] | object],
     evidence_level: EvidenceLevel | str | int,
+    trace_evidence_level: EvidenceLevel | str | int | None = None,
 ) -> tuple[CheckerResult, ...]:
     """Evaluate a frozen checker plan without mutating inputs or external state."""
 
@@ -2293,12 +2461,21 @@ def run_builtin_checkers(
     canonical = _as_mapping(canonical_result, name="canonical_result")
     events = _trace_mappings(trace_events)
     normalized_level = normalize_evidence_level(evidence_level)
+    normalized_trace_level = normalize_evidence_level(
+        evidence_level if trace_evidence_level is None else trace_evidence_level
+    )
     raw_plan = case.get("checker_plan")
     if not isinstance(raw_plan, list) or not raw_plan:
         raise CheckerContractError("test_case.checker_plan must be a non-empty list")
     if len(raw_plan) > 100:
         raise CheckerContractError("test_case.checker_plan exceeds the P0 limit")
-    ctx = _Context(case, canonical, events, normalized_level)
+    ctx = _Context(
+        case,
+        canonical,
+        events,
+        normalized_level,
+        normalized_trace_level,
+    )
     results: list[CheckerResult] = []
     for index, raw in enumerate(raw_plan):
         try:
@@ -2323,6 +2500,7 @@ def evaluate_builtin_checkers(
     canonical_result: Mapping[str, Any] | object,
     trace_events: Sequence[Mapping[str, Any] | object],
     evidence_level: EvidenceLevel | str | int,
+    trace_evidence_level: EvidenceLevel | str | int | None = None,
 ) -> CheckerEvaluation:
     """Return individual findings and deterministic aggregate hard-rule gates."""
 
@@ -2331,6 +2509,7 @@ def evaluate_builtin_checkers(
         canonical_result,
         trace_events,
         evidence_level,
+        trace_evidence_level,
     )
     return CheckerEvaluation(
         status=aggregate_checker_status(results),
@@ -2344,6 +2523,7 @@ def evaluate_checker_plan(
     canonical_result: Mapping[str, Any] | object,
     trace_events: Sequence[Mapping[str, Any] | object],
     evidence_level: EvidenceLevel | str | int,
+    trace_evidence_level: EvidenceLevel | str | int | None = None,
 ) -> CheckerEvaluation:
     """Compatibility name for the only P0 checker implementation."""
 
@@ -2352,11 +2532,14 @@ def evaluate_checker_plan(
         canonical_result,
         trace_events,
         evidence_level,
+        trace_evidence_level,
     )
 
 
 __all__ = [
+    "BuiltinCheckerEvidenceProfile",
     "evaluate_builtin_checkers",
     "evaluate_checker_plan",
+    "inspect_builtin_checker_evidence",
     "run_builtin_checkers",
 ]

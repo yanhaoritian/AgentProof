@@ -42,6 +42,22 @@
     </section>
   {% endif %}
 
+  {% if golden_set_state == 'GENERATING' %}
+    <div class="notice" role="status" aria-live="polite"
+         data-golden-generation-poll
+         data-poll-url="{{ filter_cases_url|default('/ui/golden-set-versions/' ~ golden_set_version_id, true)|e }}"
+         data-poll-interval-ms="2000">
+      <strong>正在生成 Golden Set。</strong>
+      <span>PostgreSQL 租约任务正在处理；本页会自动检查，进入待人工审核或生成失败后停止。</span>
+    </div>
+    <noscript><p class="notice notice--warning">浏览器脚本未启用，请手动刷新页面检查生成结果。</p></noscript>
+  {% elif golden_set_state == 'GENERATION_FAILED' %}
+    <div class="notice notice--danger" role="status">
+      <strong>Golden Set 生成失败。</strong>
+      <span>自动检查已停止；请返回已确认 Spec，核对输入后生成一个新版本。</span>
+    </div>
+  {% endif %}
+
   {% if locked %}
     <div class="notice notice--success" role="status">
       <strong>当前版本为只读。</strong>
@@ -60,17 +76,10 @@
       {% endif %}
 
       {% if golden_set_state == 'REVIEW_REQUIRED' and not locked %}
-        <form class="toolbar-end"
-              method="post"
-              action="{{ submit_review_url|default('/ui/golden-set-versions/' ~ golden_set_version_id ~ '/submit-review', true)|e }}"
-              hx-post="{{ submit_review_url|default('/ui/golden-set-versions/' ~ golden_set_version_id ~ '/submit-review', true)|e }}"
-              hx-target="#main-content"
-              hx-select="#main-content"
-              hx-swap="outerHTML"
-              hx-disabled-elt="button"
-              hx-confirm="提交审核前请确认候选用例已保存。是否继续？">
-          <button class="button button--secondary" type="submit">提交人工审核</button>
-        </form>
+        <a class="button toolbar-end"
+           href="/ui/golden-set-versions/{{ golden_set_version_id|e }}/continuous-review">
+          连续审核全部用例
+        </a>
       {% endif %}
 
       <a class="button button--quiet toolbar-end" href="#approval-panel">查看批准条件</a>

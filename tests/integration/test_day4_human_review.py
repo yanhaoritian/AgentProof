@@ -628,22 +628,27 @@ def test_review_committed_first_is_frozen_into_aggregation_and_only_replays_afte
     assert replay.json()["decision"] == created.response["decision"]
     assert replay.json()["review_round"] == created.response["review_round"]
 
-    before_rejections = _review_write_counts(run_id, execution_id)
-    assert before_rejections == {
+    before_late_reviews = _review_write_counts(run_id, execution_id)
+    assert before_late_reviews == {
         "reviews": 1,
         "audits": 1,
         "events": 1,
         "idempotency_keys": 1,
     }
-    frozen = client.post(
+    after_aggregation = client.post(
         route,
         headers={**headers, "Idempotency-Key": "review-after-aggregation"},
         json=body,
     )
-    assert frozen.status_code == 409, frozen.text
-    assert frozen.json()["detail"] == (
-        "human reviews are frozen after day5 aggregation"
-    )
+    assert after_aggregation.status_code == 201, after_aggregation.text
+    assert after_aggregation.json()["review_round"] == 2
+    after_aggregation_counts = _review_write_counts(run_id, execution_id)
+    assert after_aggregation_counts == {
+        "reviews": 2,
+        "audits": 2,
+        "events": 2,
+        "idempotency_keys": 2,
+    }
     changed_old_key = client.post(
         route,
         headers=headers,
@@ -651,7 +656,7 @@ def test_review_committed_first_is_frozen_into_aggregation_and_only_replays_afte
     )
     assert changed_old_key.status_code == 409, changed_old_key.text
     assert "different body" in changed_old_key.json()["detail"]
-    assert _review_write_counts(run_id, execution_id) == before_rejections
+    assert _review_write_counts(run_id, execution_id) == after_aggregation_counts
 
     _finish_report(run_id, settings, owner="review-first-render")
     completed = client.post(
@@ -659,14 +664,17 @@ def test_review_committed_first_is_frozen_into_aggregation_and_only_replays_afte
         headers={**headers, "Idempotency-Key": "review-after-completion"},
         json=body,
     )
-    assert completed.status_code == 409, completed.text
-    assert completed.json()["detail"] == (
-        "human reviews are frozen after day5 aggregation"
-    )
-    assert _review_write_counts(run_id, execution_id) == before_rejections
+    assert completed.status_code == 201, completed.text
+    assert completed.json()["review_round"] == 3
+    assert _review_write_counts(run_id, execution_id) == {
+        "reviews": 3,
+        "audits": 3,
+        "events": 3,
+        "idempotency_keys": 3,
+    }
 
 
-def test_aggregation_committed_first_rejects_waiting_review_without_side_effects(
+def test_aggregation_committed_first_keeps_late_review_out_of_frozen_gate(
     client: TestClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -735,16 +743,22 @@ def test_aggregation_committed_first_rejects_waiting_review_without_side_effects
         finally:
             release_aggregation.set()
         assert aggregate_future.result(timeout=20) is True
-        rejected = review_future.result(timeout=20)
+        created = review_future.result(timeout=20)
 
-    assert rejected.status_code == 409, rejected.text
-    assert rejected.json()["detail"] == (
-        "human reviews are frozen after day5 aggregation"
-    )
-    no_writes = {
-        "reviews": 0,
-        "audits": 0,
-        "events": 0,
-        "idempotency_keys": 0,
+    assert created.status_code == 201, created.text
+    assert _review_write_counts(run_id, execution_id) == {
+        "reviews": 1,
+        "audits": 1,
+        "events": 1,
+        "idempotency_keys": 1,
     }
-    assert _review_write_counts(run_id, execution_id) == no_writes
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        assert run is not None
+        counts = dict(run.summary)["day5_aggregation"]["counts"]
+        if outcome == "PASS":
+            assert counts["effective_passed_cases"] == 1
+            assert counts["effective_failed_cases"] == 0
+        else:
+            assert counts["effective_passed_cases"] == 0
+            assert counts["effective_failed_cases"] == 1

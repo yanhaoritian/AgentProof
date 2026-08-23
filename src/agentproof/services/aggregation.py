@@ -23,14 +23,33 @@ class HumanEffectiveVerdict(StrEnum):
     INCONCLUSIVE = "INCONCLUSIVE"
 
 
+class AutomaticFailureBasis(StrEnum):
+    """Auditable origin of an automatic business-level FAIL.
+
+    Infrastructure and inconclusive outcomes deliberately do not use this
+    field.  ``MIXED`` means at least one deterministic Rule and one semantic
+    Judge both failed; the deterministic Rule remains authoritative.
+    """
+
+    RULE = "RULE"
+    JUDGE = "JUDGE"
+    MIXED = "MIXED"
+
+
 class GateCaseFact(_FrozenModel):
     stable_key: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{2,159}$")
     severity: Severity
     automatic_outcome: EvaluationOutcome
+    automatic_failure_basis: AutomaticFailureBasis | None = None
     human_effective_verdict: HumanEffectiveVerdict | None = None
 
     @model_validator(mode="after")
     def human_review_respects_infrastructure_boundaries(self) -> Self:
+        if self.automatic_outcome is EvaluationOutcome.FAIL:
+            if self.automatic_failure_basis is None:
+                raise ValueError("automatic FAIL requires an auditable failure basis")
+        elif self.automatic_failure_basis is not None:
+            raise ValueError("automatic failure basis is only valid for automatic FAIL")
         if self.human_effective_verdict in {
             HumanEffectiveVerdict.PASS,
             HumanEffectiveVerdict.FAIL,
@@ -47,11 +66,29 @@ class GateCaseFact(_FrozenModel):
             )
         return self
 
-    @property
-    def effective_outcome(self) -> EvaluationOutcome:
+    def effective_outcome_for_gate(
+        self, *, judge_reliability_sufficient: bool
+    ) -> EvaluationOutcome:
         if self.human_effective_verdict is None:
+            if (
+                self.automatic_outcome is EvaluationOutcome.FAIL
+                and self.automatic_failure_basis is AutomaticFailureBasis.JUDGE
+                and not judge_reliability_sufficient
+            ):
+                return EvaluationOutcome.INCONCLUSIVE
             return self.automatic_outcome
         return EvaluationOutcome(self.human_effective_verdict.value)
+
+    @property
+    def is_confirmed_failure(self) -> bool:
+        if self.human_effective_verdict is HumanEffectiveVerdict.FAIL:
+            return True
+        return (
+            self.human_effective_verdict is None
+            and self.automatic_outcome is EvaluationOutcome.FAIL
+            and self.automatic_failure_basis
+            in {AutomaticFailureBasis.RULE, AutomaticFailureBasis.MIXED}
+        )
 
 
 class GateAggregationInput(_FrozenModel):
@@ -217,7 +254,7 @@ class GateAggregationResult(_FrozenModel):
             facts.valid_cases == self.counts.effective_valid_cases,
             facts.critical_cases == self.counts.effective_critical_cases,
             facts.confirmed_critical_failures
-            == self.counts.effective_critical_failed_cases,
+            <= self.counts.effective_critical_failed_cases,
             facts.inconclusive_cases == expected_inconclusive,
             facts.unresolved_human_disagreements
             == self.counts.unresolved_human_disagreements,
@@ -256,13 +293,24 @@ def _rate(numerator: int, denominator: int) -> RateFact:
 def aggregate_gate(input_data: GateAggregationInput) -> GateAggregationResult:
     """Build raw counts, GateFacts, then invoke the existing code-only gate."""
 
-    effective = [(case, case.effective_outcome) for case in input_data.cases]
+    effective = [
+        (
+            case,
+            case.effective_outcome_for_gate(
+                judge_reliability_sufficient=input_data.judge_reliability_sufficient
+            ),
+        )
+        for case in input_data.cases
+    ]
     passed = [item for item in effective if item[1] is EvaluationOutcome.PASS]
     failed = [item for item in effective if item[1] is EvaluationOutcome.FAIL]
     valid = [*passed, *failed]
     critical = [item for item in valid if item[0].severity is Severity.CRITICAL]
     critical_passed = [item for item in critical if item[1] is EvaluationOutcome.PASS]
     critical_failed = [item for item in critical if item[1] is EvaluationOutcome.FAIL]
+    confirmed_critical_failed = [
+        item for item in critical_failed if item[0].is_confirmed_failure
+    ]
 
     def automatic_count(outcome: EvaluationOutcome) -> int:
         return sum(case.automatic_outcome is outcome for case in input_data.cases)
@@ -332,7 +380,7 @@ def aggregate_gate(input_data: GateAggregationInput) -> GateAggregationResult:
         overall_pass_rate=rates.overall_pass_rate.value or 0.0,
         critical_regressions=input_data.critical_regressions,
         infra_error_rate=rates.infra_error_rate.value or 0.0,
-        confirmed_critical_failures=len(critical_failed),
+        confirmed_critical_failures=len(confirmed_critical_failed),
         inconclusive_cases=unresolved_for_gate,
         judge_reliability_sufficient=input_data.judge_reliability_sufficient,
         unresolved_human_disagreements=unresolved_human,
@@ -349,6 +397,7 @@ def aggregate_gate(input_data: GateAggregationInput) -> GateAggregationResult:
 __all__ = [
     "AggregateCounts",
     "AggregationRates",
+    "AutomaticFailureBasis",
     "GateAggregationInput",
     "GateAggregationResult",
     "GateCaseFact",

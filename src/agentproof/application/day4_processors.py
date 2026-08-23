@@ -111,6 +111,7 @@ class CheckerBundle:
     canonical_result: dict[str, Any]
     trace_events: tuple[dict[str, Any], ...]
     evidence_level: str
+    trace_evidence_level: str
     provisional_outcome: CaseOutcome | None
 
 
@@ -284,6 +285,17 @@ def _load_checker_bundle(
         raw_outcome = dict(execution.canonical_result).get("provisional_outcome")
         provisional = _PROVISIONAL_OUTCOMES.get(str(raw_outcome))
         snapshot = dict(run.frozen_snapshot)
+        raw_trace_evidence_level = snapshot.get("target_trace_evidence_level")
+        if raw_trace_evidence_level not in {"E0", "E1", "E2", "E3"}:
+            # Runs frozen before response/Trace provenance was split must not
+            # let a Generic HTTP E2 response promote target-self-reported Trace.
+            raw_trace_evidence_level = (
+                "E3"
+                if snapshot.get("target_evidence_level") == "E3"
+                else "E1"
+                if events
+                else "E0"
+            )
         return CheckerBundle(
             job_id=job.id,
             run_id=run.id,
@@ -292,6 +304,7 @@ def _load_checker_bundle(
             canonical_result=dict(execution.canonical_result),
             trace_events=events,
             evidence_level=str(snapshot.get("target_evidence_level", "E0")),
+            trace_evidence_level=str(raw_trace_evidence_level),
             provisional_outcome=provisional,
         )
 
@@ -1016,12 +1029,7 @@ def _validate_runtime_snapshot(run: EvaluationRun, runtime: JudgeRuntime) -> dic
     snapshot = dict(run.frozen_snapshot).get("judge")
     if not isinstance(snapshot, Mapping) or snapshot.get("enabled") is not True:
         raise Day4ContractError("run_judge Job has no enabled frozen Judge")
-    expected = {
-        "provider": runtime.provider_name,
-        "model": runtime.model_name,
-        "prompt_sha256": runtime.provider.prompt_sha256,
-        "evaluator_fingerprint": runtime.provider.evaluator_fingerprint,
-    }
+    expected = runtime.descriptor.snapshot_fields()
     for key, observed in expected.items():
         if snapshot.get(key) != observed:
             raise Day4ContractError(f"runtime Judge {key} differs from the frozen Run")
@@ -1626,6 +1634,7 @@ async def process_one_evaluation_job(
                     bundle.canonical_result,
                     bundle.trace_events,
                     bundle.evidence_level,
+                    bundle.trace_evidence_level,
                 )
             await asyncio.to_thread(
                 _persist_checker_evaluation,

@@ -163,10 +163,11 @@ def _persist_normalized(
                 details={"stable_id": capability.stable_id, "spec_version_id": str(spec.id)},
             )
 
-        rubric_config = {
-            "schema_version": "agentproof.rubric.v1",
-            "criteria": [item.model_dump(mode="json") for item in normalized.suggested_rubrics],
-        }
+        from agentproof.domain.rubric_config import build_rubric_config
+
+        rubric_config = build_rubric_config(
+            [item.model_dump(mode="json") for item in normalized.suggested_rubrics]
+        )
         rubric = RubricVersion(
             spec_version_id=spec.id,
             version_no=1,

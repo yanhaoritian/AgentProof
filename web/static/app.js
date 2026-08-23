@@ -217,12 +217,43 @@
     });
   };
 
+  let goldenGenerationPollTimer = null;
+
+  const bindGoldenGenerationPolling = (root = document) => {
+    const watcher = root.matches?.("[data-golden-generation-poll]")
+      ? root
+      : root.querySelector?.("[data-golden-generation-poll]");
+    if (!watcher || watcher.dataset.pollBound === "true") return;
+    const pollUrl = watcher.dataset.pollUrl;
+    if (!pollUrl?.startsWith("/ui/golden-set-versions/")) return;
+    watcher.dataset.pollBound = "true";
+    if (goldenGenerationPollTimer !== null) {
+      window.clearTimeout(goldenGenerationPollTimer);
+    }
+    const requestedInterval = Number(watcher.dataset.pollIntervalMs);
+    const interval = Number.isFinite(requestedInterval)
+      && requestedInterval >= 1000
+      && requestedInterval <= 10000
+      ? requestedInterval
+      : 3000;
+    goldenGenerationPollTimer = window.setTimeout(() => {
+      window.location.assign(pollUrl);
+    }, interval);
+    window.addEventListener("pagehide", () => {
+      if (goldenGenerationPollTimer !== null) {
+        window.clearTimeout(goldenGenerationPollTimer);
+        goldenGenerationPollTimer = null;
+      }
+    }, { once: true });
+  };
+
   const initialize = (root = document) => {
     bindCharacterCounters(root);
     bindDirtyForms(root);
     bindRunRetryForms(root);
     bindReportShareForms(root);
     bindReportTabs(root);
+    bindGoldenGenerationPolling(root);
   };
 
   document.addEventListener("DOMContentLoaded", () => initialize());
@@ -230,6 +261,16 @@
   document.addEventListener("htmx:beforeRequest", (event) => {
     const message = event.target.getAttribute?.("data-request-message");
     if (message) announce(message);
+  });
+
+  // Form endpoints render validation errors with 409 Conflict. Swap those
+  // responses so the user sees the error summary instead of a stuck spinner.
+  document.addEventListener("htmx:beforeSwap", (event) => {
+    const statusCode = event.detail.xhr?.status;
+    if (statusCode === 409 || statusCode === 422) {
+      event.detail.shouldSwap = true;
+      event.detail.isError = false;
+    }
   });
 
   document.addEventListener("htmx:afterSwap", (event) => {
@@ -242,10 +283,20 @@
   });
 
   document.addEventListener("htmx:afterRequest", (event) => {
-    if (event.detail.successful) announce("操作已完成");
+    if (event.detail.successful) {
+      announce("操作已完成");
+      return;
+    }
+    const statusCode = event.detail.xhr?.status;
+    if (statusCode === 409 || statusCode === 422) {
+      announce("未保存成功，请查看页面中的错误提示");
+      return;
+    }
   });
 
-  document.addEventListener("htmx:responseError", () => {
+  document.addEventListener("htmx:responseError", (event) => {
+    const statusCode = event.detail.xhr?.status;
+    if (statusCode === 409 || statusCode === 422) return;
     announce("请求未完成，请检查页面提示后重试");
   });
 

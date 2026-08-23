@@ -54,6 +54,12 @@
       {% if idempotency_key|default('', true) %}
         <input type="hidden" name="idempotency_key" value="{{ idempotency_key|e }}">
       {% endif %}
+      {% if flow|default('', true) %}
+        <input type="hidden" name="flow" value="{{ flow|e }}">
+      {% endif %}
+      {% if return_to|default('', true) %}
+        <input type="hidden" name="return_to" value="{{ return_to|e }}">
+      {% endif %}
 
       <div class="form-grid">
         <div class="field field--full">

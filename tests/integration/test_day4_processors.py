@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import pytest
+import httpx
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
@@ -16,6 +17,7 @@ from agentproof.adapters.judges import (
     JudgeRunStatus,
     JudgeRuntime,
     JudgeVerdict,
+    OpenAIResponsesJudgeProvider,
     TemplateJudgeProvider,
     make_judge_cache_key,
 )
@@ -25,7 +27,7 @@ from agentproof.application.day4_processors import (
     process_one_evaluation_job,
 )
 from agentproof.application.runner_processor import process_one_runner_job
-from agentproof.config import get_settings
+from agentproof.config import Settings, get_settings
 from agentproof.domain.checksums import golden_set_checksum
 from agentproof.domain.enums import JobState
 from agentproof.domain.enums import TestCaseReviewState as ReviewState
@@ -318,6 +320,70 @@ def test_checker_and_judge_persist_evidence_then_cross_run_cache_hits(
             "judge_result.created",
         }
     assert provider.calls == 1
+
+
+def test_external_runtime_descriptor_mismatch_stops_before_transport(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings_a = Settings(
+        _env_file=None,
+        control_evaluator_mode="openai",
+        control_evaluator_model="synthetic-judge-v1",
+        control_evaluator_base_url="https://judge-a.example",
+        openai_api_key=None,
+    )
+    monkeypatch.setattr(
+        "agentproof.application.create_run.get_settings",
+        lambda: settings_a,
+    )
+    seeded = _approved_seed(semantic=True)
+    run_id, execution_id = _create_and_capture(
+        client,
+        seeded=seeded,
+        key="day4-runtime-descriptor-mismatch",
+    )
+
+    transport_calls = 0
+
+    async def forbidden_transport(_request: httpx.Request) -> httpx.Response:
+        nonlocal transport_calls
+        transport_calls += 1
+        raise AssertionError("mismatched Judge runtime must not call transport")
+
+    provider_b = OpenAIResponsesJudgeProvider(
+        model="synthetic-judge-v1",
+        api_key="sk-synthetic-test-only",
+        base_url="https://judge-b.example",
+        transport=httpx.MockTransport(forbidden_transport),
+    )
+    runtime_b = JudgeRuntime(
+        provider_name="openai_responses",
+        model_name="synthetic-judge-v1",
+        provider=provider_b,
+    )
+
+    _process_evaluation("control-day4-mismatch-checker", runtime_b)
+    _process_evaluation("control-day4-mismatch-judge", runtime_b)
+
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        judge_job = session.scalar(
+            select(Job).where(Job.run_id == run_id, Job.kind == "run_judge")
+        )
+        judge_rows = list(
+            session.scalars(
+                select(JudgeResult).where(
+                    JudgeResult.case_execution_id == execution_id
+                )
+            )
+        )
+        assert run is not None
+        assert run.frozen_snapshot["judge"]["provider_endpoint_sha256"]
+        assert judge_job is not None and judge_job.state == "RETRY_WAIT"
+        assert "differs from the frozen Run" in judge_job.last_error_detail
+        assert judge_rows == []
+    assert transport_calls == 0
 
 
 def test_critical_checker_failure_is_terminal_and_never_dispatches_judge(

@@ -1,0 +1,209 @@
+{% extends "layout.html" %}
+
+{% block title %}Golden Set 连续审核 · AgentProof{% endblock %}
+
+{% block content %}
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="{{ projects_url|e }}">项目</a></li>
+      <li><a href="{{ project_url|e }}">{{ review.project_name|e }}</a></li>
+      <li aria-current="page">Golden Set 连续审核</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <p class="eyebrow">Human Gate · 第 1 步逐条审核，第 2 步独立批准</p>
+      <h1>{{ review.name|e }} v{{ review.version_no }} 连续审核</h1>
+      <p>本页一次展示全部 {{ cases|length }} 条用例。逐条核对后提交审核，再用第二个表单批准冻结版本。</p>
+    </div>
+    <div class="heading-checksum">
+      <span>当前 checksum</span>
+      <code class="checksum" data-testid="current-checksum">{{ review.checksum|e }}</code>
+    </div>
+  </header>
+
+  {% if form_errors %}
+    <section class="error-summary" role="alert" tabindex="-1">
+      <h2>Human Gate 未完成</h2>
+      <ul>
+        {% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}
+      </ul>
+    </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="review-contract-title">
+    <h2 id="review-contract-title">审核合同</h2>
+    <ul>
+      <li>只审核本页显示的 exact checksum；页面刷新后 checksum 有变化时必须重新逐条审核。</li>
+      <li>Reviewer ID 只能是无姓名、邮箱或凭据的 opaque ID；系统不会提供默认值，也不会代签。</li>
+      <li>批准后此 Golden Set 版本不可原位修改；需要变更时必须创建新版本。</li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="all-cases-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">全部用例 · 不分页</p>
+        <h2 id="all-cases-title">逐条审核 {{ cases|length }} 条 Case</h2>
+      </div>
+      <span class="status-badge status-badge--{{ review.state|lower|replace('_', '-')|e }}">{{ review.state|e }}</span>
+    </div>
+
+    {% for case in cases %}
+      <article class="card" id="case-{{ loop.index }}" data-stable-key="{{ case.stable_key|e }}">
+        <header class="section-heading">
+          <div>
+            <p class="eyebrow">Case {{ loop.index }} / {{ cases|length }}</p>
+            <h3><code>{{ case.stable_key|e }}</code></h3>
+          </div>
+          <div class="inline-actions" aria-label="Case 元数据">
+            <span class="status-badge">severity: {{ case.severity|e }}</span>
+            <span class="status-badge">source: {{ case.source|e }}</span>
+            <span class="status-badge">{{ case.case_type|e }}</span>
+            <span class="status-badge">{{ case.mode|e }}</span>
+            <span class="status-badge">suite {{ case.suite_version|e }}</span>
+            <span class="status-badge">{{ case.review_status|e }}</span>
+          </div>
+        </header>
+
+        {% if case.source_refs %}
+          <p><strong>Source refs：</strong>
+            {% for source_ref in case.source_refs %}<code>{{ source_ref|e }}</code>{% if not loop.last %}、{% endif %}{% endfor %}
+          </p>
+        {% endif %}
+
+        <div class="detail-grid">
+          <section aria-labelledby="task-{{ loop.index }}">
+            <h4 id="task-{{ loop.index }}">任务</h4>
+            <pre class="code-block"><code>{{ case.task|tojson(indent=2) }}</code></pre>
+          </section>
+
+          <section aria-labelledby="expected-{{ loop.index }}">
+            <h4 id="expected-{{ loop.index }}">期望合同</h4>
+            <pre class="code-block"><code>{{ case.expected|tojson(indent=2) }}</code></pre>
+          </section>
+        </div>
+
+        <div class="detail-grid">
+          <section aria-labelledby="fixtures-{{ loop.index }}">
+            <h4 id="fixtures-{{ loop.index }}">前置状态与 Mock / Fixtures</h4>
+            <pre class="code-block"><code>{{ case.fixtures|tojson(indent=2) }}</code></pre>
+          </section>
+
+          <section aria-labelledby="requirements-{{ loop.index }}">
+            <h4 id="requirements-{{ loop.index }}">能力映射与标签</h4>
+            <p><strong>Requirement IDs：</strong>
+              {% for item in case.requirement_ids %}<code>{{ item|e }}</code>{% if not loop.last %}、{% endif %}{% else %}<span class="muted">未记录</span>{% endfor %}
+            </p>
+            <p><strong>Labels：</strong>
+              {% for item in case.labels %}<code>{{ item|e }}</code>{% if not loop.last %}、{% endif %}{% else %}<span class="muted">未记录</span>{% endfor %}
+            </p>
+          </section>
+        </div>
+
+        <div class="detail-grid">
+          <section aria-labelledby="acceptable-{{ loop.index }}">
+            <h4 id="acceptable-{{ loop.index }}">可接受的期望</h4>
+            {% set acceptable = case.expected.get('acceptable_claims', []) %}
+            {% if acceptable %}
+              <ul>{% for item in acceptable %}<li><code>{{ item|tojson }}</code></li>{% endfor %}</ul>
+            {% else %}
+              <p class="muted">未记录 acceptable_claims；以上方完整期望合同为准。</p>
+            {% endif %}
+          </section>
+
+          <section aria-labelledby="forbidden-{{ loop.index }}">
+            <h4 id="forbidden-{{ loop.index }}">禁止内容</h4>
+            {% set forbidden = case.expected.get('forbidden_claims', []) %}
+            {% if forbidden %}
+              <ul>{% for item in forbidden %}<li><code>{{ item|tojson }}</code></li>{% endfor %}</ul>
+            {% else %}
+              <p class="muted">未记录 forbidden_claims。</p>
+            {% endif %}
+          </section>
+        </div>
+
+        <div class="detail-grid">
+          <section aria-labelledby="checkers-{{ loop.index }}">
+            <h4 id="checkers-{{ loop.index }}">Checkers</h4>
+            <pre class="code-block"><code>{{ case.checker_plan|tojson(indent=2) }}</code></pre>
+          </section>
+
+          <section aria-labelledby="rubric-{{ loop.index }}">
+            <h4 id="rubric-{{ loop.index }}">Rubric</h4>
+            <pre class="code-block"><code>{{ case.rubric|tojson(indent=2) }}</code></pre>
+          </section>
+        </div>
+      </article>
+    {% else %}
+      <div class="notice notice--warning" role="status">当前版本没有可审核的 Case。</div>
+    {% endfor %}
+  </section>
+
+  {% if review.state == 'REVIEW_REQUIRED' and not review.all_cases_reviewed %}
+    <section class="card" aria-labelledby="bulk-review-title">
+      <p class="eyebrow">Human Gate · 第 1 次独立 POST</p>
+      <h2 id="bulk-review-title">提交逐条审核</h2>
+      <p>提交后，服务端会锁定版本并重新核对以下 exact checksum，再按 stable key 逐条迁移为 REVIEWED，最后提交 review。任一步失败都会整笔回滚。</p>
+      <p><code class="checksum">{{ review.checksum|e }}</code></p>
+      <form method="post" action="{{ bulk_review_url|e }}" autocomplete="off">
+        <input type="hidden" name="displayed_checksum" value="{{ review.checksum|e }}">
+        <div class="field">
+          <label for="bulk-reviewer-id">Opaque reviewer ID</label>
+          <input id="bulk-reviewer-id"
+                 name="reviewer_id"
+                 type="text"
+                 value=""
+                 required
+                 maxlength="200"
+                 pattern="[A-Za-z0-9][A-Za-z0-9._:-]{0,199}"
+                 spellcheck="false"
+                 aria-describedby="reviewer-id-help">
+          <small id="reviewer-id-help">请使用自行管理的稳定 opaque ID；不得填写姓名、邮箱或凭据。</small>
+        </div>
+        <label class="checkbox-row" for="acknowledge-all-cases">
+          <input id="acknowledge-all-cases" name="acknowledged_all_cases" type="checkbox" value="true" required>
+          <span>我确认已逐条审阅本页全部 {{ cases|length }} 条 Case 的任务、Fixtures/Mock、期望/禁止、能力映射、Checkers、Rubric、severity/source，并确认以上 checksum。</span>
+        </label>
+        <button class="button" type="submit">提交逐条审核</button>
+      </form>
+    </section>
+  {% elif review.state == 'REVIEW_REQUIRED' and review.all_cases_reviewed %}
+    <section class="card" aria-labelledby="approval-title">
+      <p class="eyebrow">Human Gate · 第 2 次独立 POST</p>
+      <h2 id="approval-title">批准不可变 Golden Set</h2>
+      <p>所有 Case 已为 REVIEWED。请再次核对 exact checksum，重新输入 opaque reviewer ID，并单独确认不可变批准。</p>
+      <p><code class="checksum" data-testid="approval-checksum">{{ review.checksum|e }}</code></p>
+      <form method="post" action="{{ approval_url|e }}" autocomplete="off">
+        <input type="hidden" name="displayed_checksum" value="{{ review.checksum|e }}">
+        <div class="field">
+          <label for="approval-reviewer-id">Opaque reviewer ID</label>
+          <input id="approval-reviewer-id"
+                 name="reviewer_id"
+                 type="text"
+                 value=""
+                 required
+                 maxlength="200"
+                 pattern="[A-Za-z0-9][A-Za-z0-9._:-]{0,199}"
+                 spellcheck="false">
+        </div>
+        <label class="checkbox-row" for="confirm-immutable">
+          <input id="confirm-immutable" name="confirmed_immutable" type="checkbox" value="true" required>
+          <span>我确认批准的是上述 exact checksum；批准后该版本不可原位修改，且本操作不会由系统代签。</span>
+        </label>
+        <button class="button" type="submit">批准并{{ target_setup_label|e }}</button>
+      </form>
+    </section>
+  {% elif review.state == 'APPROVED' %}
+    <section class="notice notice--success" aria-labelledby="approved-title">
+      <h2 id="approved-title">此 Golden Set 已批准</h2>
+      <p>批准版本保持不可变。{{ target_setup_detail|e }}</p>
+      <a class="button" href="{{ target_setup_url|e }}">{{ target_setup_label|e }}</a>
+    </section>
+  {% else %}
+    <section class="notice notice--warning" role="status">
+      当前状态 {{ review.state|e }} 不允许执行 Human Gate；请等待版本进入 REVIEW_REQUIRED。
+    </section>
+  {% endif %}
+{% endblock %}

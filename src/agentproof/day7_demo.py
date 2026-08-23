@@ -512,6 +512,7 @@ def _create_demo_run(
         idempotency_key=key,
         actor_id=DEMO_SYSTEM_ACTOR,
         request_id=DEMO_REQUEST_ID,
+        actor_type="SYSTEM",
         bundled_demo_provenance=demo_provenance,
         runtime_settings=settings,
     )
@@ -1125,6 +1126,8 @@ def export_demo_evidence(
                 != settings.agentproof_image_digest
                 or run.frozen_snapshot.get("bundled_demo_provenance")
                 != demo_provenance.model_dump(mode="json")
+                or run.frozen_snapshot.get("bundled_demo_experience") is not None
+                or run.frozen_snapshot.get("bundled_demo_continuation") is not None
                 or not isinstance(frozen_judge, dict)
                 or frozen_judge.get("provider") != judge_runtime.provider_name
                 or frozen_judge.get("model") != judge_runtime.model_name

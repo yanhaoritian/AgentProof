@@ -5,7 +5,7 @@ import signal
 import uuid
 
 from agentproof.adapters.llm.openai_responses import OpenAIResponsesCaseGenProvider
-from agentproof.adapters.judges import JudgeRuntime, build_judge_runtime
+from agentproof.adapters.judges import JudgeRuntime, build_control_judge_runtime
 from agentproof.application.day2_processors import process_one_control_job
 from agentproof.application.day4_processors import process_one_evaluation_job
 from agentproof.application.day5_processors import process_one_day5_job
@@ -25,6 +25,7 @@ def build_casegen_provider() -> CaseGenProvider:
         return OpenAIResponsesCaseGenProvider(
             model=settings.casegen_model,
             api_key=key,
+            base_url=settings.openai_base_url,
             max_response_bytes=settings.max_response_bytes,
         )
     raise RuntimeError("CASEGEN_PROVIDER must be 'template' or 'openai'")
@@ -40,7 +41,7 @@ async def run(role: str) -> None:
     worker_id = f"{role}-{uuid.uuid4()}"
     provider = build_casegen_provider() if role == "control" else None
     judge_runtime: JudgeRuntime | None = (
-        build_judge_runtime(get_settings()) if role == "control" else None
+        build_control_judge_runtime(get_settings()) if role == "control" else None
     )
     logger.info("worker started role=%s", role)
     while not stop.is_set():

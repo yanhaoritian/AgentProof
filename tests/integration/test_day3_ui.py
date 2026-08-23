@@ -239,6 +239,10 @@ def test_run_and_case_execution_pages_escape_target_output_and_trace_payload(
     assert "Run 详情" in created.text
     assert "/v1/runs/" in created.text
     assert "EventSource" in created.text
+    assert "当前阶段：" in created.text
+    assert "准备：等待 Worker" in created.text
+    assert "次级执行信息：Runner 已捕获" in created.text
+    assert '<progress id="run-progress"' not in created.text
 
     assert asyncio.run(
         process_one_runner_job(owner="day3-ui-runner", settings=settings)

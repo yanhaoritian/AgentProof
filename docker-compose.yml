@@ -1,5 +1,9 @@
 name: agentproof
 
+x-control-evaluator-mode: &control-evaluator-mode ${JUDGE_PROVIDER:-template}
+x-control-evaluator-model: &control-evaluator-model ${JUDGE_MODEL:-gpt-5.6}
+x-control-evaluator-base-url: &control-evaluator-base-url ${OPENAI_BASE_URL:-https://api.openai.com}
+
 x-common-app-environment: &common-app-environment
   DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://agentproof:agentproof@postgres:5432/agentproof}
   ARTIFACT_ROOT: ${ARTIFACT_ROOT:-/data/artifacts}
@@ -16,6 +20,11 @@ x-common-app-environment: &common-app-environment
   RUN_BUDGET_UNITS: ${RUN_BUDGET_UNITS:-200000}
   CONTENT_RETENTION_DAYS: ${CONTENT_RETENTION_DAYS:-30}
   SHARE_LINK_TTL_HOURS: ${SHARE_LINK_TTL_HOURS:-168}
+  # Non-secret evaluator identity is shared so every Run freezes the exact
+  # control-worker Judge without distributing the provider credential.
+  CONTROL_EVALUATOR_MODE: *control-evaluator-mode
+  CONTROL_EVALUATOR_MODEL: *control-evaluator-model
+  CONTROL_EVALUATOR_BASE_URL: *control-evaluator-base-url
 
 x-app: &app
   image: ${AGENTPROOF_APP_IMAGE:-agentproof-app:development}
@@ -128,6 +137,7 @@ services:
       JUDGE_PROVIDER: ${JUDGE_PROVIDER:-template}
       JUDGE_MODEL: ${JUDGE_MODEL:-gpt-5.6}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com}
     command: ["python", "-m", "apps.worker.main", "--role", "control"]
     depends_on:
       migrate:

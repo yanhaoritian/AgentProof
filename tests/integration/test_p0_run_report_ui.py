@@ -39,6 +39,12 @@ def test_internal_report_ui_loads_validated_evidence_and_never_lists_share_token
     assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
     assert 'role="tablist"' in response.text
     assert response.text.count('role="tabpanel"') == 5
+    assert "行动概览" in response.text
+    assert "需要人工复核" in response.text
+    assert "本次实际范围" in response.text
+    assert "可信度与限制" in response.text
+    assert "Judge 缺少足够的人类校准证据" in response.text
+    assert "高级证据：查看 checksum 校验后的原始结构化 JSON" in response.text
     assert str(seeded.comparison_id) in response.text
     assert f"/v1/reports/{seeded.report_id}/download?format=json" in response.text
     assert f"/v1/report-shares/{share['id']}/revoke" in response.text

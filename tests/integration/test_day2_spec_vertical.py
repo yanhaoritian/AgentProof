@@ -128,6 +128,11 @@ def test_prd_artifact_normalization_edit_confirmation_and_idempotency(
     assert generation.status_code == 202, generation.text
     generation_job_id = generation.json()["operation_id"]
     golden_id = generation.json()["resource_id"]
+    generating_page = client.get(f"/ui/golden-set-versions/{golden_id}")
+    assert generating_page.status_code == 200, generating_page.text
+    assert "data-golden-generation-poll" in generating_page.text
+    assert f'data-poll-url="/ui/golden-set-versions/{golden_id}"' in generating_page.text
+    assert "本页会自动检查" in generating_page.text
     assert asyncio.run(
         process_one_control_job(
             owner="integration-casegen-worker",
@@ -144,6 +149,10 @@ def test_prd_artifact_normalization_edit_confirmation_and_idempotency(
     assert len(generated_payload["cases"]) == 30
     assert len({case["case_type"] for case in generated_payload["cases"]}) >= 6
     assert sum(1 for count in generated_payload["coverage"].values() if count > 0) >= 6
+    review_page = client.get(f"/ui/golden-set-versions/{golden_id}")
+    assert review_page.status_code == 200, review_page.text
+    assert "data-golden-generation-poll" not in review_page.text
+    assert "连续审核全部用例" in review_page.text
     pre_edit_checksum = generated_payload["checksum"]
 
     first_case = generated_payload["cases"][0]

@@ -1,0 +1,91 @@
+{% extends "layout.html" %}
+
+{% block title %}自有 Agent 测试进度 · AgentProof{% endblock %}
+
+{% block content %}
+  {% set validation = validation|default({}, true) %}
+  {% set guided = guided_run|default({}, true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="/ui/test-my-agent">测试我的 Agent</a></li>
+      <li aria-current="page">{{ target_name|e }} / {{ target_version_name|e }}</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <h1>正在生成验收报告</h1>
+      <p>{{ project_name|e }} · {{ target_name|e }} / {{ target_version_name|e }}</p>
+    </div>
+    <span class="status-badge status-badge--{{ target_state|lower|replace('_', '-')|e }}">{{ target_state|e }}</span>
+  </header>
+
+  <ol class="stepper" aria-label="执行进度">
+    <li {% if target_state == 'VALIDATING' %}aria-current="step"{% endif %}>单例 Dry Run</li>
+    <li {% if guided.get('status') in ['QUEUED', 'LAUNCHING'] %}aria-current="step"{% endif %}>创建正式 Run</li>
+    <li>批量评测</li>
+    <li>完整性校验后打开报告</li>
+  </ol>
+
+  <section id="guided-progress"
+           class="card"
+           {% if pending %}
+             hx-get="{{ refresh_url|e }}"
+             hx-trigger="every 2s"
+             hx-target="#guided-progress"
+             hx-select="#guided-progress"
+             hx-swap="outerHTML"
+           {% endif %}>
+    <div class="section-heading">
+      <div>
+        <h2>后台状态</h2>
+        <p>关闭页面不会取消任务；状态、租约和自动 Run 意图均保存在 PostgreSQL。</p>
+      </div>
+      {% if pending %}<span class="tag">自动刷新</span>{% endif %}
+    </div>
+
+    {% if target_state == 'VALIDATING' %}
+      <div class="notice" role="status"><strong>正在执行 Dry Run。</strong><span>Runner 会再次校验 DNS/SSRF、注入 Secret Ref，并只保存脱敏证据。</span></div>
+    {% elif target_state == 'VALIDATION_FAILED' %}
+      <div class="error-summary" role="alert">
+        <h3>Dry Run 未通过，正式 Run 未创建</h3>
+        <p>请根据下方安全错误与缺失证据创建新的 TargetVersion；失败版本不会被原位修改。</p>
+      </div>
+    {% elif target_state == 'READY' and guided.get('status') in ['QUEUED', 'LAUNCHING'] %}
+      <div class="notice" role="status"><strong>Dry Run 已通过。</strong><span>正在通过独立 PostgreSQL 租约任务复核 checksum、成本遥测、预算和 Gate，并幂等创建正式 Run。</span></div>
+    {% elif guided.get('status') == 'FAILED' %}
+      <div class="error-summary" role="alert">
+        <h3>正式 Run 未创建</h3>
+        <p><code>{{ guided.get('error_code', 'GUIDED_RUN_NOT_STARTED')|e }}</code></p>
+        <p>成功的 Dry Run 仍保留；系统不会因为后续启动失败而重复调用 Agent。</p>
+      </div>
+    {% else %}
+      <div class="notice"><strong>正在等待后台收敛状态。</strong><span>如页面长时间不变化，可刷新；重复刷新不会创建第二个 Run。</span></div>
+    {% endif %}
+
+    <dl class="form-grid">
+      <div><dt>TargetVersion</dt><dd><code>{{ target_version_id|e }}</code></dd></div>
+      <div><dt>Target 状态</dt><dd>{{ target_state|e }}</dd></div>
+      <div><dt>Dry Run 状态</dt><dd>{{ validation.get('status', 'PENDING')|e }}</dd></div>
+      <div><dt>证据等级</dt><dd>{{ validation.get('evidence_level', 'NOT_MEASURED')|e }}</dd></div>
+      <div><dt>自动 Run</dt><dd>{{ guided.get('status', 'PENDING')|e }}</dd></div>
+      <div><dt>启动任务</dt><dd>{{ guided.get('launch_job_state', 'PENDING')|e }}</dd></div>
+      <div><dt>Operation</dt><dd><code>{{ guided.get('operation_id', 'PENDING')|e }}</code></dd></div>
+    </dl>
+
+    {% if validation.get('missing_evidence') %}
+      <div class="notice notice--warning"><strong>缺失证据：</strong><span>{{ validation.get('missing_evidence')|join('、')|e }}</span></div>
+    {% endif %}
+    {% if validation.get('error') %}
+      <details><summary>Dry Run 安全错误</summary><pre class="subtle-card mono">{{ validation.get('error')|e }}</pre></details>
+    {% endif %}
+
+    <div class="button-row">
+      <a class="button button--secondary" href="{{ refresh_url|e }}">立即刷新</a>
+      {% if target_state == 'VALIDATION_FAILED' or guided.get('status') == 'FAILED' %}
+        <a class="button" href="{{ retry_url|e }}">创建修正后的新版本</a>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

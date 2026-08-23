@@ -11,7 +11,11 @@ from agentproof.application.create_run import (
     load_retryable_case_stable_keys,
     retry_failed_run,
 )
-from agentproof.services.aggregation import GateCaseFact, HumanEffectiveVerdict
+from agentproof.services.aggregation import (
+    AutomaticFailureBasis,
+    GateCaseFact,
+    HumanEffectiveVerdict,
+)
 from agentproof.services.comparison import EvaluationOutcome
 
 
@@ -34,6 +38,7 @@ def test_retry_selection_uses_frozen_human_effective_verdicts(monkeypatch) -> No
             stable_key="auto-fail-human-pass",
             severity="HIGH",
             automatic_outcome=EvaluationOutcome.FAIL,
+            automatic_failure_basis=AutomaticFailureBasis.RULE,
             human_effective_verdict=HumanEffectiveVerdict.PASS,
         ),
         GateCaseFact(
@@ -58,6 +63,11 @@ def test_retry_selection_uses_frozen_human_effective_verdicts(monkeypatch) -> No
         day5_processors,
         "load_frozen_gate_case_facts",
         lambda _session, _source: facts,
+    )
+    monkeypatch.setattr(
+        day5_processors,
+        "load_frozen_gate_judge_reliability",
+        lambda _source: True,
     )
 
     selected = load_retryable_case_stable_keys(

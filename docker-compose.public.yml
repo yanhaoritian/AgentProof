@@ -16,6 +16,9 @@ x-public-common-environment: &public-common-environment
   RUN_BUDGET_UNITS: "200000"
   CONTENT_RETENTION_DAYS: "30"
   SHARE_LINK_TTL_HOURS: "168"
+  CONTROL_EVALUATOR_MODE: template
+  CONTROL_EVALUATOR_MODEL: offline-exact-evidence-v1
+  CONTROL_EVALUATOR_BASE_URL: https://api.openai.com
 
 x-public-api-environment: &public-api-environment
   <<: *public-common-environment
@@ -34,7 +37,7 @@ x-public-control-environment: &public-control-environment
   CASEGEN_PROVIDER: template
   CASEGEN_MODEL: bundled-template-v1
   JUDGE_PROVIDER: template
-  JUDGE_MODEL: bundled-template-v1
+  JUDGE_MODEL: offline-exact-evidence-v1
 
 x-public-runner-environment: &public-runner-environment
   <<: *public-common-environment

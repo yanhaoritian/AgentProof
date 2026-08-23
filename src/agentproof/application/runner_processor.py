@@ -6,9 +6,11 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from hmac import compare_digest
 from typing import Any
 
 from pydantic import ValidationError as PydanticValidationError
@@ -47,6 +49,22 @@ from agentproof.application.artifacts import register_artifact
 from agentproof.application.evaluation_dispatch import (
     dispatch_checkers_if_capture_complete,
 )
+from agentproof.application.guided_http_run import (
+    GUIDED_HTTP_RUN_INTENT_KEY,
+    GUIDED_HTTP_RUN_OPERATION,
+    GuidedHttpRunError,
+    GuidedHttpRunIntent,
+    completed_guided_http_run_result,
+    enqueue_guided_http_run_launch,
+    failed_guided_http_run_receipt,
+    failed_guided_http_run_result,
+    guided_http_run_intent_sha256,
+    launch_guided_http_run,
+    load_guided_http_run_result,
+    queued_guided_http_run_receipt,
+    set_guided_http_run_result,
+    validate_guided_http_run_authorization,
+)
 from agentproof.application.run_events import append_run_event
 from agentproof.application.target_workflow import (
     TargetWorkflowError,
@@ -57,6 +75,7 @@ from agentproof.domain.enums import (
     CaseExecutionState,
     CaseOutcome,
     EvaluationRunState,
+    GuidedHttpRunStatus,
     JobState,
 )
 from agentproof.domain.state_machines import transition_case_execution, transition_run
@@ -300,6 +319,59 @@ def _context(
     )
 
 
+def _parse_guided_dry_run_intent(
+    payload: dict[str, Any],
+) -> GuidedHttpRunIntent | None:
+    raw_intent = payload.get(GUIDED_HTTP_RUN_INTENT_KEY)
+    if raw_intent is None:
+        return None
+    if payload.get("operation") != "validate_target":
+        raise RunnerContractError(
+            "guided HTTP Run intent is only valid on a target validation Job"
+        )
+    try:
+        return GuidedHttpRunIntent.model_validate(raw_intent)
+    except (PydanticValidationError, TypeError) as exc:
+        raise RunnerContractError("guided HTTP Run intent is invalid") from exc
+
+
+def _validate_guided_dry_run_binding(
+    *,
+    target_version: TargetVersion,
+    payload: dict[str, Any],
+    intent: GuidedHttpRunIntent,
+    case_golden_set_version_id: uuid.UUID | None = None,
+) -> None:
+    """Bind a guided Dry Run to the exact API-frozen Case and validation."""
+
+    validate_guided_http_run_authorization(target_version, intent)
+    frozen = dict(target_version.last_validation)
+    payload_case_id = payload.get("test_case_id")
+    frozen_case_id = frozen.get("test_case_id")
+    payload_validation_no = payload.get("validation_no")
+    frozen_validation_no = frozen.get("validation_no")
+    if (
+        str(payload.get("target_version_id")) != str(intent.target_version_id)
+        or payload_case_id is None
+        or str(payload_case_id)
+        not in {str(case_id) for case_id in intent.selected_case_ids}
+        or not isinstance(frozen_case_id, str)
+        or str(payload_case_id) != frozen_case_id
+        or not isinstance(payload_validation_no, int)
+        or isinstance(payload_validation_no, bool)
+        or not isinstance(frozen_validation_no, int)
+        or isinstance(frozen_validation_no, bool)
+        or payload_validation_no != frozen_validation_no
+        or (
+            case_golden_set_version_id is not None
+            and case_golden_set_version_id != intent.golden_set_version_id
+        )
+    ):
+        raise RunnerContractError(
+            "guided HTTP Run Dry Run does not match its frozen Case binding"
+        )
+
+
 def _load_bundle(job_id: uuid.UUID, settings: Settings) -> InvocationBundle:
     with SessionLocal() as session:
         job = session.get(Job, job_id)
@@ -332,6 +404,14 @@ def _load_bundle(job_id: uuid.UUID, settings: Settings) -> InvocationBundle:
         golden = session.get(GoldenSetVersion, case.golden_set_version_id)
         if golden is None or golden.project_id != target.project_id:
             raise RunnerContractError("target and test case belong to different projects")
+        guided_intent = _parse_guided_dry_run_intent(payload)
+        if guided_intent is not None:
+            _validate_guided_dry_run_binding(
+                target_version=version,
+                payload=payload,
+                intent=guided_intent,
+                case_golden_set_version_id=case.golden_set_version_id,
+            )
 
         canonical = _canonical_case(
             case,
@@ -471,6 +551,96 @@ def _advance_run_to_running(
         )
 
 
+_BUDGET_METRICS = frozenset({"cost_units", "total_tokens"})
+
+
+def _frozen_run_budget(run: EvaluationRun) -> tuple[str, int]:
+    limits = dict(run.limits)
+    # Runs frozen before budget_metric existed used cost_units exclusively.
+    metric = limits.get("budget_metric", "cost_units")
+    units = limits.get("budget_units", 200_000)
+    if metric not in _BUDGET_METRICS:
+        raise RunnerContractError("run has an invalid frozen budget metric")
+    if not isinstance(units, int) or isinstance(units, bool) or units < 1:
+        raise RunnerContractError("run has an invalid frozen budget limit")
+    return str(metric), units
+
+
+def _budget_usage_units(
+    usage: Mapping[str, Any] | object,
+    metric: str,
+) -> int | None:
+    if not isinstance(usage, Mapping):
+        return None
+    if metric == "cost_units":
+        value = usage.get("cost_units")
+        return (
+            value
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and value >= 0
+            else None
+        )
+    if metric == "total_tokens":
+        input_tokens = usage.get("input_tokens")
+        output_tokens = usage.get("output_tokens")
+        if all(
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and value >= 0
+            for value in (input_tokens, output_tokens)
+        ):
+            return int(input_tokens) + int(output_tokens)
+        return None
+    raise RunnerContractError("run has an invalid frozen budget metric")
+
+
+def _measure_run_budget(
+    session: Any,
+    *,
+    run: EvaluationRun,
+    metric: str,
+    exclude_execution_id: uuid.UUID | None = None,
+) -> tuple[int, int]:
+    statement = select(CaseExecution.usage).where(
+        CaseExecution.run_id == run.id,
+        CaseExecution.delivery_status.in_(
+            [DeliveryStatus.DELIVERED.value, DeliveryStatus.AMBIGUOUS.value]
+        ),
+    )
+    if exclude_execution_id is not None:
+        statement = statement.where(CaseExecution.id != exclude_execution_id)
+    consumed_units = 0
+    unknown_observations = 0
+    for usage in session.scalars(statement):
+        value = _budget_usage_units(usage, metric)
+        if value is None:
+            unknown_observations += 1
+        else:
+            consumed_units += value
+    return consumed_units, unknown_observations
+
+
+def _budget_summary(
+    *,
+    metric: str,
+    limit_units: int,
+    consumed_units: int,
+    unknown_observations: int,
+) -> dict[str, Any]:
+    measured = unknown_observations == 0
+    return {
+        "metric": metric,
+        "status": "MEASURED" if measured else "NOT_MEASURED",
+        "limit_units": limit_units,
+        "consumed_units": consumed_units if measured else None,
+        "known_consumed_units": consumed_units,
+        "remaining_units": max(limit_units - consumed_units, 0) if measured else None,
+        "unknown_observations": unknown_observations,
+        "exhausted": consumed_units >= limit_units if measured else None,
+    }
+
+
 def _prepare_formal(
     *,
     bundle: InvocationBundle,
@@ -526,28 +696,15 @@ def _prepare_formal(
         }:
             raise RunnerContractError("run is not in an executable state")
 
-        budget_units = int(run.limits.get("budget_units", 200_000))
-        used_units = 0
-        unknown_cost_observations = 0
-        for usage in session.scalars(
-            select(CaseExecution.usage).where(
-                CaseExecution.run_id == run.id,
-                CaseExecution.id != execution.id,
-                CaseExecution.delivery_status.in_(
-                    [
-                        DeliveryStatus.DELIVERED.value,
-                        DeliveryStatus.AMBIGUOUS.value,
-                    ]
-                ),
-            )
-        ):
-            value = usage.get("cost_units") if isinstance(usage, dict) else None
-            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                used_units += value
-            else:
-                unknown_cost_observations += 1
+        budget_metric, budget_units = _frozen_run_budget(run)
+        used_units, unknown_observations = _measure_run_budget(
+            session,
+            run=run,
+            metric=budget_metric,
+            exclude_execution_id=execution.id,
+        )
         if (
-            unknown_cost_observations
+            unknown_observations
             and execution.processing_state == CaseExecutionState.PENDING.value
         ):
             previous = CaseExecutionState(execution.processing_state)
@@ -559,8 +716,8 @@ def _prepare_formal(
             execution.outcome = CaseOutcome.SKIPPED.value
             execution.error_code = "RUN_BUDGET_TELEMETRY_UNAVAILABLE"
             execution.error_detail = (
-                "prior delivered work did not report cost_units; budget enforcement "
-                "failed closed before dispatch"
+                f"prior delivered work did not report {budget_metric}; "
+                "budget enforcement failed closed before dispatch"
             )
             execution.captured_at = datetime.now(UTC)
             _audit_execution_state(
@@ -572,18 +729,33 @@ def _prepare_formal(
             )
             mark_succeeded(session, job_id=job.id, owner=owner)
             summary = _capture_summary(session, run.id)
+            budget_summary = _budget_summary(
+                metric=budget_metric,
+                limit_units=budget_units,
+                consumed_units=used_units,
+                unknown_observations=unknown_observations,
+            )
             run.summary = {
                 **dict(run.summary),
                 "capture": summary,
-                "budget": {
-                    "status": "NOT_MEASURED",
-                    "limit_units": budget_units,
-                    "consumed_units": None,
-                    "known_consumed_units": used_units,
-                    "unknown_observations": unknown_cost_observations,
-                    "exhausted": None,
-                },
+                "budget": budget_summary,
             }
+            append_audit(
+                session,
+                workspace_id=job.workspace_id,
+                actor_type="WORKER",
+                actor_id=owner,
+                action="run.budget_dispatch_blocked",
+                entity_type="evaluation_run",
+                entity_id=run.id,
+                before_state=run.state,
+                after_state=run.state,
+                details={
+                    "case_execution_id": str(execution.id),
+                    "error_code": execution.error_code,
+                    **budget_summary,
+                },
+            )
             append_run_event(
                 session,
                 run=run,
@@ -591,7 +763,8 @@ def _prepare_formal(
                 data={
                     "case_execution_id": str(execution.id),
                     "outcome": execution.outcome,
-                    "unknown_cost_observations": unknown_cost_observations,
+                    "budget_metric": budget_metric,
+                    "unknown_observations": unknown_observations,
                     **summary,
                 },
             )
@@ -627,15 +800,33 @@ def _prepare_formal(
             )
             mark_succeeded(session, job_id=job.id, owner=owner)
             summary = _capture_summary(session, run.id)
+            budget_summary = _budget_summary(
+                metric=budget_metric,
+                limit_units=budget_units,
+                consumed_units=used_units,
+                unknown_observations=unknown_observations,
+            )
             run.summary = {
                 **dict(run.summary),
                 "capture": summary,
-                "budget": {
-                    "limit_units": budget_units,
-                    "consumed_units": used_units,
-                    "exhausted": True,
-                },
+                "budget": budget_summary,
             }
+            append_audit(
+                session,
+                workspace_id=job.workspace_id,
+                actor_type="WORKER",
+                actor_id=owner,
+                action="run.budget_dispatch_blocked",
+                entity_type="evaluation_run",
+                entity_id=run.id,
+                before_state=run.state,
+                after_state=run.state,
+                details={
+                    "case_execution_id": str(execution.id),
+                    "error_code": execution.error_code,
+                    **budget_summary,
+                },
+            )
             append_run_event(
                 session,
                 run=run,
@@ -643,6 +834,8 @@ def _prepare_formal(
                 data={
                     "case_execution_id": str(execution.id),
                     "outcome": execution.outcome,
+                    "budget_metric": budget_metric,
+                    "consumed_units": used_units,
                     **summary,
                 },
             )
@@ -741,7 +934,13 @@ def _prepare_formal(
             entity_type="execution_attempt",
             entity_id=attempt.id,
             after_state=DeliveryStatus.NOT_SENT.value,
-            details={"attempt_no": attempt_no, "case_execution_id": str(execution.id)},
+            details={
+                "attempt_no": attempt_no,
+                "case_execution_id": str(execution.id),
+                "budget_metric": budget_metric,
+                "budget_limit_units": budget_units,
+                "known_consumed_units": used_units,
+            },
         )
         append_run_event(
             session,
@@ -1156,9 +1355,27 @@ def _validation_payload(bundle: InvocationBundle, outcome: AdapterOutcome, artif
     for field in ("input_tokens", "output_tokens", "cost_units"):
         if field not in usage:
             missing.append(f"usage.{field}")
-    evidence = (
+    response_evidence = (
         EvidenceLevel.E3
         if bundle.adapter_type == "DEMO"
+        # SPEC E2 includes the HTTP request/response captured by the AgentProof
+        # harness.  A successfully persisted Generic HTTP response therefore
+        # has stronger provenance than target-self-reported Trace alone, while
+        # still remaining below independent E3 side-effect evidence.
+        else EvidenceLevel.E2
+        if (
+            bundle.adapter_type == "GENERIC_HTTP"
+            and artifact_id is not None
+            and result.delivery_status is DeliveryStatus.DELIVERED
+            and outcome.provisional_outcome is None
+        )
+        else EvidenceLevel.E1
+        if result.trace_events
+        else EvidenceLevel.E0
+    )
+    trace_evidence = (
+        EvidenceLevel.E3
+        if bundle.adapter_type == "DEMO" and result.trace_events
         else EvidenceLevel.E1
         if result.trace_events
         else EvidenceLevel.E0
@@ -1193,7 +1410,12 @@ def _validation_payload(bundle: InvocationBundle, outcome: AdapterOutcome, artif
         "latency_ms": result.latency_ms,
         "http_status": result.http_status,
         "delivery_status": result.delivery_status.value,
-        "evidence_level": evidence.value,
+        "evidence_level": response_evidence.value,
+        # A Generic HTTP response is harness-captured E2, but any Trace nested
+        # inside that response is still asserted by the target itself.  Freeze
+        # the two provenances separately so downstream Trace rules cannot
+        # inherit the response artifact's stronger level.
+        "trace_evidence_level": trace_evidence.value,
         "capabilities": capabilities,
         "missing_evidence": missing,
         "missing_fields": missing,
@@ -1277,13 +1499,148 @@ def _persist_dry_run(
             bundle, outcome, artifact.id if artifact else bundle.jsonl_artifact_id
         )
         validation["validation_no"] = int(job.payload_json.get("validation_no", 1))
+        job_payload = dict(job.payload_json)
+        guided_intent = _parse_guided_dry_run_intent(job_payload)
+        target_version = None
+        if guided_intent is not None:
+            target_version = session.scalar(
+                select(TargetVersion)
+                .where(TargetVersion.id == bundle.target_version_id)
+                .with_for_update()
+            )
+            if target_version is None:
+                raise RunnerContractError(
+                    "guided HTTP Run TargetVersion disappeared"
+                )
+            _validate_guided_dry_run_binding(
+                target_version=target_version,
+                payload=job_payload,
+                intent=guided_intent,
+            )
+        succeeded = outcome.provisional_outcome is None
+        if guided_intent is not None and not succeeded:
+            validation["guided_run"] = failed_guided_http_run_receipt(
+                guided_intent,
+                error_code="GUIDED_RUN_DRY_RUN_FAILED",
+            ).model_dump(mode="json")
+        elif guided_intent is not None:
+            validation["status"] = "SUCCEEDED"
+            launch_job = enqueue_guided_http_run_launch(
+                session,
+                intent=guided_intent,
+                target_version=target_version,
+                dry_run_validation=validation,
+                worker_id=owner,
+            )
+            validation["guided_run"] = queued_guided_http_run_receipt(
+                guided_intent,
+                launch_job_id=launch_job.id,
+            ).model_dump(mode="json")
         finish_target_validation(
             session,
             target_version_id=bundle.target_version_id,
             worker_id=owner,
-            succeeded=outcome.provisional_outcome is None,
+            succeeded=succeeded,
             validation=validation,
         )
+        mark_succeeded(session, job_id=job.id, owner=owner)
+
+
+def _persist_guided_run_launch(
+    *,
+    job_id: uuid.UUID,
+    owner: str,
+    settings: Settings,
+) -> None:
+    """Create a formal Run and ACK the existing-kind launch Job atomically."""
+
+    with SessionLocal.begin() as session:
+        job = session.scalar(
+            select(Job).where(Job.id == job_id).with_for_update()
+        )
+        if (
+            job is None
+            or job.kind != "execute_case"
+            or dict(job.payload_json).get("operation")
+            != GUIDED_HTTP_RUN_OPERATION
+            or job.state != JobState.LEASED.value
+            or job.lease_owner != owner
+        ):
+            raise JobLeaseLostError(
+                "guided HTTP Run launch result arrived after lease loss"
+            )
+        try:
+            intent = GuidedHttpRunIntent.model_validate(
+                dict(job.payload_json).get(GUIDED_HTTP_RUN_INTENT_KEY)
+            )
+        except (PydanticValidationError, TypeError) as exc:
+            raise RunnerContractError(
+                "guided HTTP Run launch intent is invalid"
+            ) from exc
+        current = load_guided_http_run_result(job)
+        intent_sha256 = guided_http_run_intent_sha256(intent)
+        if (
+            current.operation_id != intent.operation_id
+            or current.project_id != intent.project_id
+            or current.golden_set_version_id != intent.golden_set_version_id
+            or current.target_version_id != intent.target_version_id
+            or not compare_digest(current.intent_sha256, intent_sha256)
+            or not isinstance(
+                dict(job.payload_json).get("intent_sha256"), str
+            )
+            or not compare_digest(
+                dict(job.payload_json)["intent_sha256"],
+                intent_sha256,
+            )
+        ):
+            raise RunnerContractError(
+                "guided HTTP Run launch result does not match intent"
+            )
+        project = session.get(Project, intent.project_id)
+        if project is None or project.workspace_id != job.workspace_id:
+            raise RunnerContractError(
+                "guided HTTP Run launch Job workspace does not match project"
+            )
+        if current.status is not GuidedHttpRunStatus.QUEUED:
+            raise RunnerContractError(
+                "guided HTTP Run leased Job result is not QUEUED"
+            )
+        try:
+            run_id = launch_guided_http_run(
+                session,
+                intent=intent,
+                launch_job_id=job.id,
+                settings=settings,
+                worker_id=owner,
+            )
+        except GuidedHttpRunError as exc:
+            set_guided_http_run_result(
+                job,
+                failed_guided_http_run_result(
+                    intent,
+                    error_code=exc.code,
+                ),
+            )
+            append_audit(
+                session,
+                workspace_id=job.workspace_id,
+                actor_type="WORKER",
+                actor_id=owner,
+                action="guided_http_run.failed",
+                entity_type="job",
+                entity_id=job.id,
+                before_state=job.state,
+                after_state=job.state,
+                details={
+                    "operation_id": str(intent.operation_id),
+                    "error_code": exc.code,
+                },
+            )
+        else:
+            set_guided_http_run_result(
+                job,
+                completed_guided_http_run_result(intent, run_id=run_id),
+            )
         mark_succeeded(session, job_id=job.id, owner=owner)
 
 
@@ -1525,6 +1882,7 @@ def _persist_formal(
         )
         if run is None or execution is None or attempt is None:
             raise RunnerContractError("execution dependencies disappeared before commit")
+        budget_metric, budget_limit_units = _frozen_run_budget(run)
         response_artifact = None
         if outcome.result.raw_response_artifact_id is not None:
             response_artifact = session.get(Artifact, outcome.result.raw_response_artifact_id)
@@ -1595,6 +1953,27 @@ def _persist_formal(
         )
         canonical["redaction_applied"] = redaction
         execution.canonical_result = canonical
+        session.flush()
+        consumed_units, unknown_observations = _measure_run_budget(
+            session,
+            run=run,
+            metric=budget_metric,
+        )
+        budget_summary = _budget_summary(
+            metric=budget_metric,
+            limit_units=budget_limit_units,
+            consumed_units=consumed_units,
+            unknown_observations=unknown_observations,
+        )
+        counted_delivery = outcome.result.delivery_status in {
+            DeliveryStatus.DELIVERED,
+            DeliveryStatus.AMBIGUOUS,
+        }
+        case_budget_units = (
+            _budget_usage_units(execution.usage, budget_metric)
+            if counted_delivery
+            else 0
+        )
         previous = CaseExecutionState(execution.processing_state)
         execution.processing_state = transition_case_execution(
             previous, CaseExecutionState.CAPTURED
@@ -1621,6 +2000,8 @@ def _persist_formal(
                 "http_status": attempt.http_status,
                 "latency_ms": attempt.latency_ms,
                 "trace_event_count": len(events),
+                "budget_metric": budget_metric,
+                "budget_units": case_budget_units,
             },
         )
         mark_succeeded(session, job_id=job.id, owner=owner)
@@ -1642,7 +2023,27 @@ def _persist_formal(
             )
 
         summary = _capture_summary(session, run.id)
-        run.summary = {**dict(run.summary), "capture": summary}
+        run.summary = {
+            **dict(run.summary),
+            "capture": summary,
+            "budget": budget_summary,
+        }
+        append_audit(
+            session,
+            workspace_id=job.workspace_id,
+            actor_type="WORKER",
+            actor_id=owner,
+            action="run.budget_reconciled",
+            entity_type="evaluation_run",
+            entity_id=run.id,
+            before_state=run.state,
+            after_state=run.state,
+            details={
+                "case_execution_id": str(execution.id),
+                "case_budget_units": case_budget_units,
+                **budget_summary,
+            },
+        )
         append_run_event(
             session,
             run=run,
@@ -1652,6 +2053,9 @@ def _persist_formal(
                 "stable_key": bundle.case.stable_key,
                 "processing_state": execution.processing_state,
                 "provisional_outcome": canonical["provisional_outcome"],
+                "budget_metric": budget_metric,
+                "budget_status": budget_summary["status"],
+                "budget_consumed_units": budget_summary["consumed_units"],
                 **summary,
             },
         )
@@ -1713,21 +2117,100 @@ def _finish_cancelled_run(
 
 def mark_dead_runner_resource(session: Any, job: Job, actor_id: str) -> None:
     payload = dict(job.payload_json)
+    if payload.get("operation") == GUIDED_HTTP_RUN_OPERATION:
+        try:
+            intent = GuidedHttpRunIntent.model_validate(
+                payload.get(GUIDED_HTTP_RUN_INTENT_KEY)
+            )
+            current = load_guided_http_run_result(job)
+        except (PydanticValidationError, GuidedHttpRunError, TypeError):
+            return
+        intent_sha256 = guided_http_run_intent_sha256(intent)
+        if (
+            current.operation_id != intent.operation_id
+            or current.project_id != intent.project_id
+            or current.golden_set_version_id != intent.golden_set_version_id
+            or current.target_version_id != intent.target_version_id
+            or not compare_digest(current.intent_sha256, intent_sha256)
+            or not isinstance(payload.get("intent_sha256"), str)
+            or not compare_digest(payload["intent_sha256"], intent_sha256)
+            or current.status is not GuidedHttpRunStatus.QUEUED
+        ):
+            return
+        error_code = job.last_error_code or "GUIDED_RUN_LAUNCH_DEAD"
+        set_guided_http_run_result(
+            job,
+            failed_guided_http_run_result(intent, error_code=error_code),
+        )
+        append_audit(
+            session,
+            workspace_id=job.workspace_id,
+            actor_type=(
+                "SCHEDULER" if actor_id.startswith("scheduler-") else "WORKER"
+            ),
+            actor_id=actor_id,
+            action="guided_http_run.failed",
+            entity_type="job",
+            entity_id=job.id,
+            before_state=job.state,
+            after_state=job.state,
+            details={
+                "operation_id": str(intent.operation_id),
+                "error_code": error_code,
+            },
+        )
+        return
     if payload.get("operation") == "validate_target":
         target_version_id = payload.get("target_version_id")
         if target_version_id:
+            validation: dict[str, Any] = {
+                "schema_version": "agentproof.target-validation.v1",
+                "validation_no": payload.get("validation_no", 1),
+                "error": {"code": "RUNNER_JOB_DEAD"},
+                "missing_evidence": [
+                    "connectivity",
+                    "response_contract",
+                    "trace",
+                ],
+            }
+            raw_guided_intent = payload.get(GUIDED_HTTP_RUN_INTENT_KEY)
+            if raw_guided_intent is not None:
+                try:
+                    guided_intent = GuidedHttpRunIntent.model_validate(
+                        raw_guided_intent
+                    )
+                    target_version = session.scalar(
+                        select(TargetVersion)
+                        .where(
+                            TargetVersion.id
+                            == uuid.UUID(str(target_version_id))
+                        )
+                        .with_for_update()
+                    )
+                    if target_version is None:
+                        return
+                    validate_guided_http_run_authorization(
+                        target_version,
+                        guided_intent,
+                    )
+                except (
+                    PydanticValidationError,
+                    GuidedHttpRunError,
+                    TypeError,
+                    ValueError,
+                ):
+                    return
+                validation["guided_run"] = failed_guided_http_run_receipt(
+                    guided_intent,
+                    error_code="RUNNER_JOB_DEAD",
+                ).model_dump(mode="json")
             with suppress(TargetWorkflowError):
                 finish_target_validation(
                     session,
                     target_version_id=uuid.UUID(str(target_version_id)),
                     worker_id=actor_id,
                     succeeded=False,
-                    validation={
-                        "schema_version": "agentproof.target-validation.v1",
-                        "validation_no": payload.get("validation_no", 1),
-                        "error": {"code": "RUNNER_JOB_DEAD"},
-                        "missing_evidence": ["connectivity", "response_contract", "trace"],
-                    },
+                    validation=validation,
                 )
         return
     execution_id = payload.get("case_execution_id")
@@ -1834,6 +2317,14 @@ async def process_one_runner_job(
     stop = asyncio.Event()
     heartbeat_task = asyncio.create_task(_heartbeat_loop(job_id, owner, stop))
     try:
+        if payload.get("operation") == GUIDED_HTTP_RUN_OPERATION:
+            await asyncio.to_thread(
+                _persist_guided_run_launch,
+                job_id=job_id,
+                owner=owner,
+                settings=settings,
+            )
+            return True
         bundle = await asyncio.to_thread(_load_bundle, job_id, settings)
         store = LocalArtifactStore(settings.artifact_root)
         if payload.get("operation") == "validate_target":

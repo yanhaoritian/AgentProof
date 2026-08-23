@@ -32,7 +32,11 @@ from agentproof.domain.checksums import (
     spec_content_checksum,
 )
 from agentproof.domain.demo_provenance import BundledDemoProvenance
-from agentproof.domain.enums import HumanReviewDecision
+from agentproof.domain.enums import (
+    CheckerResultStatus,
+    HumanReviewDecision,
+    JudgeVerdict,
+)
 from agentproof.domain.gate_policy import GatePolicy
 from agentproof.infrastructure.artifacts import LocalArtifactStore
 from agentproof.infrastructure.audit import append_audit
@@ -64,6 +68,7 @@ from agentproof.security.identifiers import (
 )
 from agentproof.seed_demo import load_fixture
 from agentproof.services.aggregation import (
+    AutomaticFailureBasis,
     GateAggregationInput,
     GateAggregationResult,
     GateCaseFact,
@@ -127,6 +132,20 @@ class SampleReportPublicationError(ValueError):
 class SampleReportHtml:
     report_id: uuid.UUID
     content: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class ReusableBundledDemoRecipe:
+    """Strictly verified IDs that may seed a local convenience comparison."""
+
+    project_id: uuid.UUID
+    publication_id: uuid.UUID
+    publication_manifest_sha256: str
+    golden_set_version_id: uuid.UUID
+    golden_set_checksum: str
+    faulty_target_version_id: uuid.UUID
+    good_target_version_id: uuid.UUID
+    source_fixture_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,12 +605,12 @@ def _validate_comparison_semantics(
     return result
 
 
-def _latest_reviews(
+def _latest_reviews_by_operator(
     session: Session,
     run_id: uuid.UUID,
     *,
     cutoff: datetime,
-) -> dict[uuid.UUID, HumanReview]:
+) -> dict[uuid.UUID, tuple[HumanReview, ...]]:
     rows = list(
         session.scalars(
             select(HumanReview)
@@ -608,7 +627,16 @@ def _latest_reviews(
             )
         )
     )
-    return {row.case_execution_id: row for row in rows}
+    latest: dict[tuple[uuid.UUID, str], HumanReview] = {}
+    for row in rows:
+        latest[(row.case_execution_id, row.operator_id)] = row
+    grouped: dict[uuid.UUID, list[HumanReview]] = {}
+    for row in latest.values():
+        grouped.setdefault(row.case_execution_id, []).append(row)
+    return {
+        execution_id: tuple(sorted(values, key=lambda item: item.operator_id))
+        for execution_id, values in grouped.items()
+    }
 
 
 def _human_effective_verdict(
@@ -633,16 +661,85 @@ def _human_effective_verdict(
     )
 
 
+def _human_consensus(
+    execution: CaseExecution,
+    reviews: Sequence[HumanReview],
+) -> HumanEffectiveVerdict | None:
+    if not reviews:
+        return None
+    verdicts = {
+        verdict
+        for review in reviews
+        if (verdict := _human_effective_verdict(execution, review)) is not None
+    }
+    if len(verdicts) == 1:
+        return next(iter(verdicts))
+    return HumanEffectiveVerdict.INCONCLUSIVE
+
+
+def _automatic_failure_bases(
+    session: Session,
+    execution_ids: Sequence[uuid.UUID],
+    *,
+    cutoff: datetime,
+) -> dict[uuid.UUID, AutomaticFailureBasis]:
+    if not execution_ids:
+        return {}
+    checker_rows = tuple(
+        session.scalars(
+            select(CheckerResult).where(
+                CheckerResult.case_execution_id.in_(execution_ids),
+                CheckerResult.status == CheckerResultStatus.FAIL.value,
+                CheckerResult.created_at <= cutoff,
+            )
+        )
+    )
+    judge_rows = tuple(
+        session.scalars(
+            select(JudgeResult).where(
+                JudgeResult.case_execution_id.in_(execution_ids),
+                JudgeResult.verdict == JudgeVerdict.FAIL.value,
+                JudgeResult.created_at <= cutoff,
+            )
+        )
+    )
+    if any(row.updated_at > cutoff for row in checker_rows):
+        raise SampleReportPublicationError(
+            "sample CheckerResult changed after its frozen cutoff"
+        )
+    if any(row.updated_at > cutoff for row in judge_rows):
+        raise SampleReportPublicationError(
+            "sample JudgeResult changed after its frozen cutoff"
+        )
+    rule_failures = {row.case_execution_id for row in checker_rows}
+    judge_failures = {row.case_execution_id for row in judge_rows}
+    result: dict[uuid.UUID, AutomaticFailureBasis] = {}
+    for execution_id in rule_failures | judge_failures:
+        if execution_id in rule_failures and execution_id in judge_failures:
+            result[execution_id] = AutomaticFailureBasis.MIXED
+        elif execution_id in rule_failures:
+            result[execution_id] = AutomaticFailureBasis.RULE
+        else:
+            result[execution_id] = AutomaticFailureBasis.JUDGE
+    return result
+
+
 def _gate_case_facts(
     session: Session,
     run: EvaluationRun,
     *,
     cutoff: datetime,
 ) -> tuple[GateCaseFact, ...]:
-    reviews = _latest_reviews(session, run.id, cutoff=cutoff)
+    reviews = _latest_reviews_by_operator(session, run.id, cutoff=cutoff)
+    execution_rows = _execution_rows(session, run.id)
+    failure_bases = _automatic_failure_bases(
+        session,
+        [execution.id for execution, _ in execution_rows],
+        cutoff=cutoff,
+    )
     facts: list[GateCaseFact] = []
     try:
-        for execution, case in _execution_rows(session, run.id):
+        for execution, case in execution_rows:
             if execution.outcome is None:
                 raise SampleReportPublicationError(
                     "sample Gate contains a non-terminal CaseExecution"
@@ -652,9 +749,14 @@ def _gate_case_facts(
                     stable_key=case.stable_key,
                     severity=case.severity,
                     automatic_outcome=EvaluationOutcome(execution.outcome),
-                    human_effective_verdict=_human_effective_verdict(
+                    automatic_failure_basis=(
+                        failure_bases.get(execution.id)
+                        if execution.outcome == "FAIL"
+                        else None
+                    ),
+                    human_effective_verdict=_human_consensus(
                         execution,
-                        reviews.get(execution.id),
+                        reviews.get(execution.id, ()),
                     ),
                 )
             )
@@ -925,14 +1027,14 @@ def _report_run_statistics(
             .order_by(CaseExecution.id)
         )
     )
-    reviews = _latest_reviews(session, run.id, cutoff=cutoff)
+    reviews = _latest_reviews_by_operator(session, run.id, cutoff=cutoff)
     successful = tuple(
         execution
         for execution in executions
         if (
-            _human_effective_verdict(execution, reviews.get(execution.id))
+            _human_consensus(execution, reviews.get(execution.id, ()))
             is HumanEffectiveVerdict.PASS
-            or reviews.get(execution.id) is None
+            or not reviews.get(execution.id)
             and execution.outcome == "PASS"
         )
     )
@@ -974,12 +1076,12 @@ def _report_breakdowns(
             )
         )
     }
-    reviews = _latest_reviews(session, run.id, cutoff=cutoff)
+    reviews = _latest_reviews_by_operator(session, run.id, cutoff=cutoff)
 
     def effective_outcome(
         execution: CaseExecution,
     ) -> HumanEffectiveVerdict | None:
-        human = _human_effective_verdict(execution, reviews.get(execution.id))
+        human = _human_consensus(execution, reviews.get(execution.id, ()))
         if human is not None:
             return human
         if execution.outcome in {"PASS", "FAIL"}:
@@ -1055,32 +1157,14 @@ def _report_breakdowns(
         raise SampleReportPublicationError(
             "sample Report breakdown RubricVersion is missing"
         )
-    raw_dimensions = dict(rubric_version.config).get("dimensions")
-    if not isinstance(raw_dimensions, list):
+    try:
+        from agentproof.domain.rubric_config import resolve_rubric_dimensions
+
+        dimensions = resolve_rubric_dimensions(dict(rubric_version.config))
+    except ValueError as exc:
         raise SampleReportPublicationError(
-            "sample Report breakdown Rubric dimensions are invalid"
-        )
-    dimensions: dict[str, str] = {}
-    for raw_dimension in raw_dimensions:
-        if not isinstance(raw_dimension, Mapping):
-            raise SampleReportPublicationError(
-                "sample Report Rubric dimension is invalid"
-            )
-        dimension_id = raw_dimension.get("dimension_id")
-        dimension_name = raw_dimension.get("name")
-        if (
-            not isinstance(dimension_id, str)
-            or not dimension_id.strip()
-            or dimension_id.strip() in dimensions
-        ):
-            raise SampleReportPublicationError(
-                "sample Report Rubric dimension IDs are invalid"
-            )
-        dimensions[dimension_id.strip()] = (
-            dimension_name.strip()
-            if isinstance(dimension_name, str) and dimension_name.strip()
-            else dimension_id.strip()
-        )
+            f"sample Report breakdown Rubric dimensions are invalid: {exc}"
+        ) from exc
 
     checker_results = {
         (result.case_execution_id, result.checker_key): result
@@ -1274,6 +1358,36 @@ def _report_version_snapshot(
         raise SampleReportPublicationError(
             "sample Run is missing frozen Judge provenance"
         )
+    selected_keys = snapshot.get("selected_case_stable_keys")
+    if (
+        not isinstance(selected_keys, list)
+        or not selected_keys
+        or any(not isinstance(item, str) or not item for item in selected_keys)
+        or len(selected_keys) != len(set(selected_keys))
+    ):
+        raise SampleReportPublicationError(
+            "sample Run has an invalid selected Case set"
+        )
+    guided_selection = snapshot.get("guided_case_selection")
+    evaluation_scope = None
+    golden_case_count = None
+    if guided_selection is not None:
+        if not isinstance(guided_selection, Mapping):
+            raise SampleReportPublicationError(
+                "sample Run guided Case selection is invalid"
+            )
+        evaluation_scope = guided_selection.get("evaluation_scope")
+        golden_case_count = guided_selection.get("golden_case_count")
+        guided_stable_keys = guided_selection.get("selected_case_stable_keys")
+        if (
+            evaluation_scope not in {"SMOKE", "FULL"}
+            or not isinstance(golden_case_count, int)
+            or isinstance(golden_case_count, bool)
+            or guided_stable_keys != selected_keys
+        ):
+            raise SampleReportPublicationError(
+                "sample Run guided Case selection does not match its frozen scope"
+            )
     try:
         return ReportVersionSnapshot(
             snapshot_schema_version=str(snapshot["schema_version"]),
@@ -1318,6 +1432,10 @@ def _report_version_snapshot(
             judge_evaluator_fingerprint=judge.get("evaluator_fingerprint"),
             agentproof_code_sha=str(snapshot["agentproof_code_sha"]),
             agentproof_image_digest=str(snapshot["agentproof_image_digest"]),
+            budget_metric=str(run.limits.get("budget_metric", "cost_units")),
+            evaluation_scope=evaluation_scope,
+            selected_case_count=len(selected_keys),
+            golden_case_count=golden_case_count,
             limits=dict(run.limits),
             run_created_at=run.created_at,
         )
@@ -2129,6 +2247,15 @@ def _validate_chain(
     project = chain.project
     golden = chain.golden
 
+    if any(
+        dict(run.frozen_snapshot).get("bundled_demo_experience") is not None
+        or dict(run.frozen_snapshot).get("bundled_demo_continuation") is not None
+        for run in (baseline, candidate)
+    ):
+        raise SampleReportPublicationError(
+            "local quick-experience Runs cannot be published as formal sample evidence"
+        )
+
     if (
         project.name != contract.project_name
         or report.workspace_id != project.workspace_id
@@ -2558,6 +2685,142 @@ def load_latest_builtin_sample_report_html(
     return SampleReportHtml(report_id=chain.report.id, content=download.content)
 
 
+def load_reusable_bundled_demo_recipe(
+    session: Session,
+    *,
+    artifact_store: LocalArtifactStore,
+    now: datetime | None = None,
+) -> ReusableBundledDemoRecipe | None:
+    """Resolve an exact prior formal publication for local quick experience.
+
+    Runtime code/image values are read from the immutable historical manifest,
+    then the complete publication chain is reconstructed and verified against
+    the current version-controlled fixture.  Convenience Runs and unverified
+    Golden/Target rows are never accepted as a Human Gate substitute.
+    """
+
+    timestamp = now or datetime.now(UTC)
+    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    publications = list(
+        session.scalars(
+            select(SampleReportPublication).order_by(
+                SampleReportPublication.published_at.desc(),
+                SampleReportPublication.created_at.desc(),
+                SampleReportPublication.id.desc(),
+            )
+        )
+    )
+    for publication in publications:
+        try:
+            validate_opaque_identifier(
+                publication.published_by,
+                label="sample publication actor ID",
+            )
+        except OpaqueIdentifierError:
+            continue
+        publication_audit = session.scalar(
+            select(AuditLog)
+            .where(
+                AuditLog.workspace_id == publication.workspace_id,
+                AuditLog.actor_type == "SYSTEM",
+                AuditLog.actor_id == publication.published_by,
+                AuditLog.action == "sample_report.published",
+                AuditLog.entity_type == "sample_report_publication",
+                AuditLog.entity_id == publication.id,
+            )
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+            .limit(1)
+        )
+        audit_details = (
+            publication_audit.details
+            if publication_audit is not None
+            and isinstance(publication_audit.details, dict)
+            else None
+        )
+        if (
+            audit_details is None
+            or audit_details.get("report_id") != str(publication.report_id)
+            or audit_details.get("comparison_id")
+            != str(publication.comparison_id)
+            or audit_details.get("baseline_run_id")
+            != str(publication.baseline_run_id)
+            or audit_details.get("candidate_run_id")
+            != str(publication.candidate_run_id)
+            or audit_details.get("manifest_sha256")
+            != publication.manifest_sha256
+            or audit_details.get("data_classification") != "fully_synthetic"
+        ):
+            continue
+        stored_manifest = publication.manifest
+        if not isinstance(stored_manifest, dict):
+            continue
+        runtime = stored_manifest.get("runtime")
+        if not isinstance(runtime, dict):
+            continue
+        code_sha = runtime.get("agentproof_code_sha")
+        image_digest = runtime.get("agentproof_image_digest")
+        judge_provider = runtime.get("judge_provider")
+        judge_model = runtime.get("judge_model")
+        if not all(
+            isinstance(value, str) and value
+            for value in (code_sha, image_digest, judge_provider, judge_model)
+        ):
+            continue
+        chain = _load_report_chain(session, publication.report_id)
+        if chain is None:
+            continue
+        if any(
+            dict(run.frozen_snapshot).get("bundled_demo_experience") is not None
+            or dict(run.frozen_snapshot).get("bundled_demo_continuation") is not None
+            for run in (chain.baseline, chain.candidate)
+        ):
+            continue
+        try:
+            provenance = _validate_chain(
+                session,
+                chain,
+                now=timestamp,
+                agentproof_code_sha=code_sha,
+                agentproof_image_digest=image_digest,
+                judge_provider=judge_provider,
+                judge_model=judge_model,
+            )
+            current_manifest = _publication_manifest(chain, provenance)
+            if (
+                publication.workspace_id != chain.project.workspace_id
+                or publication.comparison_id != chain.comparison.id
+                or publication.baseline_run_id != chain.baseline.id
+                or publication.candidate_run_id != chain.candidate.id
+                or not sample_publication_manifest_matches(
+                    stored_manifest=stored_manifest,
+                    stored_sha256=publication.manifest_sha256,
+                    current_manifest=current_manifest,
+                )
+            ):
+                continue
+            for format_name in ("json", "html", "csv"):
+                load_report_download(
+                    session,
+                    report_id=chain.report.id,
+                    download_format=format_name,  # type: ignore[arg-type]
+                    artifact_store=artifact_store,
+                )
+        except (SampleReportPublicationError, ReportAccessError, ValueError):
+            continue
+        return ReusableBundledDemoRecipe(
+            project_id=chain.project.id,
+            publication_id=publication.id,
+            publication_manifest_sha256=publication.manifest_sha256,
+            golden_set_version_id=chain.golden.id,
+            golden_set_checksum=chain.golden.checksum,
+            faulty_target_version_id=chain.baseline_target_version.id,
+            good_target_version_id=chain.candidate_target_version.id,
+            source_fixture_sha256=_builtin_contract().fixture_sha256,
+        )
+    return None
+
+
 __all__ = [
     "BUILTIN_DEMO_TARGET_NAME",
     "BUILTIN_DEMO_TARGET_VERSION_NAME",
@@ -2566,8 +2829,10 @@ __all__ = [
     "SAMPLE_PUBLICATION_SCHEMA",
     "SampleReportHtml",
     "SampleReportPublicationError",
+    "ReusableBundledDemoRecipe",
     "is_builtin_supportdesk_target_identity",
     "load_latest_builtin_sample_report_html",
+    "load_reusable_bundled_demo_recipe",
     "publish_builtin_sample_report",
     "sample_publication_manifest_matches",
 ]

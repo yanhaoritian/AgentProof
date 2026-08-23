@@ -1,0 +1,55 @@
+<section id="quick-demo-progress"
+         class="card"
+         aria-labelledby="quick-demo-progress-title"
+         {% if polling|default(false) -%}
+         hx-get="{{ status_url|e }}"
+         hx-trigger="every 2s"
+         hx-swap="outerHTML"
+         {%- endif %}>
+  <div class="section-heading">
+    <div>
+      <h2 id="quick-demo-progress-title">运行阶段</h2>
+      <p>每个 Run 只在报告 Artifact 与 SHA-256 落库后进入 COMPLETED。</p>
+    </div>
+    {% if polling|default(false) %}<span class="status-badge">自动刷新</span>{% endif %}
+  </div>
+
+  <ol class="stepper" aria-label="快速体验进度">
+    <li>
+      <strong>1. Faulty 基线</strong>
+      <span>{{ baseline.state|default('UNKNOWN', true)|e }}</span>
+      {% if baseline_run_url|default('', true) %}<a href="{{ baseline_run_url|e }}">查看详情</a>{% endif %}
+    </li>
+    <li>
+      <strong>2. Good 候选</strong>
+      {% if candidate %}
+        <span>{{ candidate.state|e }}</span>
+        <a href="{{ candidate_run_url|e }}">查看详情</a>
+      {% else %}
+        <span>等待基线报告完成</span>
+      {% endif %}
+    </li>
+    <li>
+      <strong>3. 比较报告</strong>
+      {% if report_url|default('', true) %}
+        <a class="button" href="{{ report_url|e }}">打开报告</a>
+      {% else %}
+        <span>等待真实 Artifact 与完整性校验</span>
+      {% endif %}
+    </li>
+  </ol>
+
+  {% if report_error|default('', true) %}
+    <div class="error-summary" role="alert">
+      <h3>报告不可用</h3>
+      <p>{{ report_error|e }}</p>
+    </div>
+  {% elif terminal_error|default(false) %}
+    <div class="notice notice--warning" role="status">
+      <strong>运行未完成。</strong>
+      <span>请打开对应 Run 查看确定性错误和审计证据。</span>
+    </div>
+  {% elif polling|default(false) %}
+    <p class="muted" role="status">后台任务仍在执行；此区域每 2 秒读取一次持久状态。</p>
+  {% endif %}
+</section>

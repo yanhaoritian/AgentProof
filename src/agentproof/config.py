@@ -60,7 +60,15 @@ class Settings(BaseSettings):
     casegen_model: str = "gpt-5.6"
     judge_provider: str = "template"
     judge_model: str = "gpt-5.6"
+    control_evaluator_mode: Literal["template", "openai"] = "template"
+    control_evaluator_model: str = Field(default="gpt-5.6", min_length=1, max_length=200)
+    control_evaluator_base_url: str = Field(
+        default="https://api.openai.com",
+        min_length=1,
+        max_length=2_000,
+    )
     openai_api_key: SecretStr | None = None
+    openai_base_url: str = "https://api.openai.com"
     share_signing_key: SecretStr = SecretStr(LOCAL_DEMO_SHARE_SIGNING_KEY)
 
     max_run_cases: int = Field(default=50, ge=1, le=50)

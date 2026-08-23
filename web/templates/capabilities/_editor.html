@@ -12,7 +12,15 @@
   'SUPERSEDED': '已被新版本替代'
 } %}
 
-<section id="capability-review" class="card capability-review" aria-labelledby="capability-review-title">
+<section id="capability-review"
+         class="card capability-review"
+         aria-labelledby="capability-review-title"
+         {% if spec_state == 'NORMALIZING' and spec_id -%}
+         hx-get="/ui/spec-versions/{{ spec_id|e }}"
+         hx-select="#capability-review"
+         hx-trigger="every 2s"
+         hx-swap="outerHTML"
+         {%- endif %}>
   <div class="section-heading">
     <div>
       <div class="inline-actions">
