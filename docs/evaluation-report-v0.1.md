@@ -51,11 +51,9 @@ labels, explicit disagreement/no-prediction exclusions, Run snapshot freezing, l
 immutability, frozen-only Day 5 aggregation, and `enable_judge=false` degradation. These
 fixtures validate code paths; they are not reported as measured product accuracy.
 
-## Last clean release baseline
+## Historical clean release baseline
 
-The latest clean, image-attested release remains the historical baseline below. Later
-working-tree changes in this report do not replace it and must not be described as a new
-release until the complete release verification is rerun from a clean commit.
+The preceding clean, image-attested release remains as a historical comparison point:
 
 - Git commit: `718dc498d8a0e59774b7903c9b3d3d82eacd75c2`.
 - Published application image: `sha256:17a1520bec46f7cdbdb29f8911293370d33c34f745facb049329284b17283296`.
@@ -78,11 +76,54 @@ deployment. No API key, production trace, or real user record was used for this 
 Public deployment, external-user feedback, a demo video, and genuine Judge-human
 calibration remain `NOT_RECORDED` / `NOT_MEASURED`.
 
-## Current working-tree checkpoint (2026-08-23; not a release)
+## Current clean application release (2026-08-23)
 
-At this checkpoint, the P0 usability/reliability work was still an uncommitted working
-tree. The contracts below are useful to document before the final release pass, but this
-section is deliberately not an image or release attestation:
+The P0 usability/reliability implementation was committed and verified as an immutable
+local application release. This evidence binds the application source commit rather than
+the later documentation-only commit that records these results:
+
+- Application source commit: `0ab6b15992006914c62b817d903033d44acd3243`.
+- Application image: `sha256:08ac7201d23b6e01c0531378619b8d6be0c966d5a8920c1d6b2eaa44cab39001`.
+- Alembic head: `b4d9e7a1c206`. A fresh isolated PostgreSQL database passed
+  `base -> head -> base -> head`; `alembic check` reported no model drift.
+- Full unit suite: `1014 passed, 2 skipped`. Both skips are Windows
+  directory-symlink hardening checks unavailable without the current process receiving
+  symlink privilege.
+- Full isolated PostgreSQL integration suite: `104 passed, 1 skipped` in 278.92 seconds.
+  The only skip is the bundled HTTP Target journey reserved for the Compose network.
+- Clean-commit isolated Compose + Playwright: `2 passed`; the harness removed its
+  containers, networks, volumes, and images.
+- The revision-bound offline evaluator self-test processed 22 synthetic observations:
+  TP/TN were 11/11 and FP/FN were 0/0. Manifest SHA-256 was
+  `1c10a516d25d52a58d6c967a7b5155328f6861ae973c3685af0d4516226b30b6`, and the
+  evidence payload SHA-256 was
+  `e3f9801016857e87b7ea9687f29d5522d8b948f775daf1a2d03810716783394a`.
+  This remains a mutation/evaluator self-test, not real-world Agent quality or
+  Judge-human agreement.
+- The local `migrate`, `api`, `worker-control`, `worker-runner`, and `scheduler` roles all
+  resolved to the exact application image above; migration exited zero. PostgreSQL and
+  the gateway retained their configured digest-pinned images and matched the locally
+  resolved image IDs.
+- <http://127.0.0.1:8000/health/ready> returned `ready` with the exact application commit
+  and image digest. The homepage, guided Agent page, project recovery page, and Quick Demo
+  page all returned HTTP 200. The five active application/gateway log checks contained no
+  error, traceback, or warning line after the update.
+- No queued or leased Job existed during the local image switch. The local operator's
+  existing external-evaluator setting was preserved, but this release verification did
+  not enqueue a Run or call that provider. Runtime inspection exposed no credential value
+  and confirmed only `worker-control` had a non-empty provider-key variable; API, Runner,
+  and Scheduler did not.
+
+The service is local, not a public deployment. No production Trace, real user record, or
+plaintext key was added to Git, Run, Job, Audit, Artifact, or report evidence. Public
+deployment, external-user completion time, usability rate, demo video, Agent-quality
+percentage, and genuine Judge-human calibration remain `NOT_RECORDED` / `NOT_MEASURED`.
+
+## P0 usability implementation and verification history
+
+The contracts below were recorded incrementally while the release was being built. Their
+focused counts overlap; the clean release evidence above is authoritative for the final
+full-suite and image result.
 
 - Generic HTTP response evidence captured by AgentProof is separated from a Target's
   self-reported Trace. Final-output rules may use the captured response, while Trace-,
@@ -162,10 +203,9 @@ Non-additive verification checkpoints already completed during this working-tree
 - The isolated Compose + Playwright suite passed both browser journeys (`2 passed`) and
   automatically removed its dedicated containers, networks, volumes, and images.
 
-These counts overlap and must not be summed. The main local stack rebuild/up/readiness,
-same-image application-role verification, evaluator self-test, and clean-commit release
-verification remain pending in the parent release task. Until those complete, the clean
-release baseline above is the only release evidence.
+These focused counts overlap and must not be summed. The clean application release section
+above records the completed full-suite, migration, browser, image, readiness, and self-test
+evidence.
 
 ## Fix log (local Meituan smoke)
 
