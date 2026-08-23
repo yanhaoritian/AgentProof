@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import MagicMock
 
 import pytest
 import httpx
@@ -19,16 +23,20 @@ from agentproof.adapters.judges import (
     JudgeVerdict,
     OpenAIResponsesJudgeProvider,
     TemplateJudgeProvider,
+    UnavailableJudgeProvider,
+    build_control_judge_runtime_or_unavailable,
     make_judge_cache_key,
 )
+from agentproof.application import day4_processors
 from agentproof.application.approve_golden_set import approve_golden_set
 from agentproof.application.day4_processors import (
     mark_dead_evaluation_resource,
     process_one_evaluation_job,
 )
+from agentproof.application.day5_processors import process_one_day5_job
 from agentproof.application.runner_processor import process_one_runner_job
 from agentproof.config import Settings, get_settings
-from agentproof.domain.checksums import golden_set_checksum
+from agentproof.domain.checksums import case_contract_checksum, golden_set_checksum
 from agentproof.domain.enums import JobState
 from agentproof.domain.enums import TestCaseReviewState as ReviewState
 from agentproof.domain.state_machines import transition_case_review
@@ -40,6 +48,7 @@ from agentproof.infrastructure.db.models import (
     GoldenSetVersion,
     Job,
     JudgeResult,
+    Report,
     RubricVersion,
     SpecVersion,
     TestCase as CaseModel,
@@ -531,3 +540,405 @@ def test_dead_checker_and_cancelled_ready_job_do_not_strand_runs(
         assert execution is not None and execution.outcome == "CANCELLED"
         assert job is not None and job.state == "SUCCEEDED"
         assert session.get(EvaluationRun, cancelled_run_id).state == "CANCELLED"
+
+
+@pytest.mark.parametrize("mutation", ["contract", "stable_key"])
+def test_checker_rejects_drifted_frozen_case_before_evaluation(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    seeded = _approved_seed()
+    provider = _SyntheticJudgeProvider()
+    runtime = _runtime(provider)
+    run_id, execution_id = _create_and_capture(
+        client,
+        seeded=seeded,
+        key=f"day4-checker-frozen-{mutation}",
+    )
+    sentinel = f"day4-private-{mutation}-drift"
+
+    with SessionLocal.begin() as session:
+        run = session.get(EvaluationRun, run_id)
+        execution = session.get(CaseExecution, execution_id)
+        assert run is not None and execution is not None
+        case = session.get(CaseModel, execution.test_case_id)
+        assert case is not None
+        original_stable_key = case.stable_key
+        expected_hash = run.frozen_snapshot["case_contract_sha256"][
+            original_stable_key
+        ]
+        assert case_contract_checksum(case) == expected_hash
+        if mutation == "contract":
+            case.task = {**dict(case.task), "data_contract_sentinel": sentinel}
+            assert case_contract_checksum(case) != expected_hash
+        else:
+            case.stable_key = sentinel
+            # stable_key is bound separately from the evaluation contract hash.
+            assert case_contract_checksum(case) == expected_hash
+        job = session.scalar(
+            select(Job).where(
+                Job.run_id == run_id,
+                Job.kind == "run_checkers",
+            )
+        )
+        assert job is not None
+        job.max_attempts = 1
+        job_id = job.id
+
+    checker_spy = MagicMock(wraps=day4_processors.evaluate_builtin_checkers)
+    monkeypatch.setattr(
+        day4_processors,
+        "evaluate_builtin_checkers",
+        checker_spy,
+    )
+    _process_evaluation(f"control-day4-frozen-{mutation}", runtime)
+
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        execution = session.get(CaseExecution, execution_id)
+        job = session.get(Job, job_id)
+        checker_rows = list(
+            session.scalars(
+                select(CheckerResult).where(
+                    CheckerResult.case_execution_id == execution_id
+                )
+            )
+        )
+        judge_rows = list(
+            session.scalars(
+                select(JudgeResult).where(JudgeResult.case_execution_id == execution_id)
+            )
+        )
+        audits = list(
+            session.scalars(
+                select(AuditLog).where(
+                    AuditLog.entity_id.in_([job_id, execution_id])
+                )
+            )
+        )
+        assert run is not None and run.state == "DIAGNOSING"
+        assert execution is not None
+        assert execution.processing_state == "TERMINAL"
+        assert execution.outcome == "EVALUATOR_ERROR"
+        assert execution.error_code == "DATA_CONTRACT"
+        assert job is not None and job.state == JobState.DEAD.value
+        assert job.last_error_code == "DATA_CONTRACT"
+        assert job.last_error_detail == (
+            "frozen TestCase contract does not match the Evaluation Run"
+        )
+        assert checker_rows == []
+        assert judge_rows == []
+        safe_failure_material = json.dumps(
+            {
+                "job_error": job.last_error_detail,
+                "execution_error": execution.error_detail,
+                "audits": [audit.details for audit in audits],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        assert sentinel not in safe_failure_material
+        assert expected_hash not in safe_failure_material
+
+    checker_spy.assert_not_called()
+    assert provider.calls == 0
+
+
+def test_judge_rejects_case_drift_before_provider_call(
+    client: TestClient,
+) -> None:
+    seeded = _approved_seed(semantic=True)
+    provider = _SyntheticJudgeProvider()
+    runtime = _runtime(provider)
+    run_id, execution_id = _create_and_capture(
+        client,
+        seeded=seeded,
+        key="day4-judge-frozen-contract",
+    )
+    _process_evaluation("control-day4-frozen-judge-checker", runtime)
+    assert provider.calls == 0
+    sentinel = "day4-private-judge-drift"
+
+    with SessionLocal.begin() as session:
+        run = session.get(EvaluationRun, run_id)
+        execution = session.get(CaseExecution, execution_id)
+        assert run is not None and run.state == "JUDGING"
+        assert execution is not None and execution.processing_state == "EVALUATING"
+        case = session.get(CaseModel, execution.test_case_id)
+        assert case is not None
+        expected_hash = run.frozen_snapshot["case_contract_sha256"][case.stable_key]
+        assert case_contract_checksum(case) == expected_hash
+        case.task = {**dict(case.task), "data_contract_sentinel": sentinel}
+        assert case_contract_checksum(case) != expected_hash
+        judge_job = session.scalar(
+            select(Job).where(
+                Job.run_id == run_id,
+                Job.kind == "run_judge",
+            )
+        )
+        assert judge_job is not None
+        judge_job.max_attempts = 1
+        judge_job_id = judge_job.id
+
+    _process_evaluation("control-day4-frozen-judge", runtime)
+
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        execution = session.get(CaseExecution, execution_id)
+        judge_job = session.get(Job, judge_job_id)
+        judge_rows = list(
+            session.scalars(
+                select(JudgeResult).where(JudgeResult.case_execution_id == execution_id)
+            )
+        )
+        checker_rows = list(
+            session.scalars(
+                select(CheckerResult).where(
+                    CheckerResult.case_execution_id == execution_id
+                )
+            )
+        )
+        audits = list(
+            session.scalars(
+                select(AuditLog).where(
+                    AuditLog.entity_id.in_([judge_job_id, execution_id])
+                )
+            )
+        )
+        assert run is not None and run.state == "DIAGNOSING"
+        assert execution is not None
+        assert execution.processing_state == "TERMINAL"
+        assert execution.outcome == "EVALUATOR_ERROR"
+        assert execution.error_code == "DATA_CONTRACT"
+        assert judge_job is not None and judge_job.state == JobState.DEAD.value
+        assert judge_job.last_error_code == "DATA_CONTRACT"
+        assert judge_job.last_error_detail == (
+            "frozen TestCase contract does not match the Evaluation Run"
+        )
+        assert checker_rows
+        assert judge_rows == []
+        safe_failure_material = json.dumps(
+            {
+                "job_error": judge_job.last_error_detail,
+                "execution_error": execution.error_detail,
+                "audits": [audit.details for audit in audits],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        assert sentinel not in safe_failure_material
+        assert expected_hash not in safe_failure_material
+
+    assert provider.calls == 0
+
+
+def _missing_key_openai_runtime() -> JudgeRuntime:
+    runtime = build_control_judge_runtime_or_unavailable(
+        Settings(
+            _env_file=None,
+            app_role="worker-control",
+            control_evaluator_mode="openai",
+            control_evaluator_model="synthetic-judge-v1",
+            control_evaluator_base_url="https://judge-unavailable.example",
+            judge_provider="openai",
+            judge_model="synthetic-judge-v1",
+            openai_base_url="https://judge-unavailable.example",
+            openai_api_key=None,
+        )
+    )
+    assert runtime is not None
+    return runtime
+
+
+def test_missing_judge_key_does_not_block_rule_only_checker_and_fan_in(
+    client: TestClient,
+    tmp_path: Path,
+) -> None:
+    runtime = _missing_key_openai_runtime()
+    assert isinstance(runtime.provider, UnavailableJudgeProvider)
+    seeded = _approved_seed(semantic=False)
+    run_id, execution_id = _create_and_capture(
+        client,
+        seeded=seeded,
+        key="day4-missing-judge-key-rule-only",
+    )
+
+    _process_evaluation("control-day4-missing-key-rule-only", runtime)
+
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        execution = session.get(CaseExecution, execution_id)
+        judge_jobs = list(
+            session.scalars(
+                select(Job).where(Job.run_id == run_id, Job.kind == "run_judge")
+            )
+        )
+        judge_rows = list(
+            session.scalars(
+                select(JudgeResult).where(
+                    JudgeResult.case_execution_id == execution_id
+                )
+            )
+        )
+
+        assert run is not None and run.state == "DIAGNOSING"
+        assert execution is not None
+        assert execution.processing_state == "TERMINAL"
+        assert execution.outcome == "PASS"
+        assert judge_jobs == []
+        assert judge_rows == []
+
+    day5_settings = Settings(
+        database_url=os.environ["DATABASE_URL"],
+        artifact_root=tmp_path / "missing-key-rule-only-report",
+    )
+
+    async def drain_day5() -> None:
+        for index in range(20):
+            if not await process_one_day5_job(
+                owner=f"control-day4-missing-key-day5-{index}",
+                settings=day5_settings,
+            ):
+                return
+        raise AssertionError("rule-only Day 5 chain did not drain")
+
+    asyncio.run(drain_day5())
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        report = session.scalar(select(Report).where(Report.run_id == run_id))
+        downstream = list(
+            session.scalars(
+                select(Job).where(
+                    Job.run_id == run_id,
+                    Job.kind.in_(["diagnose_case", "aggregate_run", "render_report"]),
+                )
+            )
+        )
+
+        assert run is not None and run.state == "COMPLETED"
+        assert report is not None and report.report_version == "0.2"
+        assert downstream
+        assert all(job.state == "SUCCEEDED" for job in downstream)
+
+
+def test_missing_judge_key_fails_semantic_case_without_network_and_converges(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        app_role="worker-control",
+        control_evaluator_mode="openai",
+        control_evaluator_model="synthetic-judge-v1",
+        control_evaluator_base_url="https://judge-unavailable.example",
+        judge_provider="openai",
+        judge_model="synthetic-judge-v1",
+        openai_base_url="https://judge-unavailable.example",
+        openai_api_key=None,
+    )
+    monkeypatch.setattr(
+        "agentproof.application.create_run.get_settings",
+        lambda: settings,
+    )
+
+    def forbidden_provider(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise AssertionError("missing-key path must not construct a network provider")
+
+    monkeypatch.setattr(
+        "agentproof.adapters.judges.factory.OpenAIResponsesJudgeProvider",
+        forbidden_provider,
+    )
+    runtime = build_control_judge_runtime_or_unavailable(settings)
+    assert runtime is not None
+    assert isinstance(runtime.provider, UnavailableJudgeProvider)
+    seeded = _approved_seed(semantic=True)
+    run_id, execution_id = _create_and_capture(
+        client,
+        seeded=seeded,
+        key="day4-missing-judge-key-semantic",
+    )
+
+    _process_evaluation("control-day4-missing-key-checker", runtime)
+    _process_evaluation("control-day4-missing-key-judge", runtime)
+
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        execution = session.get(CaseExecution, execution_id)
+        judge_job = session.scalar(
+            select(Job).where(Job.run_id == run_id, Job.kind == "run_judge")
+        )
+        result = session.scalar(
+            select(JudgeResult).where(JudgeResult.case_execution_id == execution_id)
+        )
+
+        assert run is not None and run.state == "DIAGNOSING"
+        assert execution is not None
+        assert execution.processing_state == "TERMINAL"
+        assert execution.outcome == "EVALUATOR_ERROR"
+        assert execution.error_code == "JUDGE_EVALUATOR_ERROR"
+        assert judge_job is not None and judge_job.state == "SUCCEEDED"
+        assert result is not None
+        assert result.status == "EVALUATOR_ERROR"
+        assert result.verdict == "abstain"
+        assert result.attempts == 0
+        assert result.evaluator_error_code == "JUDGE_PROVIDER_UNAVAILABLE"
+        assert (
+            result.evaluator_error_detail
+            == "configured Judge provider is unavailable"
+        )
+
+
+def test_unusable_judge_configuration_fails_only_judge_job_and_converges(
+    client: TestClient,
+) -> None:
+    seeded = _approved_seed(semantic=True)
+    run_id, execution_id = _create_and_capture(
+        client,
+        seeded=seeded,
+        key="day4-unusable-judge-configuration",
+    )
+
+    assert asyncio.run(
+        process_one_evaluation_job(
+            owner="control-day4-unusable-config-checker",
+            judge_runtime=None,
+        )
+    )
+    assert asyncio.run(
+        process_one_evaluation_job(
+            owner="control-day4-unusable-config-judge",
+            judge_runtime=None,
+        )
+    )
+
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, run_id)
+        execution = session.get(CaseExecution, execution_id)
+        judge_job = session.scalar(
+            select(Job).where(Job.run_id == run_id, Job.kind == "run_judge")
+        )
+        judge_rows = list(
+            session.scalars(
+                select(JudgeResult).where(
+                    JudgeResult.case_execution_id == execution_id
+                )
+            )
+        )
+
+        assert run is not None and run.state == "DIAGNOSING"
+        assert execution is not None
+        assert execution.processing_state == "TERMINAL"
+        assert execution.outcome == "EVALUATOR_ERROR"
+        assert execution.error_code == "JUDGE_PROVIDER_UNAVAILABLE"
+        assert judge_job is not None and judge_job.state == "DEAD"
+        assert judge_job.attempt_count == 1
+        assert judge_job.last_error_code == "JUDGE_PROVIDER_UNAVAILABLE"
+        assert (
+            judge_job.last_error_detail
+            == "configured Judge provider is unavailable"
+        )
+        assert judge_rows == []

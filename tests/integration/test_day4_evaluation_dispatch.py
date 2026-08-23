@@ -107,6 +107,11 @@ def test_runner_dead_all_terminal_cases_advance_without_checker_jobs(
                 select(Job).where(Job.run_id == run_id, Job.kind == "run_checkers")
             )
         )
+        diagnosis_jobs = list(
+            session.scalars(
+                select(Job).where(Job.run_id == run_id, Job.kind == "diagnose_case")
+            )
+        )
         events = list(
             session.scalars(
                 select(RunEvent)
@@ -134,10 +139,14 @@ def test_runner_dead_all_terminal_cases_advance_without_checker_jobs(
         assert execution.outcome == "EVALUATOR_ERROR"
         assert run.state == EvaluationRunState.DIAGNOSING.value
         assert checker_jobs == []
+        assert len(diagnosis_jobs) == 1
+        assert diagnosis_jobs[0].state == JobState.READY.value
+        assert diagnosis_jobs[0].payload_json["case_execution_id"] == str(execution.id)
         event_types = [event.event_type for event in events]
         assert "run.checkers_dispatched" in event_types
         assert "run.checking_completed" in event_types
         assert "run.judging_skipped" in event_types
+        assert "run.diagnoses_dispatched" in event_types
         dispatched = next(
             event for event in events if event.event_type == "run.checkers_dispatched"
         )

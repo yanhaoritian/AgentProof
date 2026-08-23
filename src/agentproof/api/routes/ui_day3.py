@@ -74,6 +74,7 @@ from agentproof.infrastructure.db.models import (
     TargetVersion,
     TestCase,
 )
+from agentproof.security.identifiers import new_opaque_machine_identifier
 from agentproof.security.ssrf import (
     HeaderValidationError,
     SSRFValidationError,
@@ -342,7 +343,7 @@ def _run_progress_state_map_json() -> str:
 def _command_key(kind: str) -> str:
     """Generate an internal idempotency key for a single UI command."""
 
-    return f"ui-day3-{kind}-{uuid.uuid4()}"
+    return new_opaque_machine_identifier(f"ui-day3-{kind}")
 
 
 def _request_id(request: Request) -> str | None:

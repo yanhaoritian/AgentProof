@@ -39,7 +39,11 @@ from agentproof.infrastructure.jobs.postgres_queue import (
     mark_failed,
     mark_succeeded,
 )
-from agentproof.services.case_generator import CaseGenProvider, CaseGenerationResult
+from agentproof.services.case_generator import (
+    CaseGenProvider,
+    CaseGenProviderUnavailableError,
+    CaseGenerationResult,
+)
 from agentproof.services.spec_normalizer import NormalizedSpec, normalize_spec_text
 
 
@@ -52,6 +56,11 @@ class ControlJobContractError(RuntimeError):
 
 
 def _safe_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, CaseGenProviderUnavailableError):
+        return (
+            "CASEGEN_PROVIDER_UNAVAILABLE",
+            "configured CaseGen provider is unavailable",
+        )
     code = re.sub(r"[^A-Z0-9_]+", "_", type(exc).__name__.upper())[:100] or "CONTROL_JOB_ERROR"
     # Provider exceptions can contain response bodies.  Persist only the class
     # and a bounded generic message; credentials and raw untrusted content are
@@ -461,6 +470,7 @@ def _record_failure(
             owner=owner,
             error_code=error_code,
             error_detail=error_detail,
+            retryable=not isinstance(exc, CaseGenProviderUnavailableError),
         )
         if job.state != JobState.DEAD.value:
             return

@@ -5,11 +5,13 @@ import uuid
 from dataclasses import dataclass
 from hmac import compare_digest
 from typing import Literal, Mapping, Self
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from agentproof.adapters.targets.generic_http import GenericHttpConfig
 from agentproof.api.schemas.runs import GatePolicyInput, RunCreate, RunLimits
 from agentproof.application.create_run import (
     InternalRunCaseSelection,
@@ -44,6 +46,7 @@ from agentproof.infrastructure.db.models import (
     TestCase,
 )
 from agentproof.services.reporting import ReportDocument
+from agentproof.services.traces import redact_text
 
 
 GUIDED_HTTP_RUN_INTENT_KEY = "guided_http_run_intent"
@@ -52,6 +55,10 @@ GUIDED_HTTP_RUN_JOB_KIND = "execute_case"
 GUIDED_HTTP_RUN_OPERATION = "launch_guided_run"
 GUIDED_HTTP_RUN_IDEMPOTENCY_ROUTE = "INTERNAL launch_guided_http_run"
 GUIDED_HTTP_RUN_ACTOR_ID = "guided-http-run-launcher"
+_GUIDED_HTTP_DRY_RUN_STAGE_VERSION = "target-dry-run-day3-v1"
+_GUIDED_HTTP_RETRY_TERMINAL_JOB_STATES = frozenset(
+    {JobState.SUCCEEDED.value, JobState.DEAD.value}
+)
 
 
 class GuidedHttpRunError(ValueError):
@@ -244,6 +251,83 @@ class GuidedHttpRunProgress(_FrozenGuidedModel):
             )
         if not valid:
             raise ValueError("guided HTTP Run progress fields do not match status")
+        return self
+
+
+class GuidedHttpRetrySafeTargetFields(_FrozenGuidedModel):
+    """Credential-free fields that a retry form may safely prefill.
+
+    This is an allowlist rather than a redacted Target config.  In particular,
+    headers, secret references, the secret header name, idempotency assertions,
+    and every safety/authorization confirmation are intentionally absent from
+    the schema, so callers cannot accidentally serialize them into HTML.
+    """
+
+    target_name: str | None = Field(default=None, max_length=200)
+    version_name: str | None = Field(default=None, max_length=120)
+    endpoint_url: str | None = Field(default=None, max_length=2_000)
+    preset: Literal[
+        "generic_answer",
+        "openai_chat",
+        "agentproof_canonical",
+    ]
+    description: str | None = Field(default=None, max_length=2_000)
+    model_name: str | None = Field(default=None, max_length=200)
+    prompt_version: str | None = Field(default=None, max_length=200)
+    build_sha: str | None = Field(
+        default=None,
+        min_length=7,
+        max_length=64,
+        pattern=r"^[0-9a-f]{7,64}$",
+    )
+    data_version: str | None = Field(default=None, max_length=200)
+    release_notes: str | None = Field(default=None, max_length=4_000)
+    request_mapping: dict[str, str] | None = Field(default=None, max_length=20)
+    response_mapping: dict[str, str] | None = Field(default=None, max_length=20)
+
+
+class GuidedHttpRetryContext(_FrozenGuidedModel):
+    """Verified FAILED orchestration context suitable for a new version.
+
+    The source intent is safe orchestration metadata and remains checksum-bound
+    to the failed Job.  ``LEGACY_UNBOUND`` is deliberately explicit: v1 intents
+    without a report-backed baseline froze the user-visible evaluation knobs,
+    but did not freeze a complete Judge/runtime harness identity.
+    """
+
+    source_target_id: uuid.UUID
+    source_target_version_id: uuid.UUID
+    source_job_id: uuid.UUID
+    dry_run_case_id: uuid.UUID
+    failure_stage: Literal["DRY_RUN", "LAUNCH"]
+    error_code: str = Field(
+        min_length=1,
+        max_length=100,
+        pattern=r"^[A-Z0-9_]+$",
+    )
+    intent: GuidedHttpRunIntent
+    intent_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    harness_binding: Literal["BASELINE_REPORT_BOUND", "LEGACY_UNBOUND"]
+    safe_target_fields: GuidedHttpRetrySafeTargetFields
+
+    @model_validator(mode="after")
+    def validate_source_binding(self) -> Self:
+        if self.intent.target_version_id != self.source_target_version_id:
+            raise ValueError("retry intent does not belong to its source TargetVersion")
+        if self.dry_run_case_id not in self.intent.selected_case_ids:
+            raise ValueError("retry Dry Run Case is outside the frozen intent scope")
+        if not compare_digest(
+            self.intent_sha256,
+            guided_http_run_intent_sha256(self.intent),
+        ):
+            raise ValueError("retry intent checksum does not match its source Job")
+        expected_binding = (
+            "BASELINE_REPORT_BOUND"
+            if self.intent.baseline_run_id is not None
+            else "LEGACY_UNBOUND"
+        )
+        if self.harness_binding != expected_binding:
+            raise ValueError("retry harness binding does not match baseline scope")
         return self
 
 
@@ -966,6 +1050,573 @@ def validate_guided_http_run_intent(
     )
 
 
+def _retry_error(code: str, message: str) -> GuidedHttpRunError:
+    return _error(code, message)
+
+
+def _safe_retry_text(
+    value: object,
+    *,
+    max_length: int,
+    forbidden_values: tuple[str, ...] = (),
+) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > max_length:
+        return None
+    if any(secret in value for secret in forbidden_values):
+        return None
+    return value if redact_text(value) == value else None
+
+
+def _safe_retry_endpoint(
+    value: object,
+    *,
+    forbidden_values: tuple[str, ...] = (),
+) -> str | None:
+    candidate = _safe_retry_text(
+        value,
+        max_length=2_000,
+        forbidden_values=forbidden_values,
+    )
+    if candidate is None:
+        return None
+    if (
+        candidate != candidate.strip()
+        or "\\" in candidate
+        or any(character.isspace() or ord(character) < 32 for character in candidate)
+    ):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        _ = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.hostname is None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or "%" in parsed.hostname
+    ):
+        return None
+    try:
+        parsed.hostname.encode("idna")
+    except UnicodeError:
+        return None
+    return candidate
+
+
+def _safe_retry_mapping(
+    value: Mapping[str, object] | None,
+    *,
+    forbidden_values: tuple[str, ...] = (),
+) -> dict[str, str] | None:
+    if value is None:
+        return None
+    safe: dict[str, str] = {}
+    for key, child in value.items():
+        rendered = child.value if hasattr(child, "value") else child
+        if (
+            not isinstance(key, str)
+            or not isinstance(rendered, str)
+            or redact_text(key) != key
+            or redact_text(rendered) != rendered
+            or any(secret in key or secret in rendered for secret in forbidden_values)
+        ):
+            return None
+        safe[key] = rendered
+    return safe
+
+
+def _safe_retry_target_fields(
+    target: Target,
+    target_version: TargetVersion,
+) -> GuidedHttpRetrySafeTargetFields:
+    config = dict(target_version.config)
+    if (
+        config.get("adapter_type") != "GENERIC_HTTP"
+        or config.get("method", "POST") != "POST"
+    ):
+        raise _retry_error(
+            "GUIDED_RETRY_TARGET_CONFIG_INVALID",
+            "guided HTTP retry source is not a supported POST target",
+        )
+    try:
+        parsed = GenericHttpConfig.model_validate(
+            {
+                "url": config.get("url"),
+                "method": "POST",
+                "preset": config.get("preset", "agentproof_canonical"),
+                # Header values are deliberately excluded even while validating
+                # the declarative retry seed.
+                "headers": {},
+                "request_mapping": config.get("request_mapping"),
+                "response_mapping": config.get("response_mapping"),
+            }
+        )
+    except ValueError as exc:
+        raise _retry_error(
+            "GUIDED_RETRY_TARGET_CONFIG_INVALID",
+            "guided HTTP retry source has an invalid declarative target config",
+        ) from exc
+    parsed_payload = parsed.model_dump(mode="json")
+    raw_headers = config.get("headers")
+    header_values = (
+        tuple(
+            value
+            for value in raw_headers.values()
+            if isinstance(value, str) and value
+        )
+        if isinstance(raw_headers, Mapping)
+        else ()
+    )
+    forbidden_values = tuple(
+        value
+        for value in (
+            *header_values,
+            getattr(target_version, "secret_ref", None),
+            config.get("secret_header"),
+        )
+        if isinstance(value, str) and value
+    )
+    return GuidedHttpRetrySafeTargetFields(
+        target_name=_safe_retry_text(
+            getattr(target, "name", None),
+            max_length=200,
+            forbidden_values=forbidden_values,
+        ),
+        version_name=_safe_retry_text(
+            getattr(target_version, "name", None),
+            max_length=120,
+            forbidden_values=forbidden_values,
+        ),
+        endpoint_url=_safe_retry_endpoint(
+            parsed.url,
+            forbidden_values=forbidden_values,
+        ),
+        preset=parsed.preset.value,
+        description=_safe_retry_text(
+            config.get("description"),
+            max_length=2_000,
+            forbidden_values=forbidden_values,
+        ),
+        model_name=_safe_retry_text(
+            config.get("model_name"),
+            max_length=200,
+            forbidden_values=forbidden_values,
+        ),
+        prompt_version=_safe_retry_text(
+            config.get("prompt_version"),
+            max_length=200,
+            forbidden_values=forbidden_values,
+        ),
+        build_sha=_safe_retry_text(
+            getattr(target_version, "build_sha", None),
+            max_length=64,
+            forbidden_values=forbidden_values,
+        ),
+        data_version=_safe_retry_text(
+            config.get("data_version"),
+            max_length=200,
+            forbidden_values=forbidden_values,
+        ),
+        release_notes=_safe_retry_text(
+            config.get("release_notes"),
+            max_length=4_000,
+            forbidden_values=forbidden_values,
+        ),
+        request_mapping=_safe_retry_mapping(
+            parsed_payload.get("request_mapping"),
+            forbidden_values=forbidden_values,
+        ),
+        response_mapping=_safe_retry_mapping(
+            parsed_payload.get("response_mapping"),
+            forbidden_values=forbidden_values,
+        ),
+    )
+
+
+def _validate_retry_receipt_intent(
+    *,
+    receipt: GuidedHttpRunReceipt,
+    target_version: TargetVersion,
+    intent: GuidedHttpRunIntent,
+) -> str:
+    intent_sha256 = guided_http_run_intent_sha256(intent)
+    if (
+        receipt.operation_id != intent.operation_id
+        or receipt.project_id != intent.project_id
+        or receipt.golden_set_version_id != intent.golden_set_version_id
+        or receipt.target_version_id != intent.target_version_id
+        or receipt.baseline_run_id != intent.baseline_run_id
+        or receipt.target_version_id != target_version.id
+        or not compare_digest(receipt.intent_sha256, intent_sha256)
+    ):
+        raise _retry_error(
+            "GUIDED_RETRY_INTENT_MISMATCH",
+            "guided HTTP retry intent does not match the frozen receipt",
+        )
+    return intent_sha256
+
+
+def _parse_retry_job_intent(job: Job) -> GuidedHttpRunIntent:
+    payload = dict(job.payload_json)
+    raw_intent = payload.get(GUIDED_HTTP_RUN_INTENT_KEY)
+    try:
+        intent = GuidedHttpRunIntent.model_validate(raw_intent)
+    except (TypeError, ValueError) as exc:
+        raise _retry_error(
+            "GUIDED_RETRY_JOB_INTENT_INVALID",
+            "guided HTTP retry Job intent is missing or invalid",
+        ) from exc
+    if raw_intent != intent.model_dump(mode="json"):
+        raise _retry_error(
+            "GUIDED_RETRY_JOB_INTENT_INVALID",
+            "guided HTTP retry Job intent is not canonical",
+        )
+    return intent
+
+
+def _load_dry_run_retry_binding(
+    session: Session,
+    *,
+    project: Project,
+    target_version: TargetVersion,
+    receipt: GuidedHttpRunReceipt,
+    expected_validation_status: Literal["FAILED", "SUCCEEDED"],
+    allowed_job_states: frozenset[str],
+    lock: bool,
+) -> tuple[Job, GuidedHttpRunIntent, str, uuid.UUID]:
+    validation = dict(target_version.last_validation)
+    validation_no = validation.get("validation_no")
+    raw_case_id = validation.get("test_case_id")
+    if (
+        validation.get("status") != expected_validation_status
+        or not isinstance(validation_no, int)
+        or isinstance(validation_no, bool)
+        or validation_no < 1
+    ):
+        raise _retry_error(
+            "GUIDED_RETRY_DRY_RUN_BINDING_INVALID",
+            "guided HTTP retry source has an invalid Dry Run binding",
+        )
+    case_ids = tuple(
+        session.scalars(
+            select(TestCase.id)
+            .where(TestCase.golden_set_version_id == receipt.golden_set_version_id)
+            .order_by(TestCase.stable_key)
+        )
+    )
+    matched_jobs: list[tuple[Job, uuid.UUID, str]] = []
+    for candidate_case_id in case_ids:
+        dedupe_key = hashlib.sha256(
+            (
+                f"{target_version.id}:{candidate_case_id}:execute_case:dry_run:"
+                f"{_GUIDED_HTTP_DRY_RUN_STAGE_VERSION}:{validation_no}"
+            ).encode("utf-8")
+        ).hexdigest()
+        job_query = select(Job).where(Job.dedupe_key == dedupe_key)
+        if lock:
+            job_query = job_query.with_for_update().execution_options(
+                populate_existing=True
+            )
+        candidate_job = session.scalar(job_query)
+        if candidate_job is not None:
+            matched_jobs.append((candidate_job, candidate_case_id, dedupe_key))
+    if len(matched_jobs) != 1:
+        raise _retry_error(
+            "GUIDED_RETRY_SOURCE_JOB_MISSING",
+            "guided HTTP retry requires exactly one frozen Dry Run Job",
+        )
+    job, test_case_id, dedupe_key = matched_jobs[0]
+    if raw_case_id is not None:
+        try:
+            validation_case_id = uuid.UUID(raw_case_id)
+        except (TypeError, ValueError) as exc:
+            raise _retry_error(
+                "GUIDED_RETRY_DRY_RUN_BINDING_INVALID",
+                "guided HTTP failed Dry Run Case binding is invalid",
+            ) from exc
+        if validation_case_id != test_case_id:
+            raise _retry_error(
+                "GUIDED_RETRY_DRY_RUN_BINDING_INVALID",
+                "guided HTTP validation and Dry Run Job Case bindings differ",
+            )
+    payload = dict(job.payload_json)
+    if (
+        job.kind != GUIDED_HTTP_RUN_JOB_KIND
+        or job.workspace_id != project.workspace_id
+        or job.run_id is not None
+        or job.state not in allowed_job_states
+        or job.dedupe_key != dedupe_key
+        or payload.get("operation") != "validate_target"
+        or payload.get("target_version_id") != str(target_version.id)
+        or payload.get("test_case_id") != str(test_case_id)
+        or payload.get("stage_version") != _GUIDED_HTTP_DRY_RUN_STAGE_VERSION
+        or payload.get("validation_no") != validation_no
+    ):
+        raise _retry_error(
+            "GUIDED_RETRY_SOURCE_JOB_MISMATCH",
+            "guided HTTP failed Dry Run Job does not match its frozen validation",
+        )
+    intent = _parse_retry_job_intent(job)
+    intent_sha256 = _validate_retry_receipt_intent(
+        receipt=receipt,
+        target_version=target_version,
+        intent=intent,
+    )
+    case = session.get(TestCase, test_case_id)
+    if (
+        case is None
+        or case.golden_set_version_id != intent.golden_set_version_id
+        or test_case_id not in intent.selected_case_ids
+    ):
+        raise _retry_error(
+            "GUIDED_RETRY_DRY_RUN_SCOPE_MISMATCH",
+            "guided HTTP failed Dry Run Case is outside the frozen intent scope",
+        )
+    return job, intent, intent_sha256, test_case_id
+
+
+def _load_failed_launch_retry_intent(
+    session: Session,
+    *,
+    project: Project,
+    target_version: TargetVersion,
+    receipt: GuidedHttpRunReceipt,
+    lock: bool,
+) -> tuple[Job, GuidedHttpRunIntent, str, str]:
+    validation = dict(target_version.last_validation)
+    if (
+        target_version.state != TargetVersionState.READY.value
+        or validation.get("status") != "SUCCEEDED"
+        or receipt.status is not GuidedHttpRunStatus.QUEUED
+        or receipt.launch_job_id is None
+    ):
+        raise _retry_error(
+            "GUIDED_RETRY_SOURCE_NOT_FAILED",
+            "guided HTTP retry source is not a verified failed launch",
+        )
+    progress = load_guided_http_run_progress(session, target_version)
+    if (
+        progress.status is not GuidedHttpRunStatus.FAILED
+        or progress.launch_job_id != receipt.launch_job_id
+        or progress.launch_job_state
+        not in {JobState.SUCCEEDED, JobState.DEAD}
+        or progress.error_code is None
+    ):
+        raise _retry_error(
+            "GUIDED_RETRY_SOURCE_NOT_FAILED",
+            "guided HTTP launch has not reached a verified failed result",
+        )
+    job = (
+        session.scalar(
+            select(Job)
+            .where(Job.id == receipt.launch_job_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if lock
+        else session.get(Job, receipt.launch_job_id)
+    )
+    if job is None:
+        raise _retry_error(
+            "GUIDED_RETRY_SOURCE_JOB_MISSING",
+            "guided HTTP failed launch Job is missing",
+        )
+    payload = dict(job.payload_json)
+    intent = _parse_retry_job_intent(job)
+    intent_sha256 = _validate_retry_receipt_intent(
+        receipt=receipt,
+        target_version=target_version,
+        intent=intent,
+    )
+    expected_dedupe_key = hashlib.sha256(
+        (
+            f"{GUIDED_HTTP_RUN_OPERATION}:{intent.operation_id}:"
+            f"{intent_sha256}:v1"
+        ).encode("utf-8")
+    ).hexdigest()
+    result = load_guided_http_run_result(job)
+    expected_baseline_id = (
+        str(intent.baseline_run_id) if intent.baseline_run_id is not None else None
+    )
+    if (
+        job.kind != GUIDED_HTTP_RUN_JOB_KIND
+        or job.workspace_id != project.workspace_id
+        or job.run_id is not None
+        or job.state not in _GUIDED_HTTP_RETRY_TERMINAL_JOB_STATES
+        or job.dedupe_key != expected_dedupe_key
+        or payload.get("operation") != GUIDED_HTTP_RUN_OPERATION
+        or payload.get("operation_id") != str(intent.operation_id)
+        or payload.get("target_version_id") != str(target_version.id)
+        or payload.get("baseline_run_id") != expected_baseline_id
+        or not isinstance(payload.get("intent_sha256"), str)
+        or not compare_digest(payload["intent_sha256"], intent_sha256)
+        or result.status is not GuidedHttpRunStatus.FAILED
+        or result.error_code != progress.error_code
+    ):
+        raise _retry_error(
+            "GUIDED_RETRY_SOURCE_JOB_MISMATCH",
+            "guided HTTP failed launch Job does not match its frozen result",
+        )
+    return job, intent, intent_sha256, progress.error_code
+
+
+def load_guided_http_retry_context(
+    session: Session,
+    source_target_version_id: uuid.UUID,
+    *,
+    lock: bool = False,
+) -> GuidedHttpRetryContext:
+    """Recover a safe, checksum-bound retry seed from a terminal failure.
+
+    This function does not authorize a retry write.  A future route must still
+    require fresh user confirmations, create a new TargetVersion, run the
+    unified SSRF validator, and construct the new intent from ``context.intent``
+    rather than trusting browser-submitted evaluation fields.  POST callers use
+    ``lock=True`` inside their write transaction to lock the source Target,
+    TargetVersion, related Jobs and Golden Set against a recovery-time race.
+    """
+
+    target_version = (
+        session.scalar(
+            select(TargetVersion)
+            .where(TargetVersion.id == source_target_version_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if lock
+        else session.get(TargetVersion, source_target_version_id)
+    )
+    target = (
+        (
+            session.scalar(
+                select(Target)
+                .where(Target.id == target_version.target_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if lock
+            else session.get(Target, target_version.target_id)
+        )
+        if target_version is not None
+        else None
+    )
+    project = session.get(Project, target.project_id) if target is not None else None
+    if target_version is None or target is None or project is None:
+        raise _retry_error(
+            "GUIDED_RETRY_SOURCE_MISSING",
+            "guided HTTP retry source dependencies are missing",
+        )
+    if target.adapter_type != "GENERIC_HTTP":
+        raise _retry_error(
+            "GUIDED_RETRY_TARGET_CONFIG_INVALID",
+            "guided HTTP retry source is not a Generic HTTP target",
+        )
+    receipt = _load_receipt(target_version)
+    if receipt.status is GuidedHttpRunStatus.FAILED:
+        if (
+            target_version.state != TargetVersionState.VALIDATION_FAILED.value
+            or dict(target_version.last_validation).get("status") != "FAILED"
+            or receipt.error_code is None
+        ):
+            raise _retry_error(
+                "GUIDED_RETRY_SOURCE_NOT_FAILED",
+                "guided HTTP retry source is not a verified failed Dry Run",
+            )
+        job, intent, intent_sha256, dry_run_case_id = (
+            _load_dry_run_retry_binding(
+                session,
+                project=project,
+                target_version=target_version,
+                receipt=receipt,
+                expected_validation_status="FAILED",
+                allowed_job_states=_GUIDED_HTTP_RETRY_TERMINAL_JOB_STATES,
+                lock=lock,
+            )
+        )
+        error_code = receipt.error_code
+        failure_stage: Literal["DRY_RUN", "LAUNCH"] = "DRY_RUN"
+        require_dry_run_success = False
+    elif receipt.status is GuidedHttpRunStatus.QUEUED:
+        if (
+            target_version.state != TargetVersionState.READY.value
+            or dict(target_version.last_validation).get("status") != "SUCCEEDED"
+        ):
+            raise _retry_error(
+                "GUIDED_RETRY_SOURCE_NOT_FAILED",
+                "guided HTTP retry source is not a verified failed launch",
+            )
+        _, dry_run_intent, dry_run_intent_sha256, dry_run_case_id = (
+            _load_dry_run_retry_binding(
+                session,
+                project=project,
+                target_version=target_version,
+                receipt=receipt,
+                expected_validation_status="SUCCEEDED",
+                allowed_job_states=frozenset({JobState.SUCCEEDED.value}),
+                lock=lock,
+            )
+        )
+        job, intent, intent_sha256, error_code = (
+            _load_failed_launch_retry_intent(
+                session,
+                project=project,
+                target_version=target_version,
+                receipt=receipt,
+                lock=lock,
+            )
+        )
+        if intent != dry_run_intent or not compare_digest(
+            intent_sha256,
+            dry_run_intent_sha256,
+        ):
+            raise _retry_error(
+                "GUIDED_RETRY_LAUNCH_DRY_RUN_MISMATCH",
+                "guided HTTP failed launch differs from its verified Dry Run intent",
+            )
+        failure_stage = "LAUNCH"
+        require_dry_run_success = True
+    else:
+        raise _retry_error(
+            "GUIDED_RETRY_SOURCE_NOT_FAILED",
+            "guided HTTP orchestration has not reached a retryable failed state",
+        )
+
+    dependencies = validate_guided_http_run_intent(
+        session,
+        intent=intent,
+        target_version=target_version,
+        allowed_target_states=frozenset({target_version.state}),
+        require_dry_run_success=require_dry_run_success,
+        lock_golden=lock,
+    )
+    if dependencies.project.id != project.id or dependencies.target.id != target.id:
+        raise _retry_error(
+            "GUIDED_RETRY_OWNERSHIP_MISMATCH",
+            "guided HTTP retry source ownership changed during recovery",
+        )
+    return GuidedHttpRetryContext(
+        source_target_id=target.id,
+        source_target_version_id=target_version.id,
+        source_job_id=job.id,
+        dry_run_case_id=dry_run_case_id,
+        failure_stage=failure_stage,
+        error_code=error_code,
+        intent=intent,
+        intent_sha256=intent_sha256,
+        harness_binding=(
+            "BASELINE_REPORT_BOUND"
+            if intent.baseline_run_id is not None
+            else "LEGACY_UNBOUND"
+        ),
+        safe_target_fields=_safe_retry_target_fields(target, target_version),
+    )
+
+
 def enqueue_guided_http_run_launch(
     session: Session,
     *,
@@ -1187,6 +1838,8 @@ __all__ = [
     "GuidedHttpRunLaunchResult",
     "GuidedHttpRunProgress",
     "GuidedHttpRunReceipt",
+    "GuidedHttpRetryContext",
+    "GuidedHttpRetrySafeTargetFields",
     "GuidedRunLimits",
     "completed_guided_http_run_result",
     "enqueue_guided_http_run_launch",
@@ -1195,6 +1848,7 @@ __all__ = [
     "guided_http_run_intent_sha256",
     "launch_guided_http_run",
     "load_guided_http_run_progress",
+    "load_guided_http_retry_context",
     "load_guided_http_baseline",
     "load_guided_http_run_result",
     "queued_guided_http_run_receipt",

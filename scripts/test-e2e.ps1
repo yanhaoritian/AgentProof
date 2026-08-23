@@ -20,6 +20,7 @@ function Get-FreeLoopbackPort {
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $pythonPath = Join-Path $repoRoot ".venv\Scripts\python.exe"
 $composeFile = Join-Path $repoRoot "docker-compose.yml"
+$e2eComposeFile = Join-Path $repoRoot "tests\e2e\docker-compose.e2e.yml"
 $runSuffix = [Guid]::NewGuid().ToString("N").Substring(0, 8)
 $e2eProjectName = "agentproof-e2e-$PID-$runSuffix".ToLowerInvariant()
 $gatewayPort = Get-FreeLoopbackPort
@@ -27,7 +28,8 @@ $baseUrl = "http://127.0.0.1:$gatewayPort"
 $composeArguments = @(
     "compose",
     "--project-name", $e2eProjectName,
-    "--file", $composeFile
+    "--file", $composeFile,
+    "--file", $e2eComposeFile
 )
 
 if (-not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
@@ -38,7 +40,7 @@ if ($null -eq (Get-Command docker -ErrorAction SilentlyContinue)) {
 }
 
 $environmentOverrides = [ordered]@{
-    "DATABASE_URL" = "postgresql+psycopg://agentproof:agentproof@postgres:5432/agentproof"
+    "DATABASE_URL" = "postgresql+psycopg://agentproof:agentproof@postgres:5432/agentproof_test_e2e"
     "ARTIFACT_ROOT" = "/data/artifacts"
     "APP_ENV" = "development"
     "AGENTPROOF_APP_IMAGE" = "agentproof-app:$e2eProjectName"
@@ -58,6 +60,8 @@ $environmentOverrides = [ordered]@{
     "AGENTPROOF_DEMO_HTTP_TARGET_URL" = "http://demo-http-target:8081/invoke"
     "AGENTPROOF_E2E" = "1"
     "AGENTPROOF_E2E_BASE_URL" = $baseUrl
+    "AGENTPROOF_E2E_GOLDEN_ID" = ""
+    "AGENTPROOF_E2E_PROJECT_NAME" = "E2E TEST-ONLY · NON-HUMAN · NON-PUBLIC"
 }
 $savedEnvironment = @{}
 foreach ($name in $environmentOverrides.Keys) {
@@ -203,6 +207,38 @@ with sync_playwright() as playwright:
     ) {
         throw "The isolated stack is not labelled as an unversioned local E2E build."
     }
+
+    $fixtureArguments = $composeArguments + @(
+        "exec", "--no-TTY", "api",
+        "python", "tests/e2e/seed_guided_fixture.py",
+        "--acknowledge", "TEST-ONLY-NON-HUMAN-NON-PUBLIC"
+    )
+    $fixtureOutput = (& docker @fixtureArguments | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($fixtureOutput)) {
+        throw "The isolated E2E Golden fixture could not be created."
+    }
+    try {
+        $fixture = $fixtureOutput | ConvertFrom-Json
+    } catch {
+        throw "The isolated E2E Golden fixture did not return valid JSON."
+    }
+    if (
+        [string]$fixture.schema_version -cne "agentproof.e2e-guided-fixture.v1" -or
+        [string]$fixture.project_name -cne [string]$environmentOverrides["AGENTPROOF_E2E_PROJECT_NAME"] -or
+        [int]$fixture.case_count -ne 30 -or
+        [bool]$fixture.test_only -ne $true -or
+        [bool]$fixture.human_attested -ne $false -or
+        [bool]$fixture.publication_eligible -ne $false -or
+        [string]$fixture.golden_set_version_id -notmatch '^[0-9a-f-]{36}$' -or
+        [string]$fixture.golden_checksum -notmatch '^[0-9a-f]{64}$'
+    ) {
+        throw "The isolated E2E Golden fixture provenance contract is invalid."
+    }
+    [Environment]::SetEnvironmentVariable(
+        "AGENTPROOF_E2E_GOLDEN_ID",
+        [string]$fixture.golden_set_version_id,
+        "Process"
+    )
 
     $pytestArguments = @(
         "-m", "pytest",

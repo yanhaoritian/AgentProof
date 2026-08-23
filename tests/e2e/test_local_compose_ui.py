@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 
 import pytest
@@ -159,3 +160,103 @@ def test_sample_report_surface_is_accessible_and_hardened(
     headings = main.get_by_role("heading", level=1)
     expect(headings).to_have_count(1)
     expect(headings).to_be_visible()
+
+
+def test_guided_http_smoke_reaches_checksum_valid_report(
+    page: Page,
+    e2e_base_url: str,
+    e2e_golden_set_version_id: str,
+    e2e_project_name: str,
+) -> None:
+    """Run the bundled HTTP Target through the real isolated worker chain."""
+
+    response = page.goto(
+        f"{e2e_base_url}/ui/test-my-agent",
+        wait_until="domcontentloaded",
+    )
+    _require_ok(response, surface="guided HTTP setup")
+    expect(
+        page.get_by_role(
+            "heading",
+            name="一页接入自己的文本 Agent",
+            level=1,
+            exact=True,
+        )
+    ).to_be_visible()
+
+    golden_select = page.get_by_label("已批准 Golden Set", exact=True)
+    expect(golden_select).to_have_count(1)
+    golden_select.select_option(e2e_golden_set_version_id)
+    selected = golden_select.locator("option:checked")
+    expect(selected).to_contain_text(e2e_project_name)
+    expect(selected).to_contain_text("30 cases")
+
+    suffix = uuid.uuid4().hex[:12]
+    page.get_by_label("Agent 名称", exact=True).fill(f"e2e-http-agent-{suffix}")
+    page.get_by_label("版本名称", exact=True).fill("e2e-v1")
+    page.get_by_label("Endpoint URL", exact=True).fill(
+        "http://demo-http-target:8081/invoke"
+    )
+    page.get_by_label("接口格式", exact=True).select_option("agentproof_canonical")
+    page.get_by_label("Model / 版本标识（可选）", exact=True).fill(
+        "agentproof-synthetic-http-target-v1"
+    )
+    page.get_by_label("说明", exact=True).fill(
+        "TEST-ONLY / NON-HUMAN / NON-PUBLIC browser E2E"
+    )
+
+    page.get_by_text("高级 Mapping、版本与 Secret Ref", exact=True).click()
+    page.get_by_label("非敏感 Headers JSON", exact=True).fill(
+        '{"X-AgentProof-Data-Classification":"fully_synthetic"}'
+    )
+    page.get_by_text("调整预算、Judge 与 Critical Gate", exact=True).click()
+    page.get_by_label("Judge", exact=True).select_option("disabled")
+
+    page.get_by_label(
+        "我确认 Endpoint 只读或使用 Mock，不会产生不可逆外部副作用。",
+        exact=True,
+    ).check()
+    page.get_by_label(
+        "我确认这是已授权测试环境，不包含真实用户数据或生产 Trace。",
+        exact=True,
+    ).check()
+    authorization = page.locator('input[name="auto_run_authorized"]')
+    expect(authorization).to_have_count(1)
+    authorization.check()
+
+    page.get_by_role("button", name="校验配置并开始测试", exact=True).click()
+    page.wait_for_url(
+        re.compile(r"/ui/guided-http/[0-9a-f-]{36}$"),
+        wait_until="domcontentloaded",
+        timeout=30_000,
+    )
+    progress_url = page.url
+    assert progress_url.startswith(f"{e2e_base_url}/ui/guided-http/")
+
+    # A reload represents closing/reopening the browser journey. The durable
+    # receipt in PostgreSQL must recover the exact TargetVersion and continue.
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_url(
+        re.compile(r"/ui/reports/[0-9a-f-]{36}$"),
+        wait_until="domcontentloaded",
+        timeout=120_000,
+    )
+
+    expect(
+        page.get_by_role("heading", name="验收报告", level=1, exact=True)
+    ).to_be_visible()
+    expect(page.locator("[data-smoke-scope-warning]")).to_contain_text(
+        "这是快速冒烟报告，不是完整验收"
+    )
+    actual_scope = page.get_by_role("heading", name="本次实际范围", exact=True).locator(
+        "xpath=.."
+    )
+    expect(actual_scope).to_contain_text("快速冒烟")
+    expect(actual_scope).to_contain_text("1 / Golden 共 30 条")
+    expect(page.locator(".report-json")).to_contain_text(
+        '"evaluation_scope": "SMOKE"'
+    )
+    expect(page.locator(".report-json")).to_contain_text(
+        f'"golden_set_version_id": "{e2e_golden_set_version_id}"'
+    )
+    expect(page.locator(".report-json")).to_contain_text('"total_cases": 1')

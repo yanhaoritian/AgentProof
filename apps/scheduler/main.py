@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import signal
-import uuid
 
 from agentproof.config import get_settings
 from agentproof.application.artifact_retention import (
@@ -19,7 +18,9 @@ from agentproof.infrastructure.jobs.postgres_queue import (
     recover_expired_leases,
     release_due_retries,
 )
+from agentproof.infrastructure.runtime_presence import RuntimePresenceLease, RuntimeRole
 from agentproof.logging import configure_logging
+from agentproof.security.identifiers import new_opaque_machine_identifier
 
 
 def _mark_dead_resource(session: object, job: Job, actor_id: str) -> None:
@@ -61,41 +62,49 @@ async def run() -> None:
         loop.add_signal_handler(signal_name, stop.set)
 
     logger = logging.getLogger("agentproof.scheduler")
-    scheduler_id = f"scheduler-{uuid.uuid4()}"
+    scheduler_id = new_opaque_machine_identifier("scheduler")
     next_retention_scan = 0.0
-    logger.info("scheduler started")
-    while not stop.is_set():
-        try:
-            expired, released = await asyncio.to_thread(scheduler_tick, scheduler_id)
-            if expired or released:
-                logger.info("queue recovery tick expired=%d released=%d", expired, released)
-        except Exception:
-            logger.exception("queue recovery tick failed")
-        if loop.time() >= next_retention_scan:
+    presence = RuntimePresenceLease(
+        settings=get_settings(),
+        role=RuntimeRole.SCHEDULER,
+    )
+    try:
+        presence.start()
+        logger.info("scheduler started")
+        while not stop.is_set():
             try:
-                retained = await asyncio.to_thread(
-                    artifact_retention_tick,
-                    scheduler_id,
-                )
-                if retained.eligible_count or retained.failed_count:
-                    logger.info(
-                        "artifact retention tick eligible=%d tombstoned=%d "
-                        "physical_deleted=%d already_missing=%d failed=%d",
-                        retained.eligible_count,
-                        retained.tombstoned_count,
-                        retained.physical_deleted_count,
-                        retained.already_missing_count,
-                        retained.failed_count,
-                    )
+                expired, released = await asyncio.to_thread(scheduler_tick, scheduler_id)
+                if expired or released:
+                    logger.info("queue recovery tick expired=%d released=%d", expired, released)
             except Exception:
-                logger.exception("artifact retention tick failed")
-            finally:
-                next_retention_scan = loop.time() + 60.0
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=2.0)
-        except TimeoutError:
-            pass
-    logger.info("scheduler stopped")
+                logger.exception("queue recovery tick failed")
+            if loop.time() >= next_retention_scan:
+                try:
+                    retained = await asyncio.to_thread(
+                        artifact_retention_tick,
+                        scheduler_id,
+                    )
+                    if retained.eligible_count or retained.failed_count:
+                        logger.info(
+                            "artifact retention tick eligible=%d tombstoned=%d "
+                            "physical_deleted=%d already_missing=%d failed=%d",
+                            retained.eligible_count,
+                            retained.tombstoned_count,
+                            retained.physical_deleted_count,
+                            retained.already_missing_count,
+                            retained.failed_count,
+                        )
+                except Exception:
+                    logger.exception("artifact retention tick failed")
+                finally:
+                    next_retention_scan = loop.time() + 60.0
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
+    finally:
+        presence.close()
+        logger.info("scheduler stopped")
 
 
 def main() -> None:

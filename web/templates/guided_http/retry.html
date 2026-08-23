@@ -1,0 +1,198 @@
+{% extends "layout.html" %}
+
+{% block title %}创建修正版本 · AgentProof{% endblock %}
+
+{% block content %}
+  {% set values = values|default({}, true) %}
+  {% set form_errors = form_errors|default([], true) %}
+  {% set locked = retry_context|default(none, true) %}
+  {% set http_policy = http_policy|default({}, true) %}
+
+  <nav class="breadcrumb" aria-label="面包屑">
+    <ol>
+      <li><a href="/ui/test-my-agent">测试我的 Agent</a></li>
+      <li><a href="{{ progress_url|e }}">失败任务</a></li>
+      <li aria-current="page">创建修正版本</li>
+    </ol>
+  </nav>
+
+  <header class="page-heading">
+    <div>
+      <p class="landing-eyebrow">安全恢复 · 新 TargetVersion</p>
+      <h1>只修连接配置，原测试口径不重填</h1>
+      <p>失败版本保持不可变。系统从 PostgreSQL 中校验并恢复原 Golden、Case 范围、预算、Gate 与 Judge 开关；浏览器不能改写这些字段。</p>
+    </div>
+    <a class="button button--secondary" href="{{ progress_url|e }}">返回失败详情</a>
+  </header>
+
+  {% if form_errors %}
+    <section class="error-summary" role="alert" tabindex="-1" data-focus-after-swap>
+      <h2>尚未创建修正版本</h2>
+      <ul>{% for error in form_errors %}<li>{{ error|e }}</li>{% endfor %}</ul>
+      <p>只保留通过结构校验的非敏感 Endpoint、名称和 Mapping；Header、Secret Ref、Secret Header 与确认勾选始终清空。</p>
+    </section>
+  {% endif %}
+
+  {% if not locked %}
+    <section class="card empty-state">
+      <h2>无法安全恢复原任务</h2>
+      <p>原失败收据、Job、Golden 或冻结 checksum 未通过一致性校验。系统不会根据页面参数猜测原测试口径。</p>
+      <a class="button" href="{{ fresh_start_url|e }}">重新配置一次评测</a>
+    </section>
+  {% else %}
+    <section class="card" aria-labelledby="locked-plan-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="locked-plan-title">已从原失败任务锁定</h2>
+          <p>这些值不会作为表单字段提交，也不能在本页修改。</p>
+        </div>
+        <span class="tag">{{ locked.failure_stage|e }} FAILED</span>
+      </div>
+      <dl class="form-grid">
+        <div><dt>Agent</dt><dd>{{ locked.target_name|e }}</dd></div>
+        <div><dt>失败码</dt><dd><code>{{ locked.error_code|e }}</code></dd></div>
+        <div><dt>范围</dt><dd>{{ locked.evaluation_scope|e }} · {{ locked.selected_case_count|e }} 条 Case</dd></div>
+        <div><dt>Dry Run Case</dt><dd><code>{{ locked.dry_run_case_id|e }}</code></dd></div>
+        <div><dt>Golden</dt><dd><code>{{ locked.golden_set_version_id|e }}</code></dd></div>
+        <div><dt>Golden checksum</dt><dd><code class="checksum">{{ locked.golden_set_checksum|e }}</code></dd></div>
+        <div><dt>超时 / 并发</dt><dd>{{ locked.case_timeout_ms|e }} ms / {{ locked.max_concurrency|e }}</dd></div>
+        <div><dt>预算</dt><dd>{{ locked.budget_units|e }} {{ locked.budget_metric|e }}</dd></div>
+        <div><dt>Judge</dt><dd>{% if locked.enable_judge %}启用 · {{ locked.evaluator_label|e }}{% else %}禁用，仅规则{% endif %}</dd></div>
+        <div><dt>Baseline</dt><dd>{% if locked.baseline_run_id %}<code>{{ locked.baseline_run_id|e }}</code>{% else %}无{% endif %}</dd></div>
+      </dl>
+      <details>
+        <summary>查看冻结 Gate 与恢复依据</summary>
+        <dl class="form-grid subtle-card">
+          <div><dt>Critical pass rate</dt><dd>{{ locked.gate_policy.critical_case_pass_rate|e }}</dd></div>
+          <div><dt>Overall pass rate</dt><dd>{{ locked.gate_policy.overall_pass_rate|e }}</dd></div>
+          <div><dt>Max critical regressions</dt><dd>{{ locked.gate_policy.max_critical_regressions|e }}</dd></div>
+          <div><dt>Max infra error rate</dt><dd>{{ locked.gate_policy.max_infra_error_rate|e }}</dd></div>
+          <div><dt>Source TargetVersion</dt><dd><code>{{ locked.source_target_version_id|e }}</code></dd></div>
+          <div><dt>Intent checksum</dt><dd><code class="checksum">{{ locked.intent_sha256|e }}</code></dd></div>
+        </dl>
+      </details>
+      {% if locked.harness_binding == 'BASELINE_REPORT_BOUND' %}
+        <div class="notice"><strong>比较 Harness 已绑定。</strong><span>正式 Run 仍会与 checksum-valid baseline 二次核对 Judge、Case、limits、Gate 与 harness identity。</span></div>
+      {% else %}
+        <div class="notice notice--warning"><strong>这是无 Baseline 的旧 v1 任务。</strong><span>原任务冻结了 Judge 开关，但没有冻结完整运行时 Harness identity；本页不会宣称它与失败时的外部 Judge 配置完全相同。</span></div>
+      {% endif %}
+    </section>
+
+    {% if not http_policy.allowed_hosts or not http_policy.allowed_ports %}
+      <section class="notice notice--warning" role="alert">
+        <strong>维护者尚未配置 HTTP allowlist。</strong>
+        <span>先用本地启动入口配置允许的测试 Host 与 Port；页面不会自动放开任意 URL。</span>
+      </section>
+    {% endif %}
+
+    <form class="card" method="post" action="{{ retry_url|e }}" autocomplete="off" hx-disabled-elt="button[type='submit']" data-request-message="正在校验并创建新的不可变版本…">
+      <input type="hidden" name="operation_id" value="{{ operation_id|e }}">
+
+      <section aria-labelledby="retry-endpoint-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="retry-endpoint-title">填写修正后的连接配置</h2>
+            <p>可以修正 Endpoint、响应 Mapping、版本元数据和新的 Secret Ref。旧 Header/Secret 不会复制。</p>
+          </div>
+          <span class="tag">同一 Target · 新版本</span>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="retry-version-name">新版本名称</label>
+            <input id="retry-version-name" name="version_name" type="text" maxlength="120" value="{{ values.get('version_name', 'v-next')|e }}" required>
+          </div>
+          <div class="field">
+            <label for="retry-preset">接口格式</label>
+            <select id="retry-preset" name="preset">
+              {% for value, label in [('agentproof_canonical', 'AgentProof canonical'), ('openai_chat', 'OpenAI-compatible chat'), ('generic_answer', 'Generic JSON answer')] %}
+                <option value="{{ value|e }}" {% if values.get('preset', 'agentproof_canonical') == value %}selected{% endif %}>{{ label|e }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field field--full">
+            <label for="retry-endpoint">Endpoint URL</label>
+            <input id="retry-endpoint" class="mono" name="endpoint_url" type="url" maxlength="2000" value="{{ values.get('endpoint_url', '')|e }}" required>
+            <span class="field-hint">仍会在保存前及每次调用前执行统一 SSRF、DNS 和 allowlist 校验。</span>
+          </div>
+          <div class="field">
+            <label for="retry-model">Model / 版本标识（可选）</label>
+            <input id="retry-model" name="model_name" type="text" maxlength="200" value="{{ values.get('model_name', '')|e }}">
+          </div>
+          <div class="field">
+            <label for="retry-prompt-version">Prompt version（可选）</label>
+            <input id="retry-prompt-version" name="prompt_version" type="text" maxlength="200" value="{{ values.get('prompt_version', '')|e }}">
+          </div>
+          <div class="field field--full">
+            <label for="retry-description">说明</label>
+            <textarea id="retry-description" name="description" rows="2" maxlength="2000">{{ values.get('description', '')|e }}</textarea>
+          </div>
+        </div>
+
+        <details>
+          <summary>高级 Mapping、版本与 Secret Ref</summary>
+          <div class="form-grid subtle-card">
+            <div class="field">
+              <label for="retry-build-sha">Build SHA</label>
+              <input id="retry-build-sha" class="mono" name="build_sha" type="text" minlength="7" maxlength="64" pattern="[0-9a-f]{7,64}" value="{{ values.get('build_sha', '')|e }}">
+            </div>
+            <div class="field">
+              <label for="retry-data-version">Data version</label>
+              <input id="retry-data-version" name="data_version" type="text" maxlength="200" value="{{ values.get('data_version', '')|e }}">
+            </div>
+            <div class="field field--full">
+              <label for="retry-release-notes">Release notes</label>
+              <textarea id="retry-release-notes" name="release_notes" rows="2" maxlength="4000">{{ values.get('release_notes', '')|e }}</textarea>
+            </div>
+            <div class="field">
+              <label for="retry-secret-ref">新的 Secret Ref（不是 Secret 值）</label>
+              <input id="retry-secret-ref" class="mono" name="secret_ref" type="text" maxlength="200" pattern="env:AGENTPROOF_TARGET_SECRET_[A-Z0-9_]+" placeholder="env:AGENTPROOF_TARGET_SECRET_MY_AGENT" value="">
+            </div>
+            <div class="field">
+              <label for="retry-secret-header">新的 Secret Header</label>
+              <input id="retry-secret-header" class="mono" name="secret_header" type="text" maxlength="100" placeholder="Authorization" value="">
+            </div>
+            <div class="field field--full">
+              <label for="retry-headers">重新填写非敏感 Headers JSON</label>
+              <textarea id="retry-headers" class="mono" name="headers_json" rows="3" maxlength="20000">{}</textarea>
+            </div>
+            <div class="field field--full">
+              <label for="retry-request-mapping">Request Mapping JSON（留空使用 preset）</label>
+              <textarea id="retry-request-mapping" class="mono" name="request_mapping_json" rows="4" maxlength="20000">{{ values.get('request_mapping_json', '')|e }}</textarea>
+            </div>
+            <div class="field field--full">
+              <label for="retry-response-mapping">Response Mapping JSON（留空使用 preset）</label>
+              <textarea id="retry-response-mapping" class="mono" name="response_mapping_json" rows="4" maxlength="20000">{{ values.get('response_mapping_json', '')|e }}</textarea>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <div class="subtle-card">
+        <label class="check-line">
+          <input type="checkbox" name="supports_idempotency" value="true">
+          <span>新 Endpoint 明确支持请求中的 Idempotency-Key（不确定时不要勾选）。</span>
+        </label>
+        <label class="check-line confirmation-check">
+          <input type="checkbox" name="declared_read_only" value="true" required>
+          <span>我重新确认新 Endpoint 只读或使用 Mock，不会产生不可逆外部副作用。</span>
+        </label>
+        <label class="check-line confirmation-check">
+          <input type="checkbox" name="test_environment" value="true" required>
+          <span>我重新确认这是已授权测试环境，不包含真实用户数据或生产 Trace。</span>
+        </label>
+        <label class="check-line confirmation-check">
+          <input type="checkbox" name="auto_run_authorized" value="true" required>
+          <span>我授权：仅当新版本的单例 Dry Run 成功后，按上方服务端锁定的 Golden、Case、预算、Judge 开关与 Critical Gate 自动创建正式 Run。</span>
+        </label>
+      </div>
+
+      <div class="button-row">
+        <button class="button" type="submit">
+          <span class="spinner htmx-indicator" aria-hidden="true"></span>
+          <span class="button-label">创建新版本并重试</span>
+        </button>
+        <a class="button button--secondary" href="{{ fresh_start_url|e }}">放弃原口径，重新配置</a>
+      </div>
+    </form>
+  {% endif %}
+{% endblock %}

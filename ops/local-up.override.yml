@@ -1,0 +1,13 @@
+# Local convenience overlay.  It contains no credential and intentionally makes
+# the bundled synthetic target reuse the one application image built by
+# scripts/local-up.ps1.
+services:
+  demo-http-target:
+    image: ${AGENTPROOF_APP_IMAGE:-agentproof-app:local}
+    build: !reset null
+  api:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  worker-runner:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

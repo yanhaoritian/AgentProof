@@ -250,7 +250,73 @@ def test_run_detail_keeps_streaming_after_capture_and_refreshes_for_validated_re
     assert '"run.capture_completed", "run.checkers_dispatched"' in detail_html
     assert '"run.completed", "run.cancelled", "run.failed"' in detail_html
     assert "window.location.reload()" in detail_html
-    assert "window.location.assign(validatedReportLink.href)" in detail_html
+    assert 'data-guided-run="false"' in detail_html
+    assert "window.location.replace(validatedReportLink.href)" in detail_html
+
+
+def test_completed_guided_run_auto_opens_validated_report_once_without_history_loop() -> None:
+    run_id = str(uuid.uuid4())
+    report_id = str(uuid.uuid4())
+    detail_html = _render(
+        "runs/detail.html",
+        {
+            "project_name": "Synthetic guided project",
+            "runs_url": "/ui/projects/project/runs",
+            "run": {
+                "id": run_id,
+                "state": "COMPLETED",
+                "mode": "LIVE_HTTP",
+                "created_at": "2026-08-23T00:00:00+00:00",
+                "updated_at": "2026-08-23T00:01:00+00:00",
+                "baseline_run_id": None,
+                "retry_of_run_id": None,
+            },
+            "target_name": "Synthetic HTTP Target",
+            "target_version_name": "v1",
+            "golden_set_name": "Synthetic Golden",
+            "cases": [],
+            "events": [],
+            "captured_case_count": 1,
+            "total_case_count": 1,
+            "run_progress": ui_day3._run_progress_view("COMPLETED"),
+            "run_progress_state_map_json": ui_day3._run_progress_state_map_json(),
+            "guided_scope": {
+                "code": "SMOKE",
+                "label": "快速冒烟",
+                "selected_case_count": 1,
+                "golden_case_count": 30,
+            },
+            "cancel_allowed": False,
+            "report": {
+                "id": report_id,
+                "decision": "NEEDS_REVIEW",
+                "confidence": "LOW",
+                "report_version": "0.2",
+                "detail_url": f"/ui/reports/{report_id}",
+            },
+            "comparison": None,
+            "comparison_pending": False,
+            "retry_allowed": False,
+            "retryable_cases": [],
+            "retry_unavailable_reason": "没有可安全重试的失败项。",
+            "events_url": f"/v1/runs/{run_id}/events",
+            "limits_json": "{}",
+            "gate_policy_json": "{}",
+            "snapshot_json": "{}",
+            "summary_json": "{}",
+        },
+    )
+
+    assert 'data-guided-run="true"' in detail_html
+    assert f'href="/ui/reports/{report_id}" data-validated-report-link' in detail_html
+    assert "const autoOpenEnabled = savedPreference !== \"0\";" in detail_html
+    assert 'root.dataset.guidedRun === "true"' in detail_html
+    assert "!alreadyAutoOpened" in detail_html
+    assert "window.sessionStorage.setItem(openedKey, validatedReportLink.href);" in (
+        detail_html
+    )
+    assert "window.location.replace(validatedReportLink.href);" in detail_html
+    assert "window.sessionStorage.removeItem(redirectKey);" in detail_html
 
 
 def test_run_progress_projection_covers_every_persisted_state_without_percentages() -> None:

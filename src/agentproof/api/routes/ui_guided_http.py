@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, sta
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from agentproof.adapters.judges import (
@@ -31,9 +33,11 @@ from agentproof.api.schemas.targets import (
 )
 from agentproof.application.guided_http_run import (
     GuidedHttpBaseline,
+    GuidedHttpRetryContext,
     GuidedHttpRunError,
     GuidedHttpRunIntent,
     load_guided_http_baseline,
+    load_guided_http_retry_context,
     load_guided_http_run_progress,
 )
 from agentproof.application.target_workflow import (
@@ -53,8 +57,16 @@ from agentproof.infrastructure.db.models import (
     TargetVersion,
     TestCase,
 )
+from agentproof.infrastructure.runtime_presence import (
+    RuntimePresenceError,
+    RuntimePresenceStatus,
+    RuntimeRole,
+    read_runtime_readiness,
+)
 from agentproof.security.identifiers import (
     OpaqueIdentifierError,
+    encode_opaque_machine_hex,
+    new_opaque_uuid,
     validate_opaque_identifier,
 )
 from agentproof.security.ssrf import (
@@ -85,9 +97,10 @@ _SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
 
 def _derived_key(operation_id: str, stage: str) -> str:
-    return hashlib.sha256(
+    digest = hashlib.sha256(
         f"agentproof:guided-http:{operation_id}:{stage}".encode("utf-8")
     ).hexdigest()
+    return encode_opaque_machine_hex(digest)
 
 
 def _request_id(request: Request) -> str | None:
@@ -259,7 +272,7 @@ def _page_context(
         # The durable continuation contract stores this value as a UUID.  Keep
         # the browser command stable across validation errors, but generate an
         # exact UUID so the first successful POST cannot fail at intent parsing.
-        "operation_id": operation_id or str(uuid.uuid4()),
+        "operation_id": operation_id or new_opaque_uuid(),
         "http_policy": _http_policy(),
         "default_budget_units": settings.run_budget_units,
         "max_budget_units": settings.run_budget_units,
@@ -915,6 +928,484 @@ async def create_guided_http_evaluation(
         return response
 
 
+def _retry_values_from_context(context: GuidedHttpRetryContext) -> dict[str, Any]:
+    source = context.safe_target_fields
+    values: dict[str, Any] = {
+        "version_name": source.version_name or "v-next",
+        "endpoint_url": source.endpoint_url or "",
+        "preset": source.preset,
+        "description": source.description or "",
+        "model_name": source.model_name or "",
+        "prompt_version": source.prompt_version or "",
+        "build_sha": source.build_sha or "",
+        "data_version": source.data_version or "",
+        "release_notes": source.release_notes or "",
+    }
+    if source.request_mapping is not None:
+        values["request_mapping_json"] = json.dumps(
+            source.request_mapping,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    if source.response_mapping is not None:
+        values["response_mapping_json"] = json.dumps(
+            source.response_mapping,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    return values
+
+
+def _retry_page_context(
+    *,
+    source_target_version_id: uuid.UUID,
+    retry_context: GuidedHttpRetryContext | None,
+    values: dict[str, Any] | None = None,
+    errors: list[str] | None = None,
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    settings = get_settings()
+    evaluator_label = "已禁用，仅规则"
+    rendered_errors = list(errors or [])
+    if retry_context is not None and retry_context.intent.enable_judge:
+        try:
+            descriptor = build_judge_descriptor(settings)
+            evaluator_label = f"{descriptor.provider_name} / {descriptor.model_name}"
+        except JudgeConfigurationError as exc:
+            evaluator_label = "配置不可用"
+            rendered_errors.append(redact_text(str(exc)))
+    if values is None and retry_context is not None:
+        rendered_values = _retry_values_from_context(retry_context)
+    else:
+        rendered_values = dict(values or {})
+    locked: dict[str, Any] | None = None
+    if retry_context is not None:
+        intent = retry_context.intent
+        locked = {
+            "source_target_id": str(retry_context.source_target_id),
+            "source_target_version_id": str(retry_context.source_target_version_id),
+            "source_job_id": str(retry_context.source_job_id),
+            "dry_run_case_id": str(retry_context.dry_run_case_id),
+            "failure_stage": retry_context.failure_stage,
+            "error_code": retry_context.error_code,
+            "target_name": retry_context.safe_target_fields.target_name or "当前 Agent",
+            "golden_set_version_id": str(intent.golden_set_version_id),
+            "golden_set_checksum": intent.golden_set_checksum,
+            "baseline_run_id": (
+                str(intent.baseline_run_id) if intent.baseline_run_id else None
+            ),
+            "evaluation_scope": intent.evaluation_scope,
+            "selected_case_count": len(intent.selected_case_ids),
+            "budget_metric": intent.limits.budget_metric,
+            "budget_units": intent.limits.budget_units,
+            "case_timeout_ms": intent.limits.case_timeout_ms,
+            "max_concurrency": intent.limits.max_concurrency,
+            "enable_judge": intent.enable_judge,
+            "evaluator_label": evaluator_label,
+            "gate_policy": intent.gate_policy.model_dump(mode="json"),
+            "harness_binding": retry_context.harness_binding,
+            "intent_sha256": retry_context.intent_sha256,
+        }
+        if intent.limits.budget_units > settings.run_budget_units:
+            rendered_errors.append(
+                "原任务冻结的预算高于当前部署上限；请从测试入口创建新的评测计划。"
+            )
+    return {
+        "source_target_version_id": str(source_target_version_id),
+        "retry_context": locked,
+        "values": rendered_values,
+        "form_errors": rendered_errors,
+        "operation_id": operation_id or new_opaque_uuid(),
+        "http_policy": _http_policy(),
+        "retry_url": f"/ui/guided-http/{source_target_version_id}/retry",
+        "progress_url": f"/ui/guided-http/{source_target_version_id}",
+        "fresh_start_url": "/ui/test-my-agent",
+        "nav_items": [
+            {"label": "测试我的 Agent", "url": "/ui/test-my-agent", "current": False},
+            {
+                "label": "失败任务",
+                "url": f"/ui/guided-http/{source_target_version_id}",
+                "current": False,
+            },
+            {
+                "label": "创建修正版本",
+                "url": f"/ui/guided-http/{source_target_version_id}/retry",
+                "current": True,
+            },
+        ],
+    }
+
+
+@router.get(
+    "/ui/guided-http/{source_target_version_id}/retry",
+    response_class=HTMLResponse,
+)
+def guided_http_retry_page(
+    source_target_version_id: uuid.UUID,
+    request: Request,
+    session: Session = Depends(get_db),
+) -> HTMLResponse:
+    try:
+        retry_context = load_guided_http_retry_context(
+            session,
+            source_target_version_id,
+        )
+        context = _retry_page_context(
+            source_target_version_id=source_target_version_id,
+            retry_context=retry_context,
+        )
+        status_code = status.HTTP_200_OK
+    except Exception as exc:
+        session.rollback()
+        context = _retry_page_context(
+            source_target_version_id=source_target_version_id,
+            retry_context=None,
+            errors=[_guided_error(exc)],
+        )
+        status_code = status.HTTP_409_CONFLICT
+    response = _render(
+        request,
+        "guided_http/retry.html",
+        context,
+        status_code=status_code,
+    )
+    response.headers.update(_NO_STORE_HEADERS)
+    return response
+
+
+@router.post(
+    "/ui/guided-http/{source_target_version_id}/retry",
+    response_class=Response,
+)
+async def retry_guided_http_evaluation(
+    source_target_version_id: uuid.UUID,
+    request: Request,
+    operation_id: Annotated[str, Form(min_length=8, max_length=180)],
+    version_name: Annotated[str, Form(min_length=1, max_length=120)],
+    endpoint_url: Annotated[str, Form(min_length=1, max_length=2_000)],
+    preset: Annotated[
+        str,
+        Form(pattern="^(generic_answer|openai_chat|agentproof_canonical)$"),
+    ] = "agentproof_canonical",
+    description: Annotated[str, Form(max_length=2_000)] = "",
+    model_name: Annotated[str, Form(max_length=200)] = "",
+    prompt_version: Annotated[str, Form(max_length=200)] = "",
+    build_sha: Annotated[str, Form(max_length=64)] = "",
+    data_version: Annotated[str, Form(max_length=200)] = "",
+    release_notes: Annotated[str, Form(max_length=4_000)] = "",
+    secret_ref: Annotated[str, Form(max_length=200)] = "",
+    secret_header: Annotated[str, Form(max_length=100)] = "",
+    headers_json: Annotated[str, Form(max_length=20_000)] = "{}",
+    request_mapping_json: Annotated[str, Form(max_length=20_000)] = "",
+    response_mapping_json: Annotated[str, Form(max_length=20_000)] = "",
+    supports_idempotency: Annotated[bool, Form()] = False,
+    declared_read_only: Annotated[bool, Form()] = False,
+    test_environment: Annotated[bool, Form()] = False,
+    auto_run_authorized: Annotated[bool, Form()] = False,
+    session: Session = Depends(get_db),
+) -> Response:
+    retry_context: GuidedHttpRetryContext | None = None
+    submitted = {
+        "version_name": version_name,
+        "endpoint_url": endpoint_url,
+        "preset": preset,
+        "description": description,
+        "model_name": model_name,
+        "prompt_version": prompt_version,
+        "build_sha": build_sha,
+        "data_version": data_version,
+        "release_notes": release_notes,
+        "request_mapping_json": request_mapping_json,
+        "response_mapping_json": response_mapping_json,
+    }
+    try:
+        normalized_operation_id = validate_opaque_identifier(
+            operation_id,
+            label="guided HTTP retry operation ID",
+        )
+        retry_context = load_guided_http_retry_context(
+            session,
+            source_target_version_id,
+        )
+        if not auto_run_authorized:
+            raise _HttpFormInputError(
+                "必须重新明确授权：仅在新版本 Dry Run 成功后启动原冻结范围"
+            )
+        if not declared_read_only or not test_environment:
+            raise _HttpFormInputError("重试仍只允许已授权、只读或 Mock 的测试环境")
+        settings = get_settings()
+        if retry_context.intent.limits.budget_units > settings.run_budget_units:
+            raise _HttpFormInputError(
+                "原任务冻结的预算高于当前部署上限；请创建新的评测计划"
+            )
+        judge_descriptor = (
+            build_judge_descriptor(settings)
+            if retry_context.intent.enable_judge
+            else None
+        )
+        headers = _parse_string_mapping(
+            headers_json,
+            label="非敏感 Headers",
+            empty_value={},
+        )
+        request_mapping = _parse_string_mapping(
+            request_mapping_json,
+            label="Request Mapping",
+            empty_value=None,
+        )
+        response_mapping = _parse_string_mapping(
+            response_mapping_json,
+            label="Response Mapping",
+            empty_value=None,
+        )
+        assert headers is not None
+        headers = dict(validate_request_headers(headers))
+        config = GenericHTTPTargetConfig(
+            adapter_type="GENERIC_HTTP",
+            url=endpoint_url,
+            method="POST",
+            preset=preset,
+            headers=headers,
+            request_mapping=request_mapping,
+            response_mapping=response_mapping,
+            supports_idempotency=supports_idempotency,
+            declared_read_only=True,
+            test_environment=True,
+            secret_header=secret_header.strip() or None,
+        )
+        version_command = TargetVersionCreate(
+            name=version_name,
+            description=description,
+            model_name=model_name.strip() or None,
+            prompt_version=prompt_version.strip() or None,
+            data_version=data_version.strip() or None,
+            build_sha=build_sha.strip() or None,
+            release_notes=release_notes,
+            secret_ref=secret_ref.strip() or None,
+            config=config,
+        )
+        # DNS resolution must never be held inside a database transaction.
+        session.rollback()
+        checked = await validate_target_url(
+            config.url,
+            TargetUrlPolicy(
+                allowed_hosts=settings.allowed_target_host_set,
+                allowed_ports=settings.allowed_target_port_set,
+                allow_http=settings.allow_http_targets,
+                allowed_http_hosts=settings.allowed_http_target_host_set,
+                allowed_private_hosts=settings.allowed_private_target_host_set,
+            ),
+        )
+        validated_http = {
+            "normalized_url": checked.normalized_url,
+            "host": checked.host,
+            "port": checked.port,
+            "resolved_addresses": list(checked.resolved_addresses),
+        }
+
+        with session.begin():
+            locked_context = load_guided_http_retry_context(
+                session,
+                source_target_version_id,
+                lock=True,
+            )
+            if (
+                locked_context.source_target_id != retry_context.source_target_id
+                or locked_context.intent_sha256 != retry_context.intent_sha256
+                or locked_context.dry_run_case_id != retry_context.dry_run_case_id
+            ):
+                raise GuidedHttpRunError(
+                    "GUIDED_RETRY_SOURCE_CHANGED",
+                    "guided HTTP retry source changed during authorization",
+                )
+            project = session.get(Project, locked_context.intent.project_id)
+            if project is None:
+                raise GuidedHttpRunError(
+                    "GUIDED_RETRY_PROJECT_MISSING",
+                    "guided HTTP retry project is missing",
+                )
+            version_result = create_target_version(
+                session,
+                target_id=locked_context.source_target_id,
+                command=version_command,
+                artifact_store=LocalArtifactStore(settings.artifact_root),
+                validated_http=validated_http,
+                idempotency_key=_derived_key(
+                    normalized_operation_id,
+                    "retry-target-version",
+                ),
+                actor_id=_UI_ACTOR_ID,
+                request_id=_request_id(request),
+            )
+            target_version_id = uuid.UUID(str(version_result.response["id"]))
+            target_version = session.get(TargetVersion, target_version_id)
+            if target_version is None or target_version.endpoint_fingerprint is None:
+                raise TargetWorkflowError("HTTP Target fingerprint is unavailable")
+            new_intent_payload = locked_context.intent.model_dump(mode="json")
+            new_intent_payload.update(
+                {
+                    "operation_id": normalized_operation_id,
+                    "target_version_id": str(target_version.id),
+                    "target_endpoint_fingerprint": target_version.endpoint_fingerprint,
+                }
+            )
+            new_intent = GuidedHttpRunIntent.model_validate(new_intent_payload)
+            validation_result = enqueue_target_validation(
+                session,
+                target_version_id=target_version.id,
+                command=DryRunRequest(test_case_id=locked_context.dry_run_case_id),
+                guided_run_intent=new_intent,
+                idempotency_key=_derived_key(normalized_operation_id, "retry-dry-run"),
+                actor_id=_UI_ACTOR_ID,
+                request_id=_request_id(request),
+            )
+            if not validation_result.replayed:
+                append_audit(
+                    session,
+                    workspace_id=project.workspace_id,
+                    actor_type="USER",
+                    actor_id=_UI_ACTOR_ID,
+                    action="guided_http.retry_authorized",
+                    entity_type="target_version",
+                    entity_id=target_version.id,
+                    request_id=_request_id(request),
+                    details={
+                        "operation_id": normalized_operation_id,
+                        "source_target_version_id": str(
+                            locked_context.source_target_version_id
+                        ),
+                        "source_job_id": str(locked_context.source_job_id),
+                        "source_error_code": locked_context.error_code,
+                        "source_intent_sha256": locked_context.intent_sha256,
+                        "golden_set_version_id": str(new_intent.golden_set_version_id),
+                        "golden_set_checksum": new_intent.golden_set_checksum,
+                        "baseline_run_id": (
+                            str(new_intent.baseline_run_id)
+                            if new_intent.baseline_run_id
+                            else None
+                        ),
+                        "dry_run_case_id": str(locked_context.dry_run_case_id),
+                        "evaluation_scope": new_intent.evaluation_scope,
+                        "selected_case_ids": [
+                            str(case_id) for case_id in new_intent.selected_case_ids
+                        ],
+                        "run_limits": new_intent.limits.model_dump(mode="json"),
+                        "gate_policy": new_intent.gate_policy.model_dump(mode="json"),
+                        "enable_judge": new_intent.enable_judge,
+                        "harness_binding": locked_context.harness_binding,
+                        "judge_evaluator": (
+                            judge_descriptor.snapshot_fields()
+                            if judge_descriptor is not None
+                            else None
+                        ),
+                    },
+                )
+        return RedirectResponse(
+            url=f"/ui/guided-http/{target_version_id}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    except Exception as exc:
+        session.rollback()
+        if retry_context is None:
+            try:
+                retry_context = load_guided_http_retry_context(
+                    session,
+                    source_target_version_id,
+                )
+            except Exception:
+                retry_context = None
+                session.rollback()
+        context = _retry_page_context(
+            source_target_version_id=source_target_version_id,
+            retry_context=retry_context,
+            values=_safe_values(submitted),
+            errors=[_guided_error(exc)],
+            operation_id=_safe_retry_operation_id(operation_id),
+        )
+        response = _render(
+            request,
+            "guided_http/retry.html",
+            context,
+            status_code=status.HTTP_409_CONFLICT,
+        )
+        response.headers.update(_NO_STORE_HEADERS)
+        return response
+
+
+_GUIDED_FAILURE_GUIDANCE: dict[str, dict[str, Any]] = {
+    "GUIDED_RUN_TOKEN_TELEMETRY_REQUIRED": {
+        "title": "响应缺少 Token 用量",
+        "explanation": (
+            "当前评测按 total_tokens 冻结预算，但 Dry Run 响应没有同时提供"
+            " usage.input_tokens 与 usage.output_tokens。"
+        ),
+        "next_step": "修正响应 Mapping 或 Agent 响应后，创建新的 TargetVersion 重试。",
+        "required_fields": ("usage.input_tokens", "usage.output_tokens"),
+    },
+    "GUIDED_RUN_COST_TELEMETRY_REQUIRED": {
+        "title": "响应缺少成本用量",
+        "explanation": (
+            "当前评测按 cost_units 冻结预算，但 Dry Run 响应没有提供"
+            " usage.cost_units。"
+        ),
+        "next_step": "修正响应 Mapping 或 Agent 响应后，创建新的 TargetVersion 重试。",
+        "required_fields": ("usage.cost_units",),
+    },
+    "GUIDED_RUN_DRY_RUN_NOT_TRUSTED": {
+        "title": "Dry Run 证据不完整",
+        "explanation": "连通性、响应合同、只读声明或送达状态未同时通过。",
+        "next_step": "核对 Endpoint、JSON 形状和 Mapping，再创建新版本重试。",
+        "required_fields": (),
+    },
+    "GUIDED_RUN_GOLDEN_CHECKSUM_MISMATCH": {
+        "title": "测试标准已经变化",
+        "explanation": "原任务冻结的 Golden Set checksum 与当前批准版本不再一致。",
+        "next_step": "返回项目确认当前测试标准，再发起一次新的评测。",
+        "required_fields": (),
+    },
+    "GUIDED_RUN_CREATE_PRECONDITION_FAILED": {
+        "title": "正式评测前置条件未通过",
+        "explanation": "Dry Run 已完成，但冻结版本、预算、Gate 或 Judge 配置未通过复核。",
+        "next_step": "保留当前证据，检查冻结设置后创建新版本重试。",
+        "required_fields": (),
+    },
+    "RUNNER_JOB_DEAD": {
+        "title": "后台 Runner 未完成任务",
+        "explanation": "任务已达到有界重试上限，正式 Run 没有被静默重复创建。",
+        "next_step": "确认 Runner 已恢复，再从本页创建修正版本。",
+        "required_fields": (),
+    },
+}
+
+
+def _failure_guidance(
+    *,
+    validation: dict[str, Any],
+    guided: dict[str, Any],
+) -> dict[str, Any] | None:
+    error_code = guided.get("error_code")
+    validation_error = validation.get("error")
+    if not isinstance(error_code, str) and isinstance(validation_error, dict):
+        candidate = validation_error.get("code")
+        error_code = candidate if isinstance(candidate, str) else None
+    failed = guided.get("status") == "FAILED" or validation.get("status") == "FAILED"
+    if not failed and error_code is None:
+        return None
+    normalized_code = error_code or "GUIDED_RUN_NOT_STARTED"
+    guidance = _GUIDED_FAILURE_GUIDANCE.get(
+        normalized_code,
+        {
+            "title": "后台任务未能完成",
+            "explanation": "系统已停止后续写入，并保留当前版本与安全错误码。",
+            "next_step": "创建新的 TargetVersion；失败版本不会被原位修改。",
+            "required_fields": (),
+        },
+    )
+    return {"error_code": normalized_code, **guidance}
+
+
 def _guided_progress_context(
     session: Session,
     target_version_id: uuid.UUID,
@@ -945,10 +1436,76 @@ def _guided_progress_context(
             "error_code": "GUIDED_RUN_PROGRESS_INVALID",
         }
         run_id = None
-    pending = version.state == "VALIDATING" or guided.get("status") in {
+    domain_pending = version.state == "VALIDATING" or guided.get("status") in {
         "VALIDATING",
         "QUEUED",
     }
+    runtime_pause: dict[str, str] | None = None
+    if domain_pending:
+        try:
+            runtime = read_runtime_readiness(session, get_settings())
+        except (SQLAlchemyError, RuntimePresenceError, ValueError):
+            runtime = None
+            runtime_pause = {
+                "code": "RUNTIME_READINESS_UNAVAILABLE",
+                "title": "暂时无法确认后台执行服务",
+                "explanation": (
+                    "任务、冻结口径和已有证据仍保存在 PostgreSQL；"
+                    "请不要重复提交，待本地服务恢复后重新检查。"
+                ),
+            }
+        if runtime is not None and not runtime.ready:
+            role_labels = {
+                RuntimeRole.WORKER_CONTROL: "规则、Judge 与报告服务",
+                RuntimeRole.WORKER_RUNNER: "Agent 调用服务",
+                RuntimeRole.SCHEDULER: "租约恢复服务",
+            }
+            role_codes = {
+                RuntimeRole.WORKER_CONTROL: "RUNTIME_WORKER_CONTROL_UNAVAILABLE",
+                RuntimeRole.WORKER_RUNNER: "RUNTIME_WORKER_RUNNER_UNAVAILABLE",
+                RuntimeRole.SCHEDULER: "RUNTIME_SCHEDULER_UNAVAILABLE",
+            }
+            blocked = next(
+                (
+                    item
+                    for item in runtime.roles
+                    if item.status is not RuntimePresenceStatus.READY
+                ),
+                None,
+            )
+            if blocked is None:
+                runtime_pause = {
+                    "code": "RUNTIME_PRESENCE_INVALID",
+                    "title": "后台执行服务身份不完整",
+                    "explanation": (
+                        "任务、冻结口径和已有证据仍保存在 PostgreSQL；"
+                        "请不要重复提交，待本地服务恢复后重新检查。"
+                    ),
+                }
+            else:
+                runtime_pause = {
+                    "code": role_codes[blocked.role],
+                    "title": f"{role_labels[blocked.role]}暂未就绪",
+                    "explanation": (
+                        "任务、冻结口径和已有证据仍保存在 PostgreSQL；"
+                        "请不要重复提交，待本地服务恢复后重新检查。"
+                    ),
+                }
+    pending = domain_pending and runtime_pause is None
+    failed = version.state == "VALIDATION_FAILED" or guided.get("status") == "FAILED"
+    retry_available = False
+    retry_url = "/ui/test-my-agent"
+    if failed:
+        try:
+            retry_context = load_guided_http_retry_context(session, version.id)
+            retry_available = (
+                retry_context.source_target_version_id == version.id
+                and retry_context.intent.project_id == project.id
+            )
+        except GuidedHttpRunError:
+            retry_available = False
+        if retry_available:
+            retry_url = f"/ui/guided-http/{version.id}/retry"
     return {
         "project_name": project.name,
         "target_name": target.name,
@@ -958,10 +1515,16 @@ def _guided_progress_context(
         "validation": validation,
         "guided_run": guided,
         "pending": pending,
+        "runtime_pause": runtime_pause,
         "run_id": str(run_id) if run_id else None,
         "run_url": f"/ui/runs/{run_id}" if run_id else None,
+        "failure_guidance": _failure_guidance(
+            validation=validation,
+            guided=guided,
+        ),
         "refresh_url": f"/ui/guided-http/{version.id}",
-        "retry_url": "/ui/test-my-agent",
+        "retry_available": retry_available,
+        "retry_url": retry_url,
         "nav_items": [
             {"label": "测试我的 Agent", "url": "/ui/test-my-agent", "current": False},
             {"label": "接入进度", "url": f"/ui/guided-http/{version.id}", "current": True},

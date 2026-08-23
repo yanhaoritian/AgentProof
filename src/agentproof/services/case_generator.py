@@ -41,6 +41,10 @@ class CaseGenProviderError(RuntimeError):
     """A provider could not produce a safe, valid CaseGen result."""
 
 
+class CaseGenProviderUnavailableError(CaseGenProviderError):
+    """The configured CaseGen provider cannot be used by this worker."""
+
+
 class CheckerPlanCompilationError(CaseGenerationError):
     """A declaration cannot be parsed by the frozen builtin Checker runtime."""
 

@@ -30,9 +30,13 @@ from agentproof.adapters.judges.openai_responses import (
 from agentproof.adapters.judges.template import TemplateJudgeProvider
 from agentproof.adapters.judges.factory import (
     JudgeConfigurationError,
+    JudgeDescriptorMismatchError,
     JudgeEvaluatorDescriptor,
+    JudgeProviderUnavailableError,
     JudgeRuntime,
+    UnavailableJudgeProvider,
     build_control_judge_runtime,
+    build_control_judge_runtime_or_unavailable,
     build_judge_descriptor,
     build_judge_runtime,
 )
@@ -56,9 +60,13 @@ __all__ = [
     "SemanticRubric",
     "TemplateJudgeProvider",
     "JudgeConfigurationError",
+    "JudgeDescriptorMismatchError",
     "JudgeEvaluatorDescriptor",
+    "JudgeProviderUnavailableError",
     "JudgeRuntime",
+    "UnavailableJudgeProvider",
     "build_control_judge_runtime",
+    "build_control_judge_runtime_or_unavailable",
     "build_judge_descriptor",
     "build_judge_runtime",
     "judge_output_json_schema",

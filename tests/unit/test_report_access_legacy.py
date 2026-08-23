@@ -90,7 +90,7 @@ def test_persisted_v01_report_uses_its_original_schema_and_checksum() -> None:
         limitations=list(document.limitations),
         artifact_hashes={
             **document.artifact_hashes,
-            "report_json": "b" * 64,
+            "report_json": report_checksum_v01(document),
             "report_html": "c" * 64,
         },
         csv_artifact_id=None,

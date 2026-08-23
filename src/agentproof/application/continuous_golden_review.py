@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -22,7 +21,11 @@ from agentproof.domain.checksums import canonical_sha256
 from agentproof.domain.enums import GoldenSetState, TestCaseReviewState
 from agentproof.domain.errors import InvalidStateTransition
 from agentproof.infrastructure.db.models import GoldenSetVersion, Project, TestCase
-from agentproof.security.identifiers import OpaqueIdentifierError, validate_opaque_identifier
+from agentproof.security.identifiers import (
+    OpaqueIdentifierError,
+    encode_opaque_machine_hex,
+    validate_opaque_identifier,
+)
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -255,17 +258,10 @@ def _derived_idempotency_key(
             "stable_key": stable_key,
         }
     )
-    # Internal keys must still pass the same no-PII validator as browser input.
-    # Hex/UUID text can randomly contain an 11-digit run beginning with 13-19,
-    # which the conservative redactor correctly treats as a Chinese phone
-    # number.  RFC 4648 base32 uses A-Z and 2-7 only, so a deterministic key can
-    # never be mistaken for a phone number while retaining the full entropy.
-    encoded_golden_id = base64.b32encode(golden_set_version_id.bytes).decode(
-        "ascii"
-    ).rstrip("=")
-    encoded_digest = base64.b32encode(bytes.fromhex(digest)).decode("ascii").rstrip(
-        "="
-    )
+    # The letters-only nibble encoding keeps full entropy while guaranteeing
+    # that random machine material cannot look like a phone number.
+    encoded_golden_id = encode_opaque_machine_hex(golden_set_version_id.hex)
+    encoded_digest = encode_opaque_machine_hex(digest)
     return f"continuous-golden-{action}-{encoded_golden_id}-{encoded_digest}"
 
 

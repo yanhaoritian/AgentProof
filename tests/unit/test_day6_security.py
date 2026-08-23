@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import uuid
 
 import httpx
 import pytest
@@ -12,8 +13,12 @@ from pydantic import SecretStr, ValidationError
 from agentproof.api.payload_limit import RequestBodyLimitMiddleware
 from agentproof.config import Settings
 from agentproof.logging import JsonFormatter
+from agentproof.security import identifiers
 from agentproof.security.identifiers import (
     OpaqueIdentifierError,
+    encode_opaque_machine_hex,
+    new_opaque_machine_identifier,
+    new_opaque_uuid,
     validate_opaque_identifier,
 )
 from agentproof.security.redaction import REDACTED, redact_text, redact_value
@@ -212,3 +217,35 @@ def test_persisted_identity_rejects_secrets_pii_and_display_names(value: str) ->
 
 def test_persisted_identity_accepts_and_normalizes_opaque_reference() -> None:
     assert validate_opaque_identifier("  reviewer:team-7  ") == "reviewer:team-7"
+
+
+def test_internal_machine_encoding_never_weakens_user_pii_rejection() -> None:
+    phone_shaped_hex = "d290b18678448645fbc23e51fa9c4087"
+    encoded = encode_opaque_machine_hex(phone_shaped_hex)
+    generated = new_opaque_machine_identifier("synthetic-command")
+
+    assert len(encoded) == len(phone_shaped_hex)
+    assert encoded.isalpha()
+    assert validate_opaque_identifier(
+        f"synthetic-command-{encoded}",
+        label="idempotency key",
+    ).endswith(encoded)
+    assert generated.startswith("synthetic-command-")
+    assert generated.removeprefix("synthetic-command-").isalpha()
+    with pytest.raises(OpaqueIdentifierError):
+        validate_opaque_identifier(
+            "actor-abc13812345678def",
+            label="actor ID",
+        )
+
+
+def test_machine_uuid_retries_a_phone_shaped_canonical_uuid(monkeypatch) -> None:
+    values = iter(
+        (
+            uuid.UUID("00000000-0000-4000-8000-a13812345678"),
+            uuid.UUID("00000000-0000-4000-8000-abcdefabcdef"),
+        )
+    )
+    monkeypatch.setattr(identifiers.uuid, "uuid4", lambda: next(values))
+
+    assert new_opaque_uuid() == "00000000-0000-4000-8000-abcdefabcdef"

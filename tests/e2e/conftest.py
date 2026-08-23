@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -11,6 +12,8 @@ import pytest
 
 _OPT_IN_VARIABLE = "AGENTPROOF_E2E"
 _BASE_URL_VARIABLE = "AGENTPROOF_E2E_BASE_URL"
+_GOLDEN_ID_VARIABLE = "AGENTPROOF_E2E_GOLDEN_ID"
+_PROJECT_NAME_VARIABLE = "AGENTPROOF_E2E_PROJECT_NAME"
 if os.environ.get(_OPT_IN_VARIABLE) != "1":
     raise pytest.UsageError(
         "Browser E2E is explicit opt-in and was not run. "
@@ -47,6 +50,32 @@ def e2e_base_url() -> str:
             f"{_BASE_URL_VARIABLE} must be a canonical loopback HTTP origin."
         )
     return base_url
+
+
+@pytest.fixture(scope="session")
+def e2e_golden_set_version_id() -> str:
+    raw_value = os.environ.get(_GOLDEN_ID_VARIABLE, "")
+    try:
+        value = str(uuid.UUID(raw_value))
+    except ValueError as exc:
+        raise pytest.UsageError(
+            f"{_GOLDEN_ID_VARIABLE} must identify the disposable E2E Golden Set."
+        ) from exc
+    if raw_value != value:
+        raise pytest.UsageError(
+            f"{_GOLDEN_ID_VARIABLE} must be a canonical lowercase UUID."
+        )
+    return value
+
+
+@pytest.fixture(scope="session")
+def e2e_project_name() -> str:
+    value = os.environ.get(_PROJECT_NAME_VARIABLE, "")
+    if value != "E2E TEST-ONLY · NON-HUMAN · NON-PUBLIC":
+        raise pytest.UsageError(
+            f"{_PROJECT_NAME_VARIABLE} does not identify the non-human E2E fixture."
+        )
+    return value
 
 
 @pytest.fixture(scope="session", autouse=True)

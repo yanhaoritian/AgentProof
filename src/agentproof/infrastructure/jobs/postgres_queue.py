@@ -168,6 +168,7 @@ def mark_failed(
     error_code: str,
     error_detail: str,
     retry_delay_seconds: int = 5,
+    retryable: bool = True,
     now: datetime | None = None,
 ) -> Job:
     timestamp = now or _now()
@@ -178,7 +179,7 @@ def mark_failed(
         now=timestamp,
     )
     previous = JobState(job.state)
-    terminal = job.attempt_count >= job.max_attempts
+    terminal = not retryable or job.attempt_count >= job.max_attempts
     target = JobState.DEAD if terminal else JobState.RETRY_WAIT
     job.state = transition_job(previous, target).value
     job.last_error_code = redact_text(str(error_code))[:100]

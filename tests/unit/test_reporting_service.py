@@ -2,11 +2,18 @@ import csv
 import io
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
 from agentproof.domain.enums import GateDecision, GateReasonCode
+from agentproof.application.report_access import (
+    ReportContractError,
+    _legacy_v02_checksum,
+    _redacted_report_view,
+    _report_document,
+)
 from agentproof.services.reporting import (
     JudgeCalibration,
     ReportDistribution,
@@ -234,6 +241,120 @@ def test_report_contract_renders_canonical_secret_safe_artifacts() -> None:
     assert len(report_checksum(report)) == 64
 
 
+def test_current_v02_checksum_does_not_guess_legacy_from_omitted_defaults() -> None:
+    raw = _report().model_dump(mode="json")
+    for key in ("version_snapshot", "baseline_version_snapshot"):
+        snapshot = raw[key]
+        for field_name in (
+            "budget_metric",
+            "evaluation_scope",
+            "selected_case_count",
+            "golden_case_count",
+        ):
+            snapshot.pop(field_name)
+    legacy = ReportDocument.model_validate(raw)
+
+    assert report_checksum(legacy) == (
+        "f8a9b7d7d200948c21364944e8d5cc1001ad16c6350636fa90ffb96f1e101d7c"
+    )
+    assert _legacy_v02_checksum(raw) == (
+        "0ab674c2d855e2600e620d2597763ccc548e63b78fe0dc27a2e1e38e8f6d8d15"
+    )
+    parsed = json.loads(report_json_bytes(legacy))
+    assert parsed["version_snapshot"]["budget_metric"] == "cost_units"
+    assert parsed["version_snapshot"]["evaluation_scope"] is None
+
+
+def test_report_access_reads_original_v02_row_without_rewriting_checksum() -> None:
+    raw = _report().model_dump(mode="json")
+    for key in ("version_snapshot", "baseline_version_snapshot"):
+        snapshot = raw[key]
+        for field_name in (
+            "budget_metric",
+            "evaluation_scope",
+            "selected_case_count",
+            "golden_case_count",
+        ):
+            snapshot.pop(field_name)
+    legacy_checksum = (
+        "0ab674c2d855e2600e620d2597763ccc548e63b78fe0dc27a2e1e38e8f6d8d15"
+    )
+    row = SimpleNamespace(
+        report_version="0.2",
+        decision=raw["decision"],
+        confidence=raw["confidence"],
+        gate_reasons=raw["gate_reasons"],
+        scope=raw["scope"],
+        metrics=raw["metrics"],
+        risk_summary=raw["risk_summary"],
+        paired_changes=raw["paired_changes"],
+        judge_calibration=raw["judge_calibration"],
+        version_snapshot=raw["version_snapshot"],
+        baseline_version_snapshot=raw["baseline_version_snapshot"],
+        resource_statistics=raw["resource_statistics"],
+        methodology=raw["methodology"],
+        limitations=raw["limitations"],
+        artifact_hashes={
+            **raw["artifact_hashes"],
+            "report_json": legacy_checksum,
+            "report_html": "b" * 64,
+        },
+        csv_artifact_id=None,
+        checksum=legacy_checksum,
+    )
+
+    loaded = _report_document(row)
+
+    assert loaded.report_version == "0.2"
+    assert loaded.version_snapshot.evaluation_scope is None
+    assert loaded.version_snapshot.budget_metric == "cost_units"
+
+    row.artifact_hashes = {
+        **row.artifact_hashes,
+        "report_json": "c" * 64,
+    }
+    with pytest.raises(ReportContractError, match="JSON hash"):
+        _report_document(row)
+    row.artifact_hashes = {
+        **row.artifact_hashes,
+        "report_json": legacy_checksum,
+    }
+    row.version_snapshot = {
+        **raw["version_snapshot"],
+        "target_version_name": "tampered-target",
+    }
+    with pytest.raises(ReportContractError, match="checksum"):
+        _report_document(row)
+
+
+def test_legacy_v02_fallback_is_strict_and_uses_fixed_redaction_oracle() -> None:
+    digest_with_phone_like_digits = (
+        "d290b18678448645fbc23e51fa9c408747bb090819793601fb45c1a33de46eb4"
+    )
+    raw = _report(
+        artifact_hashes={"harness": digest_with_phone_like_digits}
+    ).model_dump(mode="json")
+    for key in ("version_snapshot", "baseline_version_snapshot"):
+        snapshot = raw[key]
+        for field_name in (
+            "budget_metric",
+            "evaluation_scope",
+            "selected_case_count",
+            "golden_case_count",
+        ):
+            snapshot.pop(field_name)
+
+    assert _legacy_v02_checksum(raw) == (
+        "30490528d9452191562f12cc011ce750de07be3ced227babc8e470a76eba5b8a"
+    )
+    assert report_checksum(ReportDocument.model_validate(raw)) == (
+        "df154136003ea36726fa40621608fa3f8fe937fcc5fbf0be94f432d2521e05a2"
+    )
+
+    raw["version_snapshot"]["budget_metric"] = "cost_units"
+    assert _legacy_v02_checksum(raw) is None
+
+
 def test_report_redaction_preserves_machine_hashes_and_uuids() -> None:
     digest_with_phone_like_digits = (
         "d290b18678448645fbc23e51fa9c408747bb090819793601fb45c1a33de46eb4"
@@ -245,6 +366,7 @@ def test_report_redaction_preserves_machine_hashes_and_uuids() -> None:
             "gate_engine": "deterministic",
             "token": "sk-proj-secretvalue",
             "contact": "13812345678",
+            "opaque_note": "abc13812345678def",
         },
     )
     report = source.model_copy(
@@ -268,6 +390,48 @@ def test_report_redaction_preserves_machine_hashes_and_uuids() -> None:
     assert b"sk-proj-secretvalue" not in combined
     assert parsed["methodology"]["token"] == "[REDACTED]"
     assert parsed["methodology"]["contact"] == "[REDACTED_PHONE]"
+    # This is the committed v0.2 Artifact contract. Read APIs apply the
+    # stricter path-aware presentation redaction asserted below.
+    assert parsed["methodology"]["opaque_note"] == "abc13812345678def"
+
+
+def test_report_read_view_preserves_only_schema_typed_machine_tokens() -> None:
+    digest_with_phone_like_digits = (
+        "d290b18678448645fbc23e51fa9c408747bb090819793601fb45c1a33de46eb4"
+    )
+    uuid_with_phone_like_digits = "00000000-0000-4000-8000-13812345678a"
+    value = _report(
+        artifact_hashes={"harness": digest_with_phone_like_digits},
+        methodology={
+            "gate_engine": "deterministic",
+            "opaque_note": "abc13812345678def",
+        },
+    ).model_dump(mode="json")
+    value["scope"]["run_id"] = uuid_with_phone_like_digits
+    value["version_snapshot"]["target_build_sha"] = "abc13812345678defabc"
+    value.update(
+        {
+            "id": uuid_with_phone_like_digits,
+            "workspace_id": uuid_with_phone_like_digits,
+            "run_id": uuid_with_phone_like_digits,
+            "comparison_id": uuid_with_phone_like_digits,
+            "checksum": digest_with_phone_like_digits,
+        }
+    )
+
+    safe = _redacted_report_view(value)
+
+    assert safe["artifact_hashes"]["harness"] == digest_with_phone_like_digits
+    assert safe["scope"]["run_id"] == uuid_with_phone_like_digits
+    assert safe["id"] == uuid_with_phone_like_digits
+    assert safe["workspace_id"] == uuid_with_phone_like_digits
+    assert safe["run_id"] == uuid_with_phone_like_digits
+    assert safe["comparison_id"] == uuid_with_phone_like_digits
+    assert safe["checksum"] == digest_with_phone_like_digits
+    assert safe["version_snapshot"]["target_build_sha"] == (
+        "abc13812345678defabc"
+    )
+    assert safe["methodology"]["opaque_note"] == "abc[REDACTED_PHONE]def"
 
 
 def test_report_html_has_no_script_and_discloses_raw_denominators() -> None:
@@ -557,4 +721,6 @@ def test_legacy_v01_contract_and_checksum_remain_readable() -> None:
     payload = json.loads(report_json_bytes_v01(legacy))
     assert payload["report_version"] == "0.1"
     assert "representative_failures" not in payload["risk_summary"]
-    assert len(report_checksum_v01(legacy)) == 64
+    assert report_checksum_v01(legacy) == (
+        "09d7632b6de9a3cd709ee123a7ea1619653a3b5590f1c74b6746245a9d4c2e8e"
+    )

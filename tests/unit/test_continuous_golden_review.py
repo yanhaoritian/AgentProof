@@ -86,7 +86,7 @@ def _case(
         severity=f"CRITICAL{hostile}",
         source=f"manual{hostile}",
         source_refs=(f"fixture{hostile}",),
-        task={"goal": f"review task {stable_key}{hostile}"},
+        task={"goal": f"review task {stable_key} · 中文验收内容{hostile}"},
         expected={
             "acceptable_claims": [f"allowed {stable_key}{hostile}"],
             "forbidden_claims": [f"forbidden {stable_key}{hostile}"],
@@ -171,6 +171,8 @@ def test_get_renders_every_case_and_contract_field_with_escaping(
     assert "severity:" in response.text
     assert "source:" in response.text
     assert "review task case-beta" in response.text
+    assert "中文验收内容" in response.text
+    assert "\\u4e2d\\u6587\\u9a8c\\u6536\\u5185\\u5bb9" not in response.text
     assert "allowed case-beta" in response.text
     assert "forbidden case-beta" in response.text
     assert "checker-case-beta" in response.text
@@ -188,6 +190,8 @@ def test_get_renders_every_case_and_contract_field_with_escaping(
     assert "/continuous-review/approve" not in response.text
     assert 'id="bulk-reviewer-id"' in response.text
     assert 'id="bulk-reviewer-id"' in response.text and 'value=""' in response.text
+    assert "不需要去别处查找" in response.text
+    assert "reviewer-local-01" in response.text
 
 
 def test_get_requires_a_second_form_after_cases_are_reviewed(

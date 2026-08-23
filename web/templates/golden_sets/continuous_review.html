@@ -160,7 +160,7 @@
                  pattern="[A-Za-z0-9][A-Za-z0-9._:-]{0,199}"
                  spellcheck="false"
                  aria-describedby="reviewer-id-help">
-          <small id="reviewer-id-help">请使用自行管理的稳定 opaque ID；不得填写姓名、邮箱或凭据。</small>
+          <small id="reviewer-id-help">这是你自己起的匿名稳定代号，不需要去别处查找；例如 reviewer-local-01。不得填写姓名、邮箱或凭据。</small>
         </div>
         <label class="checkbox-row" for="acknowledge-all-cases">
           <input id="acknowledge-all-cases" name="acknowledged_all_cases" type="checkbox" value="true" required>
@@ -173,7 +173,7 @@
     <section class="card" aria-labelledby="approval-title">
       <p class="eyebrow">Human Gate · 第 2 次独立 POST</p>
       <h2 id="approval-title">批准不可变 Golden Set</h2>
-      <p>所有 Case 已为 REVIEWED。请再次核对 exact checksum，重新输入 opaque reviewer ID，并单独确认不可变批准。</p>
+      <p>所有 Case 已为 REVIEWED。请再次核对 exact checksum，输入与上一步相同的匿名 reviewer ID，并单独确认不可变批准。该 ID 是你自定义的代号，例如 reviewer-local-01。</p>
       <p><code class="checksum" data-testid="approval-checksum">{{ review.checksum|e }}</code></p>
       <form method="post" action="{{ approval_url|e }}" autocomplete="off">
         <input type="hidden" name="displayed_checksum" value="{{ review.checksum|e }}">

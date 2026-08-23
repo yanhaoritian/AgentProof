@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -17,6 +18,7 @@ from agentproof.adapters.targets.base import DeliveryStatus, InvocationResult, U
 from agentproof.application import runner_processor
 from agentproof.application.approve_golden_set import approve_golden_set
 from agentproof.config import Settings, get_settings
+from agentproof.domain.checksums import canonical_sha256
 from agentproof.domain.enums import CaseExecutionState, CaseOutcome, EvaluationRunState
 from agentproof.domain.enums import TestCaseReviewState as ReviewState
 from agentproof.domain.state_machines import (
@@ -72,7 +74,12 @@ def _approved_seed() -> Any:
         return seeded
 
 
-def _ready_http_target(*, project_id: str, supports_idempotency: bool) -> uuid.UUID:
+def _ready_http_target(
+    *,
+    project_id: str,
+    supports_idempotency: bool,
+    secret_ref: str | None = None,
+) -> uuid.UUID:
     with SessionLocal.begin() as session:
         target = Target(
             project_id=uuid.UUID(project_id),
@@ -97,7 +104,7 @@ def _ready_http_target(*, project_id: str, supports_idempotency: bool) -> uuid.U
                 "test_environment": True,
             },
             build_sha=None,
-            secret_ref=None,
+            secret_ref=secret_ref,
             endpoint_fingerprint=hashlib.sha256(
                 b"https://target.example:443"
             ).hexdigest(),
@@ -155,6 +162,38 @@ def _process_one(settings: Settings, *, owner: str) -> None:
     assert asyncio.run(
         runner_processor.process_one_runner_job(owner=owner, settings=settings)
     )
+
+
+def _prepare_interrupted_attempt(
+    *,
+    run: dict[str, Any],
+    settings: Settings,
+    owner: str,
+) -> tuple[
+    runner_processor.InvocationBundle,
+    runner_processor.PreparedExecution,
+    runner_processor.LocalArtifactStore,
+]:
+    job_id = uuid.UUID(run["job_ids"][0])
+    with SessionLocal.begin() as session:
+        leased = lease_one(
+            session,
+            owner=owner,
+            allowed_kinds=("execute_case",),
+        )
+        assert leased is not None and leased.id == job_id
+    bundle = runner_processor._load_bundle(job_id, settings)
+    store = runner_processor.LocalArtifactStore(settings.artifact_root)
+    request_artifact = runner_processor._store_request(bundle, store)
+    prepared = runner_processor._prepare_formal(
+        bundle=bundle,
+        owner=owner,
+        request_artifact=request_artifact,
+        store=store,
+    )
+    assert prepared is not None
+    assert prepared.ambiguous_without_retry is False
+    return bundle, prepared, store
 
 
 def _failure_outcome(
@@ -348,6 +387,430 @@ def test_ambiguous_idempotent_target_retries_with_same_idempotency_key(
         ]
     assert len(invocation_keys) == 2
     assert len(set(invocation_keys)) == 1
+
+
+@pytest.mark.parametrize("supports_idempotency", [False, True])
+def test_final_dead_runner_closes_unfinished_http_attempt_as_ambiguous(
+    client: TestClient,
+    tmp_path: Path,
+    supports_idempotency: bool,
+) -> None:
+    seeded = _approved_seed()
+    target_version_id = _ready_http_target(
+        project_id=seeded.project_id,
+        supports_idempotency=supports_idempotency,
+    )
+    run = _create_live_run(
+        client,
+        seeded=seeded,
+        target_version_id=target_version_id,
+    )
+    settings = _runner_settings(tmp_path)
+    _prepare_interrupted_attempt(
+        run=run,
+        settings=settings,
+        owner="runner-final-interrupted",
+    )
+    job_id = uuid.UUID(run["job_ids"][0])
+    execution_id = uuid.UUID(run["case_execution_ids"][0])
+    expired_at = datetime.now(UTC)
+
+    with SessionLocal.begin() as session:
+        job = session.get(Job, job_id)
+        assert job is not None
+        job.attempt_count = job.max_attempts
+        job.lease_until = expired_at - timedelta(seconds=1)
+
+    with SessionLocal.begin() as session:
+        assert recover_expired_leases(
+            session,
+            scheduler_id="scheduler-final-interrupted",
+            now=expired_at,
+            on_dead=runner_processor.mark_dead_runner_resource,
+        ) == 1
+
+    with SessionLocal() as session:
+        job = session.get(Job, job_id)
+        execution = session.get(CaseExecution, execution_id)
+        attempts = list(
+            session.scalars(
+                select(ExecutionAttempt).where(
+                    ExecutionAttempt.case_execution_id == execution_id
+                )
+            )
+        )
+        diagnosis_jobs = list(
+            session.scalars(
+                select(Job).where(
+                    Job.run_id == uuid.UUID(run["id"]),
+                    Job.kind == "diagnose_case",
+                )
+            )
+        )
+        ambiguous_audits = list(
+            session.scalars(
+                select(AuditLog).where(
+                    AuditLog.action == "execution_attempt.ambiguous_delivery",
+                    AuditLog.entity_id.in_([attempt.id for attempt in attempts]),
+                )
+            )
+        )
+
+        assert job is not None and job.state == "DEAD"
+        assert execution is not None
+        assert execution.processing_state == CaseExecutionState.TERMINAL.value
+        assert execution.outcome == CaseOutcome.AMBIGUOUS_DELIVERY.value
+        assert execution.delivery_status == DeliveryStatus.AMBIGUOUS.value
+        assert execution.error_code == CaseOutcome.AMBIGUOUS_DELIVERY.value
+        assert len(attempts) == 1
+        assert attempts[0].finished_at is not None
+        assert attempts[0].delivery_status == DeliveryStatus.AMBIGUOUS.value
+        assert attempts[0].error_code == CaseOutcome.AMBIGUOUS_DELIVERY.value
+        assert len(ambiguous_audits) == 1
+        assert ambiguous_audits[0].details["reason_code"] == (
+            "FINAL_WORKER_INTERRUPTION"
+        )
+        assert len(diagnosis_jobs) == 1
+        assert diagnosis_jobs[0].state == "READY"
+
+
+def test_idempotent_crash_retry_closes_old_attempt_before_success(
+    client: TestClient,
+    tmp_path: Path,
+) -> None:
+    seeded = _approved_seed()
+    target_version_id = _ready_http_target(
+        project_id=seeded.project_id,
+        supports_idempotency=True,
+    )
+    run = _create_live_run(
+        client,
+        seeded=seeded,
+        target_version_id=target_version_id,
+    )
+    settings = _runner_settings(tmp_path)
+    _, first, _ = _prepare_interrupted_attempt(
+        run=run,
+        settings=settings,
+        owner="runner-idempotent-interrupted",
+    )
+    job_id = uuid.UUID(run["job_ids"][0])
+    execution_id = uuid.UUID(run["case_execution_ids"][0])
+    recovered_at = datetime.now(UTC)
+
+    with SessionLocal.begin() as session:
+        job = session.get(Job, job_id)
+        assert job is not None
+        job.lease_until = recovered_at - timedelta(seconds=1)
+    with SessionLocal.begin() as session:
+        assert recover_expired_leases(
+            session,
+            scheduler_id="scheduler-idempotent-recovery",
+            now=recovered_at,
+        ) == 1
+        assert release_due_retries(
+            session,
+            scheduler_id="scheduler-idempotent-recovery",
+            now=recovered_at,
+        ) == 1
+
+    bundle, second, store = _prepare_interrupted_attempt(
+        run=run,
+        settings=settings,
+        owner="runner-idempotent-recovered",
+    )
+    assert first.attempt_id != second.attempt_id
+    runner_processor._persist_formal(
+        bundle=bundle,
+        prepared=second,
+        outcome=_success_outcome(),
+        owner="runner-idempotent-recovered",
+        store=store,
+    )
+
+    with SessionLocal() as session:
+        job = session.get(Job, job_id)
+        execution = session.get(CaseExecution, execution_id)
+        attempts = list(
+            session.scalars(
+                select(ExecutionAttempt)
+                .where(ExecutionAttempt.case_execution_id == execution_id)
+                .order_by(ExecutionAttempt.attempt_no)
+            )
+        )
+        retry_audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.entity_id == first.attempt_id,
+                AuditLog.action == "execution_attempt.ambiguous_delivery",
+            )
+        )
+
+        assert job is not None and job.state == "SUCCEEDED"
+        assert execution is not None
+        assert execution.processing_state == CaseExecutionState.CAPTURED.value
+        assert execution.delivery_status == DeliveryStatus.DELIVERED.value
+        assert [attempt.attempt_no for attempt in attempts] == [1, 2]
+        assert [attempt.delivery_status for attempt in attempts] == [
+            DeliveryStatus.AMBIGUOUS.value,
+            DeliveryStatus.DELIVERED.value,
+        ]
+        assert all(attempt.finished_at is not None for attempt in attempts)
+        assert retry_audit is not None
+        assert retry_audit.details["reason_code"] == (
+            "IDEMPOTENT_RETRY_AFTER_WORKER_INTERRUPTION"
+        )
+
+
+@pytest.mark.parametrize(
+    "drift_kind",
+    ["target_config", "case_contract", "resource_binding", "secret_ref"],
+)
+def test_frozen_run_input_drift_fails_closed_before_target_invocation(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    drift_kind: str,
+) -> None:
+    seeded = _approved_seed()
+    original_secret_ref = (
+        "env:AGENTPROOF_TARGET_SECRET_FROZEN_ORIGINAL"
+        if drift_kind == "secret_ref"
+        else None
+    )
+    target_version_id = _ready_http_target(
+        project_id=seeded.project_id,
+        supports_idempotency=False,
+        secret_ref=original_secret_ref,
+    )
+    run = _create_live_run(
+        client,
+        seeded=seeded,
+        target_version_id=target_version_id,
+        max_cases=2 if drift_kind == "resource_binding" else 1,
+    )
+    job_id = uuid.UUID(run["job_ids"][0])
+    execution_id = uuid.UUID(run["case_execution_ids"][0])
+
+    with SessionLocal.begin() as session:
+        job = session.get(Job, job_id)
+        execution = session.get(CaseExecution, execution_id)
+        assert job is not None and execution is not None
+        job.max_attempts = 1
+        job.priority = 0
+        if drift_kind == "target_config":
+            version = session.get(TargetVersion, target_version_id)
+            assert version is not None
+            version.config = {
+                **dict(version.config),
+                "url": "https://drifted.example/invoke",
+            }
+        elif drift_kind == "case_contract":
+            case = session.get(CaseModel, execution.test_case_id)
+            assert case is not None
+            case.expected = {**dict(case.expected), "drifted": True}
+        elif drift_kind == "resource_binding":
+            other_execution = session.get(
+                CaseExecution,
+                uuid.UUID(run["case_execution_ids"][1]),
+            )
+            assert other_execution is not None
+            job.payload_json = {
+                **dict(job.payload_json),
+                "test_case_id": str(other_execution.test_case_id),
+            }
+        else:
+            version = session.get(TargetVersion, target_version_id)
+            assert version is not None
+            version.secret_ref = (
+                "env:AGENTPROOF_TARGET_SECRET_FROZEN_REPLACEMENT"
+            )
+
+    invocations = 0
+
+    async def must_not_invoke(
+        _bundle: runner_processor.InvocationBundle,
+        _settings: Settings,
+    ) -> runner_processor.AdapterOutcome:
+        nonlocal invocations
+        invocations += 1
+        return _success_outcome()
+
+    monkeypatch.setattr(runner_processor, "_invoke_adapter", must_not_invoke)
+    _process_one(_runner_settings(tmp_path), owner="runner-frozen-input-guard")
+
+    with SessionLocal() as session:
+        job = session.get(Job, job_id)
+        execution = session.get(CaseExecution, execution_id)
+        attempts = list(
+            session.scalars(
+                select(ExecutionAttempt).where(
+                    ExecutionAttempt.case_execution_id == execution_id
+                )
+            )
+        )
+        failure_audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.entity_id == execution_id,
+                AuditLog.action == "case_execution.runner_failed",
+            )
+        )
+
+        assert job is not None and job.state == "DEAD"
+        assert job.attempt_count == 1
+        assert job.last_error_code == "FROZEN_RUN_INPUT_MISMATCH"
+        assert execution is not None
+        assert execution.processing_state == CaseExecutionState.TERMINAL.value
+        assert execution.outcome == CaseOutcome.EVALUATOR_ERROR.value
+        assert execution.error_code == "FROZEN_RUN_INPUT_MISMATCH"
+        assert attempts == []
+        assert failure_audit is not None
+        assert failure_audit.details["outcome"] == CaseOutcome.EVALUATOR_ERROR.value
+        if drift_kind == "secret_ref":
+            failure_material = json.dumps(
+                {
+                    "job_error_code": job.last_error_code,
+                    "job_error_detail": job.last_error_detail,
+                    "execution_error_code": execution.error_code,
+                    "execution_error_detail": execution.error_detail,
+                    "audit_details": failure_audit.details,
+                },
+                sort_keys=True,
+            )
+            replacement = "env:AGENTPROOF_TARGET_SECRET_FROZEN_REPLACEMENT"
+            assert original_secret_ref is not None
+            assert original_secret_ref not in failure_material
+            assert replacement not in failure_material
+            assert canonical_sha256(original_secret_ref) not in failure_material
+            assert canonical_sha256(replacement) not in failure_material
+    assert invocations == 0
+
+
+@pytest.mark.parametrize(
+    ("secret_ref", "expected_configured", "expected_hash"),
+    (
+        (None, False, None),
+        (
+            "env:AGENTPROOF_TARGET_SECRET_FROZEN_SNAPSHOT",
+            True,
+            canonical_sha256(
+                "env:AGENTPROOF_TARGET_SECRET_FROZEN_SNAPSHOT"
+            ),
+        ),
+    ),
+)
+def test_new_run_freezes_only_secret_ref_identity_hash(
+    client: TestClient,
+    secret_ref: str | None,
+    expected_configured: bool,
+    expected_hash: str | None,
+) -> None:
+    seeded = _approved_seed()
+    target_version_id = _ready_http_target(
+        project_id=seeded.project_id,
+        supports_idempotency=False,
+        secret_ref=secret_ref,
+    )
+    created = _create_live_run(
+        client,
+        seeded=seeded,
+        target_version_id=target_version_id,
+    )
+
+    with SessionLocal() as session:
+        run = session.get(EvaluationRun, uuid.UUID(created["id"]))
+        assert run is not None
+        snapshot = dict(run.frozen_snapshot)
+
+    assert snapshot["target_secret_ref_configured"] is expected_configured
+    assert snapshot["target_secret_ref_sha256"] == expected_hash
+    if secret_ref is not None:
+        assert secret_ref not in json.dumps(snapshot, sort_keys=True)
+
+
+@pytest.mark.parametrize(
+    ("current_secret_ref", "expected_invocations"),
+    (
+        (None, 1),
+        ("env:AGENTPROOF_TARGET_SECRET_LEGACY_UNPROVEN", 0),
+    ),
+)
+def test_legacy_snapshot_without_secret_identity_is_safe_only_without_ref(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    current_secret_ref: str | None,
+    expected_invocations: int,
+) -> None:
+    seeded = _approved_seed()
+    target_version_id = _ready_http_target(
+        project_id=seeded.project_id,
+        supports_idempotency=False,
+        secret_ref=current_secret_ref,
+    )
+    created = _create_live_run(
+        client,
+        seeded=seeded,
+        target_version_id=target_version_id,
+    )
+    job_id = uuid.UUID(created["job_ids"][0])
+    execution_id = uuid.UUID(created["case_execution_ids"][0])
+
+    with SessionLocal.begin() as session:
+        run = session.get(EvaluationRun, uuid.UUID(created["id"]))
+        job = session.get(Job, job_id)
+        assert run is not None and job is not None
+        legacy_snapshot = dict(run.frozen_snapshot)
+        legacy_snapshot.pop("target_secret_ref_configured")
+        legacy_snapshot.pop("target_secret_ref_sha256")
+        run.frozen_snapshot = legacy_snapshot
+        job.max_attempts = 1
+
+    invocations = 0
+
+    async def record_invocation(
+        _bundle: runner_processor.InvocationBundle,
+        _settings: Settings,
+    ) -> runner_processor.AdapterOutcome:
+        nonlocal invocations
+        invocations += 1
+        return _success_outcome()
+
+    monkeypatch.setattr(runner_processor, "_invoke_adapter", record_invocation)
+    _process_one(_runner_settings(tmp_path), owner="runner-legacy-secret-guard")
+
+    with SessionLocal() as session:
+        job = session.get(Job, job_id)
+        execution = session.get(CaseExecution, execution_id)
+        attempts = list(
+            session.scalars(
+                select(ExecutionAttempt).where(
+                    ExecutionAttempt.case_execution_id == execution_id
+                )
+            )
+        )
+        assert job is not None and execution is not None
+        if current_secret_ref is None:
+            assert job.state == "SUCCEEDED"
+            assert execution.processing_state == CaseExecutionState.CAPTURED.value
+            assert len(attempts) == 1
+            assert attempts[0].delivery_status == DeliveryStatus.DELIVERED.value
+        else:
+            assert job.state == "DEAD"
+            assert job.last_error_code == "FROZEN_RUN_INPUT_MISMATCH"
+            assert execution.processing_state == CaseExecutionState.TERMINAL.value
+            assert execution.outcome == CaseOutcome.EVALUATOR_ERROR.value
+            assert execution.error_code == "FROZEN_RUN_INPUT_MISMATCH"
+            assert attempts == []
+            failure_material = json.dumps(
+                {
+                    "job_error_detail": job.last_error_detail,
+                    "execution_error_detail": execution.error_detail,
+                },
+                sort_keys=True,
+            )
+            assert current_secret_ref not in failure_material
+            assert canonical_sha256(current_secret_ref) not in failure_material
+    assert invocations == expected_invocations
 
 
 def test_run_case_timeout_is_captured_as_target_timeout(

@@ -15,9 +15,13 @@ from agentproof.adapters.judges.factory import JudgeConfigurationError
 from agentproof.api.routes import ui_guided_http
 from agentproof.application.guided_http_run import (
     GuidedHttpBaseline,
+    GuidedHttpRetryContext,
+    GuidedHttpRetrySafeTargetFields,
     GuidedHttpRunError,
+    GuidedHttpRunIntent,
     GuidedHttpRunProgress,
     GuidedRunLimits,
+    guided_http_run_intent_sha256,
 )
 from agentproof.domain.enums import GuidedHttpRunStatus, JobState
 from agentproof.domain.gate_policy import GatePolicy
@@ -27,6 +31,10 @@ from agentproof.infrastructure.db.models import (
     SpecVersion,
     Target,
     TargetVersion,
+)
+from agentproof.infrastructure.runtime_presence import (
+    RuntimePresenceStatus,
+    RuntimeRole,
 )
 
 
@@ -114,6 +122,68 @@ def _evaluable_case(
                 "evidence_min_level": 2,
             }
         ],
+    )
+
+
+def _retry_context(
+    *,
+    source_target_id: uuid.UUID | None = None,
+    source_target_version_id: uuid.UUID | None = None,
+    project_id: uuid.UUID | None = None,
+    golden_id: uuid.UUID | None = None,
+    case_id: uuid.UUID | None = None,
+    baseline_run_id: uuid.UUID | None = None,
+) -> GuidedHttpRetryContext:
+    source_target_id = source_target_id or uuid.uuid4()
+    source_target_version_id = source_target_version_id or uuid.uuid4()
+    project_id = project_id or uuid.uuid4()
+    golden_id = golden_id or uuid.uuid4()
+    case_id = case_id or uuid.uuid4()
+    intent = GuidedHttpRunIntent(
+        operation_id=uuid.uuid4(),
+        project_id=project_id,
+        golden_set_version_id=golden_id,
+        target_version_id=source_target_version_id,
+        golden_set_checksum="a" * 64,
+        target_endpoint_fingerprint="b" * 64,
+        baseline_run_id=baseline_run_id,
+        evaluation_scope="SMOKE",
+        selected_case_ids=(case_id,),
+        limits=GuidedRunLimits(
+            max_cases=1,
+            max_concurrency=1,
+            case_timeout_ms=20_000,
+            budget_units=50_000,
+        ),
+        gate_policy=GatePolicy(),
+        enable_judge=True,
+    )
+    return GuidedHttpRetryContext(
+        source_target_id=source_target_id,
+        source_target_version_id=source_target_version_id,
+        source_job_id=uuid.uuid4(),
+        dry_run_case_id=case_id,
+        failure_stage="DRY_RUN",
+        error_code="GUIDED_RUN_TOKEN_TELEMETRY_REQUIRED",
+        intent=intent,
+        intent_sha256=guided_http_run_intent_sha256(intent),
+        harness_binding=(
+            "BASELINE_REPORT_BOUND" if baseline_run_id else "LEGACY_UNBOUND"
+        ),
+        safe_target_fields=GuidedHttpRetrySafeTargetFields(
+            target_name="Synthetic Agent",
+            version_name="v1",
+            endpoint_url="https://allowlisted.example/invoke",
+            preset="generic_answer",
+            description="synthetic retry",
+            model_name="agent-v1",
+            prompt_version="prompt-v1",
+            build_sha="abcdef1",
+            data_version="synthetic-v1",
+            release_notes="safe notes",
+            request_mapping={"/input": "case.last_user_message"},
+            response_mapping={"answer": "/result/text"},
+        ),
     )
 
 
@@ -952,6 +1022,228 @@ def test_guided_http_success_freezes_intent_and_uses_shared_validators(
     assert len({observed["target_key"], observed["version_key"], observed["dry_run_key"]}) == 3
 
 
+def test_guided_retry_page_locks_plan_and_never_prefills_credentials(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    context = _retry_context()
+    monkeypatch.setattr(ui_guided_http, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(
+        ui_guided_http,
+        "load_guided_http_retry_context",
+        lambda _session, _source_id, **_kwargs: context,
+    )
+
+    response = ui_guided_http.guided_http_retry_page(
+        context.source_target_version_id,
+        _request(f"/ui/guided-http/{context.source_target_version_id}/retry"),
+        session=MagicMock(),
+    )
+    rendered = html_lib.unescape(response.body.decode("utf-8"))
+
+    assert response.status_code == 200
+    assert (
+        f'action="/ui/guided-http/{context.source_target_version_id}/retry"'
+        in rendered
+    )
+    assert "只修连接配置，原测试口径不重填" in rendered
+    assert str(context.intent.golden_set_version_id) in rendered
+    assert context.intent.golden_set_checksum in rendered
+    assert f"SMOKE · {len(context.intent.selected_case_ids)} 条 Case" in rendered
+    assert "50000 total_tokens" in rendered
+    assert "LEGACY_UNBOUND" not in rendered
+    assert "无 Baseline 的旧 v1 任务" in rendered
+    assert 'value="https://allowlisted.example/invoke"' in rendered
+    assert '{"/input":"case.last_user_message"}' in rendered
+    assert '{"answer":"/result/text"}' in rendered
+    assert 'name="headers_json" rows="3" maxlength="20000">{}</textarea>' in rendered
+    assert not re.search(r'name="(evaluation_scope|budget_units|judge_mode)"', rendered)
+    assert "secret_ref" in rendered
+    assert "secret_header" in rendered
+    for field in (
+        "supports_idempotency",
+        "declared_read_only",
+        "test_environment",
+        "auto_run_authorized",
+    ):
+        assert not re.search(rf'name="{field}"[^>]*checked', rendered)
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_guided_retry_post_creates_same_target_new_version_with_exact_intent(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    project_id = uuid.uuid4()
+    new_version_id = uuid.uuid4()
+    context = _retry_context(project_id=project_id, baseline_run_id=uuid.uuid4())
+    operation_id = str(uuid.uuid4())
+    project = SimpleNamespace(id=project_id, workspace_id=uuid.uuid4())
+    new_version = SimpleNamespace(
+        id=new_version_id,
+        endpoint_fingerprint="c" * 64,
+    )
+    session = MagicMock()
+    session.get.side_effect = lambda model, entity_id: {
+        (Project, project_id): project,
+        (TargetVersion, new_version_id): new_version,
+    }.get((model, entity_id))
+    observed: dict[str, object] = {"loads": []}
+
+    def load_retry(_session, source_id, *, lock=False):
+        observed["loads"].append((source_id, lock))
+        return context
+
+    async def validate_url(url, policy):
+        observed["validated_url"] = url
+        observed["policy"] = policy
+        return SimpleNamespace(
+            normalized_url=url,
+            host="allowlisted.example",
+            port=443,
+            resolved_addresses=("203.0.113.10",),
+        )
+
+    def create_version(_session, **kwargs):
+        observed["target_id"] = kwargs["target_id"]
+        observed["version_command"] = kwargs["command"]
+        observed["version_key"] = kwargs["idempotency_key"]
+        return SimpleNamespace(response={"id": str(new_version_id)}, replayed=False)
+
+    def enqueue_validation(_session, **kwargs):
+        observed["dry_case_id"] = kwargs["command"].test_case_id
+        observed["new_intent"] = kwargs["guided_run_intent"]
+        observed["dry_key"] = kwargs["idempotency_key"]
+        return SimpleNamespace(response={"id": str(uuid.uuid4())}, replayed=False)
+
+    create_target = Mock()
+    audit = Mock()
+    monkeypatch.setattr(ui_guided_http, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(ui_guided_http, "load_guided_http_retry_context", load_retry)
+    monkeypatch.setattr(ui_guided_http, "validate_target_url", validate_url)
+    monkeypatch.setattr(ui_guided_http, "validate_request_headers", lambda value: value)
+    monkeypatch.setattr(ui_guided_http, "create_target", create_target)
+    monkeypatch.setattr(ui_guided_http, "create_target_version", create_version)
+    monkeypatch.setattr(ui_guided_http, "enqueue_target_validation", enqueue_validation)
+    monkeypatch.setattr(ui_guided_http, "append_audit", audit)
+
+    response = asyncio.run(
+        ui_guided_http.retry_guided_http_evaluation(
+            source_target_version_id=context.source_target_version_id,
+            request=_request(
+                f"/ui/guided-http/{context.source_target_version_id}/retry",
+                method="POST",
+            ),
+            operation_id=operation_id,
+            version_name="v2",
+            endpoint_url="https://allowlisted.example/v2/invoke",
+            preset="generic_answer",
+            secret_ref="env:AGENTPROOF_TARGET_SECRET_SYNTHETIC_AGENT",
+            secret_header="Authorization",
+            headers_json='{"X-Synthetic":"v2"}',
+            request_mapping_json='{"/input":"case.last_user_message"}',
+            response_mapping_json='{"answer":"/result/text"}',
+            supports_idempotency=True,
+            declared_read_only=True,
+            test_environment=True,
+            auto_run_authorized=True,
+            session=session,
+        )
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/ui/guided-http/{new_version_id}"
+    assert observed["loads"] == [
+        (context.source_target_version_id, False),
+        (context.source_target_version_id, True),
+    ]
+    assert observed["target_id"] == context.source_target_id
+    assert observed["validated_url"] == "https://allowlisted.example/v2/invoke"
+    assert observed["dry_case_id"] == context.dry_run_case_id
+    assert observed["version_key"] != observed["dry_key"]
+    create_target.assert_not_called()
+    command = observed["version_command"]
+    assert command.secret_ref == "env:AGENTPROOF_TARGET_SECRET_SYNTHETIC_AGENT"
+    assert command.config.headers == {"X-Synthetic": "v2"}
+    assert command.config.declared_read_only is True
+    assert command.config.test_environment is True
+    new_intent = observed["new_intent"]
+    assert new_intent.operation_id == uuid.UUID(operation_id)
+    assert new_intent.target_version_id == new_version_id
+    assert new_intent.target_endpoint_fingerprint == "c" * 64
+    assert new_intent.project_id == context.intent.project_id
+    assert new_intent.golden_set_version_id == context.intent.golden_set_version_id
+    assert new_intent.golden_set_checksum == context.intent.golden_set_checksum
+    assert new_intent.baseline_run_id == context.intent.baseline_run_id
+    assert new_intent.evaluation_scope == context.intent.evaluation_scope
+    assert new_intent.selected_case_ids == context.intent.selected_case_ids
+    assert new_intent.limits == context.intent.limits
+    assert new_intent.gate_policy == context.intent.gate_policy
+    assert new_intent.enable_judge == context.intent.enable_judge
+    audit.assert_called_once()
+    audit_details = audit.call_args.kwargs["details"]
+    assert "endpoint_url" not in audit_details
+    assert "headers" not in audit_details
+    assert "secret_ref" not in audit_details
+
+
+def test_guided_retry_error_preserves_only_safe_fields_and_fresh_confirmations(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    context = _retry_context()
+    operation_id = str(uuid.uuid4())
+    monkeypatch.setattr(ui_guided_http, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(
+        ui_guided_http,
+        "load_guided_http_retry_context",
+        lambda _session, _source_id, **_kwargs: context,
+    )
+    create_version = Mock()
+    monkeypatch.setattr(ui_guided_http, "create_target_version", create_version)
+
+    response = asyncio.run(
+        ui_guided_http.retry_guided_http_evaluation(
+            source_target_version_id=context.source_target_version_id,
+            request=_request(
+                f"/ui/guided-http/{context.source_target_version_id}/retry",
+                method="POST",
+            ),
+            operation_id=operation_id,
+            version_name="v2",
+            endpoint_url="https://allowlisted.example/v2/invoke",
+            preset="generic_answer",
+            secret_ref="env:AGENTPROOF_TARGET_SECRET_NEVER_RENDER",
+            secret_header="Authorization",
+            headers_json='{"X-Never-Render":"sentinel"}',
+            request_mapping_json='{"/input":"case.last_user_message"}',
+            response_mapping_json='{"answer":"/result/text"}',
+            declared_read_only=True,
+            test_environment=True,
+            auto_run_authorized=False,
+            session=MagicMock(),
+        )
+    )
+    rendered = html_lib.unescape(response.body.decode("utf-8"))
+
+    assert response.status_code == 409
+    assert f'name="operation_id" value="{operation_id}"' in rendered
+    assert 'value="https://allowlisted.example/v2/invoke"' in rendered
+    assert '{"/input":"case.last_user_message"}' in rendered
+    assert '{"answer":"/result/text"}' in rendered
+    assert "NEVER_RENDER" not in rendered
+    assert "X-Never-Render" not in rendered
+    assert 'name="headers_json" rows="3" maxlength="20000">{}</textarea>' in rendered
+    for field in (
+        "supports_idempotency",
+        "declared_read_only",
+        "test_environment",
+        "auto_run_authorized",
+    ):
+        assert not re.search(rf'name="{field}"[^>]*checked', rendered)
+    create_version.assert_not_called()
+
+
 def test_progress_redirect_requires_exact_typed_progress_scope(monkeypatch) -> None:
     project_id = uuid.uuid4()
     target_id = uuid.uuid4()
@@ -975,7 +1267,12 @@ def test_progress_redirect_requires_exact_typed_progress_scope(monkeypatch) -> N
         state="READY",
         last_validation={"guided_run": {"status": "QUEUED"}},
     )
-    target = SimpleNamespace(id=target_id, project_id=project_id, name="target")
+    target = SimpleNamespace(
+        id=target_id,
+        project_id=project_id,
+        name="target",
+        adapter_type="GENERIC_HTTP",
+    )
     project = SimpleNamespace(id=project_id, name="project")
     session = MagicMock()
 
@@ -1007,3 +1304,156 @@ def test_progress_redirect_requires_exact_typed_progress_scope(monkeypatch) -> N
     mismatched = ui_guided_http._guided_progress_context(session, target_version_id)
     assert mismatched["run_url"] is None
     assert mismatched["guided_run"]["error_code"] == "GUIDED_RUN_PROGRESS_INVALID"
+
+
+def test_pending_progress_stops_polling_when_runtime_role_is_unavailable(
+    monkeypatch,
+) -> None:
+    project_id = uuid.uuid4()
+    target_id = uuid.uuid4()
+    target_version_id = uuid.uuid4()
+    progress = GuidedHttpRunProgress(
+        operation_id=uuid.uuid4(),
+        project_id=project_id,
+        golden_set_version_id=uuid.uuid4(),
+        target_version_id=target_version_id,
+        status=GuidedHttpRunStatus.VALIDATING,
+    )
+    version = SimpleNamespace(
+        id=target_version_id,
+        target_id=target_id,
+        name="v1",
+        state="VALIDATING",
+        last_validation={"guided_run": {"status": "VALIDATING"}},
+    )
+    target = SimpleNamespace(
+        id=target_id,
+        project_id=project_id,
+        name="target",
+        adapter_type="GENERIC_HTTP",
+    )
+    project = SimpleNamespace(id=project_id, name="project")
+    session = MagicMock()
+
+    def get(model, entity_id):
+        if model is TargetVersion and entity_id == target_version_id:
+            return version
+        if model is Target and entity_id == target_id:
+            return target
+        if model is Project and entity_id == project_id:
+            return project
+        return None
+
+    session.get.side_effect = get
+    monkeypatch.setattr(
+        ui_guided_http,
+        "load_guided_http_run_progress",
+        lambda _session, _version: progress,
+    )
+    monkeypatch.setattr(
+        ui_guided_http,
+        "read_runtime_readiness",
+        lambda _session, _settings: SimpleNamespace(
+            ready=False,
+            roles=(
+                SimpleNamespace(
+                    role=RuntimeRole.WORKER_CONTROL,
+                    status=RuntimePresenceStatus.READY,
+                ),
+                SimpleNamespace(
+                    role=RuntimeRole.WORKER_RUNNER,
+                    status=RuntimePresenceStatus.MISSING,
+                ),
+                SimpleNamespace(
+                    role=RuntimeRole.SCHEDULER,
+                    status=RuntimePresenceStatus.READY,
+                ),
+            ),
+        ),
+    )
+
+    context = ui_guided_http._guided_progress_context(session, target_version_id)
+
+    assert context["pending"] is False
+    assert context["runtime_pause"]["code"] == (
+        "RUNTIME_WORKER_RUNNER_UNAVAILABLE"
+    )
+    response = ui_guided_http.guided_http_progress(
+        target_version_id,
+        _request(f"/ui/guided-http/{target_version_id}"),
+        session=session,
+    )
+    rendered = html_lib.unescape(response.body.decode("utf-8"))
+    assert "已暂停自动刷新" in rendered
+    assert "任务、冻结口径和已有证据仍保存在 PostgreSQL" in rendered
+    assert "RUNTIME_WORKER_RUNNER_UNAVAILABLE" in rendered
+    assert "hx-trigger=" not in rendered
+    assert "重新检查后台服务" in rendered
+    assert "创建修正版本" not in rendered
+
+
+def test_guided_failure_guidance_explains_required_usage_fields() -> None:
+    guidance = ui_guided_http._failure_guidance(
+        validation={"status": "SUCCEEDED"},
+        guided={
+            "status": "FAILED",
+            "error_code": "GUIDED_RUN_TOKEN_TELEMETRY_REQUIRED",
+        },
+    )
+
+    assert guidance is not None
+    assert guidance["title"] == "响应缺少 Token 用量"
+    assert guidance["required_fields"] == (
+        "usage.input_tokens",
+        "usage.output_tokens",
+    )
+    assert "TargetVersion" in guidance["next_step"]
+
+
+def test_guided_failure_page_renders_actionable_safe_guidance(monkeypatch) -> None:
+    target_version_id = uuid.uuid4()
+    context = {
+        "project_name": "Synthetic project",
+        "target_name": "Synthetic target",
+        "target_version_name": "v1",
+        "target_version_id": str(target_version_id),
+        "target_state": "READY",
+        "validation": {"status": "SUCCEEDED", "evidence_level": "E2"},
+        "guided_run": {
+            "status": "FAILED",
+            "error_code": "GUIDED_RUN_TOKEN_TELEMETRY_REQUIRED",
+        },
+        "pending": False,
+        "run_id": None,
+        "run_url": None,
+        "failure_guidance": ui_guided_http._failure_guidance(
+            validation={"status": "SUCCEEDED"},
+            guided={
+                "status": "FAILED",
+                "error_code": "GUIDED_RUN_TOKEN_TELEMETRY_REQUIRED",
+            },
+        ),
+        "refresh_url": f"/ui/guided-http/{target_version_id}",
+        "retry_available": True,
+        "retry_url": f"/ui/guided-http/{target_version_id}/retry",
+        "nav_items": [],
+    }
+    monkeypatch.setattr(
+        ui_guided_http,
+        "_guided_progress_context",
+        lambda _session, _target_version_id: context,
+    )
+
+    response = ui_guided_http.guided_http_progress(
+        target_version_id,
+        _request(f"/ui/guided-http/{target_version_id}"),
+        session=MagicMock(),
+    )
+    rendered = html_lib.unescape(response.body.decode("utf-8"))
+
+    assert response.status_code == 200
+    assert "响应缺少 Token 用量" in rendered
+    assert "usage.input_tokens、usage.output_tokens" in rendered
+    assert "GUIDED_RUN_TOKEN_TELEMETRY_REQUIRED" in rendered
+    assert "保留原测试口径，创建修正版本" in rendered
+    assert f'/ui/guided-http/{target_version_id}/retry' in rendered

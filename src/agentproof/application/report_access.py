@@ -41,7 +41,7 @@ from agentproof.infrastructure.idempotency import (
     find_stored_response,
     save_response,
 )
-from agentproof.security.redaction import redact_text, redact_value
+from agentproof.security.redaction import is_sensitive_name, redact_text, redact_value
 from agentproof.services.reporting import (
     ReportDocument,
     ReportDocumentLike,
@@ -60,6 +60,44 @@ _HEADER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+/-]{0,199}$")
 _IDEMPOTENCY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _OUTPUT_ARTIFACT_HASH_KEYS = frozenset(
     {"report_json", "report_html", "report_csv"}
+)
+_V02_LATER_SNAPSHOT_FIELDS = frozenset(
+    {
+        "budget_metric",
+        "evaluation_scope",
+        "selected_case_count",
+        "golden_case_count",
+    }
+)
+_UUID_VALUE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_SHA256_VALUE = re.compile(r"^[0-9a-f]{64}$")
+_GIT_SHA_VALUE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_TARGET_BUILD_SHA_VALUE = re.compile(
+    r"^(?=[0-9a-f]{16,64}$)(?=.*[a-f])[0-9a-f]+$"
+)
+_IMAGE_DIGEST_VALUE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_SNAPSHOT_UUID_FIELDS = frozenset(
+    {
+        "golden_set_version_id",
+        "spec_version_id",
+        "rubric_version_id",
+        "target_version_id",
+    }
+)
+_SNAPSHOT_SHA256_FIELDS = frozenset(
+    {
+        "frozen_snapshot_sha256",
+        "golden_set_checksum",
+        "spec_checksum",
+        "rubric_checksum",
+        "target_config_sha256",
+        "endpoint_fingerprint",
+        "judge_prompt_sha256",
+        "judge_evaluator_fingerprint",
+    }
 )
 
 
@@ -93,11 +131,10 @@ class ReportDownload:
     filename: str
 
 
-def _bounded_redacted(value: Any, *, label: str) -> Any:
-    safe = redact_value(value)
+def _bounded_json(value: Any, *, label: str) -> Any:
     try:
         encoded = json.dumps(
-            safe,
+            value,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -106,7 +143,106 @@ def _bounded_redacted(value: Any, *, label: str) -> Any:
         raise ReportContractError(f"{label} is not valid bounded JSON") from exc
     if len(encoded) > MAX_API_DOCUMENT_BYTES:
         raise ReportContractError(f"{label} exceeds the read API size limit")
+    return value
+
+
+def _bounded_redacted(value: Any, *, label: str) -> Any:
+    return _bounded_json(redact_value(value), label=label)
+
+
+def _restore_typed_value(
+    original: dict[str, Any],
+    safe: dict[str, Any],
+    key: str,
+    pattern: re.Pattern[str],
+) -> None:
+    value = original.get(key)
+    if (
+        not is_sensitive_name(key)
+        and isinstance(value, str)
+        and pattern.fullmatch(value)
+        and key in safe
+    ):
+        safe[key] = value
+
+
+def _restore_snapshot_tokens(
+    original: dict[str, Any],
+    safe: dict[str, Any],
+) -> None:
+    for key in _SNAPSHOT_UUID_FIELDS:
+        _restore_typed_value(original, safe, key, _UUID_VALUE)
+    for key in _SNAPSHOT_SHA256_FIELDS:
+        _restore_typed_value(original, safe, key, _SHA256_VALUE)
+    _restore_typed_value(
+        original,
+        safe,
+        "target_build_sha",
+        _TARGET_BUILD_SHA_VALUE,
+    )
+    _restore_typed_value(original, safe, "agentproof_code_sha", _GIT_SHA_VALUE)
+    for key in ("target_image_digest", "agentproof_image_digest"):
+        _restore_typed_value(original, safe, key, _IMAGE_DIGEST_VALUE)
+
+
+def _redacted_report_view(value: Any) -> Any:
+    """Redact presentation data while restoring only schema-typed IDs/hashes."""
+
+    safe = redact_value(value)
+    if not isinstance(value, dict) or not isinstance(safe, dict):
+        return safe
+
+    scope = value.get("scope")
+    safe_scope = safe.get("scope")
+    if isinstance(scope, dict) and isinstance(safe_scope, dict):
+        for key in ("project_id", "run_id"):
+            _restore_typed_value(scope, safe_scope, key, _UUID_VALUE)
+
+    for snapshot_key in ("version_snapshot", "baseline_version_snapshot"):
+        snapshot = value.get(snapshot_key)
+        safe_snapshot = safe.get(snapshot_key)
+        if isinstance(snapshot, dict) and isinstance(safe_snapshot, dict):
+            _restore_snapshot_tokens(snapshot, safe_snapshot)
+
+    hashes = value.get("artifact_hashes")
+    safe_hashes = safe.get("artifact_hashes")
+    if isinstance(hashes, dict) and isinstance(safe_hashes, dict):
+        for key in hashes:
+            _restore_typed_value(hashes, safe_hashes, str(key), _SHA256_VALUE)
+
+    for key in ("id", "workspace_id", "run_id", "comparison_id"):
+        _restore_typed_value(value, safe, key, _UUID_VALUE)
+    _restore_typed_value(value, safe, "checksum", _SHA256_VALUE)
     return safe
+
+
+def _bounded_report_view(value: Any, *, label: str) -> Any:
+    return _bounded_json(_redacted_report_view(value), label=label)
+
+
+def _legacy_v02_checksum(raw: dict[str, Any]) -> str | None:
+    """Reproduce the pre-guided v0.2 checksum without changing new writes."""
+
+    if raw.get("report_version") != "0.2":
+        return None
+    snapshots = [raw.get("version_snapshot")]
+    baseline = raw.get("baseline_version_snapshot")
+    if baseline is not None:
+        snapshots.append(baseline)
+    if any(
+        not isinstance(snapshot, dict)
+        or not _V02_LATER_SNAPSHOT_FIELDS.isdisjoint(snapshot)
+        for snapshot in snapshots
+    ):
+        return None
+    safe = redact_value(raw)
+    encoded = json.dumps(
+        safe,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _validate_header_value(
@@ -192,6 +328,8 @@ def _report_document(row: Report) -> ReportDocumentLike:
         raise ReportContractError("report output artifact hashes are incomplete")
     if row.csv_artifact_id is None and "report_csv" in persisted_hashes:
         raise ReportContractError("report CSV hash has no corresponding Artifact")
+    if not compare_digest(persisted_hashes["report_json"], row.checksum):
+        raise ReportContractError("report JSON hash does not match the Report checksum")
     raw = {
         "report_version": row.report_version,
         "decision": row.decision,
@@ -222,21 +360,34 @@ def _report_document(row: Report) -> ReportDocumentLike:
         or row.resource_statistics is not None
     ):
         raise ReportContractError("legacy report contains unexpected v0.2 extensions")
-    safe = _bounded_redacted(raw, label="report")
+    _bounded_json(raw, label="report")
     try:
         if row.report_version == "0.1":
-            document: ReportDocumentLike = ReportDocumentV01.model_validate(safe)
-            expected_checksum = report_checksum_v01(document)
+            raw_document: ReportDocumentLike = ReportDocumentV01.model_validate(raw)
+            expected_checksum = report_checksum_v01(raw_document)
         elif row.report_version == "0.2":
-            document = ReportDocument.model_validate(safe)
-            expected_checksum = report_checksum(document)
+            raw_document = ReportDocument.model_validate(raw)
+            expected_checksum = report_checksum(raw_document)
         else:
             raise ReportContractError("report version is not supported")
     except (TypeError, ValueError) as exc:
         raise ReportContractError("report content does not satisfy the report schema") from exc
-    if not compare_digest(expected_checksum, row.checksum):
+    checksum_matches = compare_digest(expected_checksum, row.checksum)
+    if not checksum_matches and row.report_version == "0.2":
+        legacy_checksum = _legacy_v02_checksum(raw)
+        checksum_matches = legacy_checksum is not None and compare_digest(
+            legacy_checksum,
+            row.checksum,
+        )
+    if not checksum_matches:
         raise ReportContractError("report checksum does not match its frozen content")
-    return document
+    try:
+        safe = _bounded_report_view(raw, label="report")
+        if row.report_version == "0.1":
+            return ReportDocumentV01.model_validate(safe)
+        return ReportDocument.model_validate(safe)
+    except (TypeError, ValueError) as exc:
+        raise ReportContractError("report content does not satisfy the report schema") from exc
 
 
 def _report_row(
@@ -299,7 +450,7 @@ def load_report_payload(session: Session, report_id: uuid.UUID) -> dict[str, Any
         "checksum": row.checksum,
         "created_at": row.created_at.isoformat(),
     }
-    return _bounded_redacted(payload, label="report response")
+    return _bounded_report_view(payload, label="report response")
 
 
 def load_report_document_by_run(

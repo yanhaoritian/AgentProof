@@ -5,6 +5,8 @@
 {% block content %}
   {% set validation = validation|default({}, true) %}
   {% set guided = guided_run|default({}, true) %}
+  {% set failure = failure_guidance|default({}, true) %}
+  {% set runtime = runtime_pause|default(none, true) %}
 
   <nav class="breadcrumb" aria-label="面包屑">
     <ol>
@@ -42,23 +44,36 @@
         <h2>后台状态</h2>
         <p>关闭页面不会取消任务；状态、租约和自动 Run 意图均保存在 PostgreSQL。</p>
       </div>
-      {% if pending %}<span class="tag">自动刷新</span>{% endif %}
+      {% if pending %}
+        <span class="tag">自动刷新</span>
+      {% elif runtime %}
+        <span class="tag">已暂停自动刷新</span>
+      {% endif %}
     </div>
 
-    {% if target_state == 'VALIDATING' %}
+    {% if runtime %}
+      <div class="error-summary" role="alert">
+        <h3>{{ runtime.get('title', '后台执行服务暂未就绪')|e }}</h3>
+        <p>{{ runtime.get('explanation', '任务仍保存在 PostgreSQL，请不要重复提交。')|e }}</p>
+        <p><code>{{ runtime.get('code', 'RUNTIME_PRESENCE_INVALID')|e }}</code></p>
+      </div>
+    {% elif target_state == 'VALIDATING' %}
       <div class="notice" role="status"><strong>正在执行 Dry Run。</strong><span>Runner 会再次校验 DNS/SSRF、注入 Secret Ref，并只保存脱敏证据。</span></div>
     {% elif target_state == 'VALIDATION_FAILED' %}
       <div class="error-summary" role="alert">
-        <h3>Dry Run 未通过，正式 Run 未创建</h3>
-        <p>请根据下方安全错误与缺失证据创建新的 TargetVersion；失败版本不会被原位修改。</p>
+        <h3>{{ failure.get('title', 'Dry Run 未通过，正式 Run 未创建')|e }}</h3>
+        <p>{{ failure.get('explanation', 'Dry Run 证据未满足正式评测前置条件。')|e }}</p>
+        <p>{{ failure.get('next_step', '创建新的 TargetVersion；失败版本不会被原位修改。')|e }}</p>
+        <p><code>{{ failure.get('error_code', 'GUIDED_RUN_DRY_RUN_FAILED')|e }}</code></p>
       </div>
     {% elif target_state == 'READY' and guided.get('status') in ['QUEUED', 'LAUNCHING'] %}
       <div class="notice" role="status"><strong>Dry Run 已通过。</strong><span>正在通过独立 PostgreSQL 租约任务复核 checksum、成本遥测、预算和 Gate，并幂等创建正式 Run。</span></div>
     {% elif guided.get('status') == 'FAILED' %}
       <div class="error-summary" role="alert">
-        <h3>正式 Run 未创建</h3>
-        <p><code>{{ guided.get('error_code', 'GUIDED_RUN_NOT_STARTED')|e }}</code></p>
-        <p>成功的 Dry Run 仍保留；系统不会因为后续启动失败而重复调用 Agent。</p>
+        <h3>{{ failure.get('title', '正式 Run 未创建')|e }}</h3>
+        <p>{{ failure.get('explanation', '正式评测启动前置条件未通过。')|e }}</p>
+        <p>{{ failure.get('next_step', '保留当前证据并创建修正版本。')|e }}</p>
+        <p><code>{{ failure.get('error_code', guided.get('error_code', 'GUIDED_RUN_NOT_STARTED'))|e }}</code></p>
       </div>
     {% else %}
       <div class="notice"><strong>正在等待后台收敛状态。</strong><span>如页面长时间不变化，可刷新；重复刷新不会创建第二个 Run。</span></div>
@@ -77,14 +92,26 @@
     {% if validation.get('missing_evidence') %}
       <div class="notice notice--warning"><strong>缺失证据：</strong><span>{{ validation.get('missing_evidence')|join('、')|e }}</span></div>
     {% endif %}
+    {% if failure.get('required_fields') %}
+      <div class="notice notice--warning">
+        <strong>需要补齐：</strong>
+        <span>{{ failure.get('required_fields')|join('、')|e }}</span>
+      </div>
+    {% endif %}
     {% if validation.get('error') %}
       <details><summary>Dry Run 安全错误</summary><pre class="subtle-card mono">{{ validation.get('error')|e }}</pre></details>
     {% endif %}
 
     <div class="button-row">
-      <a class="button button--secondary" href="{{ refresh_url|e }}">立即刷新</a>
+      <a class="button button--secondary" href="{{ refresh_url|e }}">
+        {% if runtime %}重新检查后台服务{% else %}立即刷新{% endif %}
+      </a>
       {% if target_state == 'VALIDATION_FAILED' or guided.get('status') == 'FAILED' %}
-        <a class="button" href="{{ retry_url|e }}">创建修正后的新版本</a>
+        {% if retry_available %}
+          <a class="button" href="{{ retry_url|e }}">保留原测试口径，创建修正版本</a>
+        {% else %}
+          <a class="button" href="{{ retry_url|e }}">重新配置一次评测</a>
+        {% endif %}
       {% endif %}
     </div>
   </section>

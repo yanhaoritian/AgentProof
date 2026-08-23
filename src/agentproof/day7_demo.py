@@ -70,6 +70,7 @@ from agentproof.infrastructure.db.models import (
 from agentproof.infrastructure.db.session import SessionLocal
 from agentproof.security.identifiers import (
     OpaqueIdentifierError,
+    encode_opaque_machine_hex,
     validate_opaque_identifier,
 )
 from agentproof.seed_demo import DemoSeedResult, load_fixture, seed_demo
@@ -504,7 +505,11 @@ def _create_demo_run(
             "generation_id": generation_id,
         }
     )
-    key = f"day7-demo-{key_kind}-{golden.checksum[:16]}-{runtime_generation_sha256[:32]}"
+    key = (
+        f"day7-demo-{key_kind}-"
+        f"{encode_opaque_machine_hex(golden.checksum[:16])}-"
+        f"{encode_opaque_machine_hex(runtime_generation_sha256[:32])}"
+    )
     result = create_run(
         session,
         project_id=uuid.UUID(seeded.project_id),
@@ -1195,7 +1200,10 @@ def export_demo_evidence(
             report_id=candidate_report.id,
             command=ReportShareCreate(ttl_hours=settings.share_link_ttl_hours),
             settings=settings,
-            idempotency_key=f"day7-sample-share-{candidate_report.checksum[:24]}",
+            idempotency_key=(
+                "day7-sample-share-"
+                f"{encode_opaque_machine_hex(candidate_report.checksum[:24])}"
+            ),
             actor_id=DEMO_SYSTEM_ACTOR,
             request_id=DEMO_REQUEST_ID,
         )
@@ -1433,7 +1441,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--repetitions", type=int, default=4)
     parser.add_argument(
         "--generation-id",
-        default=uuid.uuid4().hex,
+        default=encode_opaque_machine_hex(uuid.uuid4().hex),
         help=(
             "Opaque identifier for one evidence issuance. Reuse it only to resume the "
             "same invocation; a new value creates fresh immutable Runs and Artifacts."

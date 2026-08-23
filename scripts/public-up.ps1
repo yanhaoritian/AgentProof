@@ -133,6 +133,77 @@ function Assert-MinimumComposeVersion {
     }
 }
 
+function Write-SafeRuntimeRoleDiagnostics([string[]]$composeArgs) {
+    $probe = @'
+import urllib.error
+import urllib.request
+try:
+    response = urllib.request.urlopen(
+        "http://127.0.0.1:8000/health/ready",
+        timeout=3,
+    )
+except urllib.error.HTTPError as error:
+    response = error
+print(response.read().decode("utf-8"))
+'@
+    $payloadText = (
+        docker compose @composeArgs exec -T api python -c $probe 2>$null |
+            Out-String
+    ).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($payloadText)) {
+        Write-Warning "AgentProof readiness diagnostics are not reachable."
+        return
+    }
+    try {
+        $payload = $payloadText | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        Write-Warning "AgentProof readiness diagnostics were not valid JSON."
+        return
+    }
+
+    $allowedStates = @(
+        "READY", "MISSING", "STALE", "INCOMPATIBLE", "MALFORMED", "MIXED"
+    )
+    $databaseState = [string]$payload.database.status
+    if ($databaseState -notin @("READY", "UNAVAILABLE")) {
+        $databaseState = "UNKNOWN"
+    }
+    $runtimeState = [string]$payload.runtime.status
+    if ($runtimeState -notin $allowedStates) {
+        $runtimeState = "UNKNOWN"
+    }
+    Write-Warning "AgentProof readiness: database=$databaseState; runtime=$runtimeState."
+
+    foreach ($role in @("worker-control", "worker-runner", "scheduler")) {
+        $roleProperty = @(
+            $payload.runtime.roles.PSObject.Properties |
+                Where-Object { $_.Name -ceq $role }
+        ) | Select-Object -First 1
+        if ($null -eq $roleProperty) {
+            Write-Warning "Required role ${role}: MISSING."
+            continue
+        }
+        $roleState = [string]$roleProperty.Value.status
+        if ($roleState -notin $allowedStates) {
+            $roleState = "UNKNOWN"
+        }
+        if ($role -ceq "worker-control") {
+            $casegenState = if (
+                $roleProperty.Value.capabilities.casegen_provider -eq $true
+            ) { "available" } else { "unavailable" }
+            $judgeState = if (
+                $roleProperty.Value.capabilities.judge_provider -eq $true
+            ) { "available" } else { "unavailable" }
+            Write-Warning (
+                "Required role worker-control: $roleState; " +
+                "CaseGen=$casegenState; Judge=$judgeState."
+            )
+        } else {
+            Write-Warning "Required role ${role}: $roleState."
+        }
+    }
+}
+
 function Assert-AvailableSampleReport([object]$Response) {
     $state = (@($Response.Headers["X-AgentProof-Sample-Report"])[0] | Out-String).Trim()
     $csp = (@($Response.Headers["Content-Security-Policy"]) -join ",")
@@ -482,8 +553,11 @@ try {
     $env:AGENTPROOF_IMAGE_DIGEST = $actualImageId
     docker compose @composeArgs config --quiet
     Assert-LastExitCode "validating image-bound public Compose configuration"
-    docker compose @composeArgs up --no-build -d --wait
-    Assert-LastExitCode "starting the image-bound public deployment"
+    docker compose @composeArgs up --no-build -d --wait --wait-timeout 180
+    if ($LASTEXITCODE -ne 0) {
+        Write-SafeRuntimeRoleDiagnostics $composeArgs
+        throw "The image-bound public deployment did not become ready within 180 seconds."
+    }
 
     foreach ($service in $appServices) {
         $containerId = (docker compose @composeArgs ps --all -q $service | Out-String).Trim()
@@ -553,12 +627,17 @@ try {
     $authorizationBytes = [Text.Encoding]::UTF8.GetBytes("${configuredUser}:$plainPassword")
     try {
         $authorization = "Basic " + [Convert]::ToBase64String($authorizationBytes)
-        $readyResponse = Invoke-WebRequest `
-            -UseBasicParsing `
-            -TimeoutSec 30 `
-            -MaximumRedirection 0 `
-            -Headers @{ Authorization = $authorization } `
-            -Uri ($validatedOrigin + "/health/ready")
+        try {
+            $readyResponse = Invoke-WebRequest `
+                -UseBasicParsing `
+                -TimeoutSec 30 `
+                -MaximumRedirection 0 `
+                -Headers @{ Authorization = $authorization } `
+                -Uri ($validatedOrigin + "/health/ready")
+        } catch {
+            Write-SafeRuntimeRoleDiagnostics $composeArgs
+            throw "The authenticated AgentProof readiness verification failed."
+        }
         Assert-AgentProofReady $readyResponse $codeSha $actualImageId
 
         if ($GenerateSampleReport) {

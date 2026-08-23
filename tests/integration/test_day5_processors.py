@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from agentproof.adapters.judges import build_judge_runtime
 from agentproof.application.approve_golden_set import approve_golden_set
+from agentproof.application.artifacts import register_artifact
 from agentproof.application.day4_processors import process_one_evaluation_job
 from agentproof.application.day5_processors import (
     Day5ContractError,
@@ -31,6 +32,7 @@ from agentproof.domain.enums import (
 )
 from agentproof.domain.gate_policy import GatePolicy
 from agentproof.domain.state_machines import transition_case_review, transition_run
+from agentproof.infrastructure.artifacts import LocalArtifactStore
 from agentproof.infrastructure.db.models import (
     AuditLog,
     Comparison,
@@ -61,6 +63,7 @@ from agentproof.services.reporting import (
     ReportRiskSummaryV01,
     ReportScope,
     report_checksum_v01,
+    report_json_bytes_v01,
 )
 
 
@@ -532,6 +535,21 @@ def test_completed_baseline_without_checksum_valid_v02_report_is_rejected_before
             run_id=legacy_run.id,
         )
         legacy_payload = legacy_document.model_dump(mode="json")
+        legacy_store = LocalArtifactStore(tmp_path)
+        legacy_stored = legacy_store.put_bytes(
+            kind="report-json",
+            content=report_json_bytes_v01(legacy_document),
+            mime_type="application/json",
+        )
+        legacy_json_artifact = register_artifact(
+            session,
+            workspace_id=project.workspace_id,
+            stored=legacy_stored,
+            artifact_store=legacy_store,
+            actor_id="day5-report-worker",
+            actor_type="SYSTEM",
+            request_id="day5-legacy-baseline-report-seed",
+        )
         session.add(
             Report(
                 workspace_id=project.workspace_id,
@@ -552,10 +570,10 @@ def test_completed_baseline_without_checksum_valid_v02_report_is_rejected_before
                 limitations=legacy_payload["limitations"],
                 artifact_hashes={
                     **legacy_payload["artifact_hashes"],
-                    "report_json": source_report.artifact_hashes["report_json"],
+                    "report_json": legacy_json_artifact.sha256,
                     "report_html": source_report.artifact_hashes["report_html"],
                 },
-                json_artifact_id=source_report.json_artifact_id,
+                json_artifact_id=legacy_json_artifact.id,
                 html_artifact_id=source_report.html_artifact_id,
                 csv_artifact_id=None,
                 checksum=report_checksum_v01(legacy_document),

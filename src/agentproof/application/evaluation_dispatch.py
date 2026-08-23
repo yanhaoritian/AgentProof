@@ -210,6 +210,17 @@ def dispatch_checkers_if_capture_complete(
                 "reason": "all_case_executions_terminal",
             },
         )
+        # Day 5 owns diagnosis, but this fan-out is part of the same transaction
+        # as the state transition.  A Run must never be committed in DIAGNOSING
+        # without durable work after every runner Case ended before capture.
+        from agentproof.application.day5_processors import dispatch_diagnosis_jobs
+
+        dispatch_diagnosis_jobs(
+            session,
+            run=run,
+            workspace_id=workspace_id,
+            actor_id=actor_id,
+        )
     return CheckerDispatchResult(transitioned=True, job_ids=tuple(job_ids))
 
 

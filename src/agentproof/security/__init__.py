@@ -2,6 +2,9 @@
 
 from agentproof.security.identifiers import (
     OpaqueIdentifierError,
+    encode_opaque_machine_hex,
+    new_opaque_machine_identifier,
+    new_opaque_uuid,
     validate_opaque_identifier,
 )
 from agentproof.security.redaction import (
@@ -32,6 +35,9 @@ __all__ = [
     "SSRFValidationError",
     "TargetUrlPolicy",
     "ValidatedTargetUrl",
+    "encode_opaque_machine_hex",
+    "new_opaque_machine_identifier",
+    "new_opaque_uuid",
     "redact_headers",
     "redact_text",
     "redact_value",

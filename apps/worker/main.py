@@ -2,17 +2,47 @@ import argparse
 import asyncio
 import logging
 import signal
-import uuid
 
 from agentproof.adapters.llm.openai_responses import OpenAIResponsesCaseGenProvider
-from agentproof.adapters.judges import JudgeRuntime, build_control_judge_runtime
+from agentproof.adapters.judges import (
+    JudgeRuntime,
+    UnavailableJudgeProvider,
+    build_control_judge_runtime_or_unavailable,
+)
 from agentproof.application.day2_processors import process_one_control_job
 from agentproof.application.day4_processors import process_one_evaluation_job
 from agentproof.application.day5_processors import process_one_day5_job
 from agentproof.application.runner_processor import process_one_runner_job
-from agentproof.config import get_settings
+from agentproof.config import Settings, get_settings
+from agentproof.infrastructure.runtime_presence import (
+    RuntimePresenceLease,
+    RuntimeRole,
+    control_capability_mask,
+)
 from agentproof.logging import configure_logging
-from agentproof.services.case_generator import CaseGenProvider, TemplateCaseGenProvider
+from agentproof.security.identifiers import new_opaque_machine_identifier
+from agentproof.services.case_generator import (
+    CaseGenProvider,
+    CaseGenProviderUnavailableError,
+    CaseGenerationResult,
+    TemplateCaseGenProvider,
+)
+from agentproof.services.spec_normalizer import NormalizedSpec
+
+
+class UnavailableCaseGenProvider:
+    """No-I/O provider used when only CaseGen configuration is unavailable."""
+
+    async def generate_cases(
+        self,
+        spec: NormalizedSpec,
+        *,
+        count: int = 30,
+    ) -> CaseGenerationResult:
+        del spec, count
+        raise CaseGenProviderUnavailableError(
+            "configured CaseGen provider is unavailable"
+        )
 
 
 def build_casegen_provider() -> CaseGenProvider:
@@ -22,13 +52,48 @@ def build_casegen_provider() -> CaseGenProvider:
         return TemplateCaseGenProvider()
     if provider_name == "openai":
         key = settings.openai_api_key.get_secret_value() if settings.openai_api_key else None
-        return OpenAIResponsesCaseGenProvider(
-            model=settings.casegen_model,
-            api_key=key,
-            base_url=settings.openai_base_url,
-            max_response_bytes=settings.max_response_bytes,
+        if not key:
+            return UnavailableCaseGenProvider()
+        try:
+            return OpenAIResponsesCaseGenProvider(
+                model=settings.casegen_model,
+                api_key=key,
+                base_url=settings.openai_base_url,
+                max_response_bytes=settings.max_response_bytes,
+            )
+        except ValueError:
+            return UnavailableCaseGenProvider()
+    return UnavailableCaseGenProvider()
+
+
+def _build_runtime_presence_lease(
+    *,
+    role: str,
+    settings: Settings,
+    provider: CaseGenProvider | None,
+    judge_runtime: JudgeRuntime | None,
+) -> RuntimePresenceLease:
+    if role == "runner":
+        return RuntimePresenceLease(
+            settings=settings,
+            role=RuntimeRole.WORKER_RUNNER,
         )
-    raise RuntimeError("CASEGEN_PROVIDER must be 'template' or 'openai'")
+    if role != "control":
+        raise ValueError("worker runtime presence role is invalid")
+    return RuntimePresenceLease(
+        settings=settings,
+        role=RuntimeRole.WORKER_CONTROL,
+        capability_mask=control_capability_mask(
+            casegen_available=(
+                provider is not None
+                and not isinstance(provider, UnavailableCaseGenProvider)
+            ),
+            judge_available=(
+                judge_runtime is not None
+                and not isinstance(judge_runtime.provider, UnavailableJudgeProvider)
+            ),
+        ),
+    )
 
 
 async def run(role: str) -> None:
@@ -38,42 +103,54 @@ async def run(role: str) -> None:
         loop.add_signal_handler(signal_name, stop.set)
 
     logger = logging.getLogger(f"agentproof.worker.{role}")
-    worker_id = f"{role}-{uuid.uuid4()}"
+    worker_id = new_opaque_machine_identifier(role)
+    settings = get_settings()
     provider = build_casegen_provider() if role == "control" else None
     judge_runtime: JudgeRuntime | None = (
-        build_control_judge_runtime(get_settings()) if role == "control" else None
+        build_control_judge_runtime_or_unavailable(settings)
+        if role == "control"
+        else None
     )
-    logger.info("worker started role=%s", role)
-    while not stop.is_set():
-        processed = False
-        if role == "control":
-            processed = await process_one_control_job(
-                owner=worker_id,
-                settings=get_settings(),
-                provider=provider,
-            )
-            if not processed:
-                assert judge_runtime is not None
-                processed = await process_one_evaluation_job(
+    presence = _build_runtime_presence_lease(
+        role=role,
+        settings=settings,
+        provider=provider,
+        judge_runtime=judge_runtime,
+    )
+    try:
+        presence.start()
+        logger.info("worker started role=%s", role)
+        while not stop.is_set():
+            processed = False
+            if role == "control":
+                processed = await process_one_control_job(
                     owner=worker_id,
-                    judge_runtime=judge_runtime,
+                    settings=settings,
+                    provider=provider,
+                )
+                if not processed:
+                    processed = await process_one_evaluation_job(
+                        owner=worker_id,
+                        judge_runtime=judge_runtime,
+                    )
+                if not processed:
+                    processed = await process_one_day5_job(
+                        owner=worker_id,
+                        settings=settings,
+                    )
+            elif role == "runner":
+                processed = await process_one_runner_job(
+                    owner=worker_id,
+                    settings=settings,
                 )
             if not processed:
-                processed = await process_one_day5_job(
-                    owner=worker_id,
-                    settings=get_settings(),
-                )
-        elif role == "runner":
-            processed = await process_one_runner_job(
-                owner=worker_id,
-                settings=get_settings(),
-            )
-        if not processed:
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=1.0)
-            except TimeoutError:
-                pass
-    logger.info("worker stopped")
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=1.0)
+                except TimeoutError:
+                    pass
+    finally:
+        presence.close()
+        logger.info("worker stopped role=%s", role)
 
 
 def main() -> None:

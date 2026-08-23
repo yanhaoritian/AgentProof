@@ -180,6 +180,7 @@
            aria-labelledby="live-events-title"
            data-run-event-stream
            data-run-id="{{ run.id|e }}"
+           data-guided-run="{{ 'true' if guided_scope|default(none) else 'false' }}"
            data-watch-run="{{ 'false' if run.state in ['COMPLETED', 'CANCELLED', 'FAILED'] else 'true' }}"
            data-events-url="{{ events_url|e }}">
       <h2 id="live-events-title">实时事件</h2>
@@ -238,6 +239,7 @@
       const validatedReportLink = document.querySelector("[data-validated-report-link]");
       const preferenceKey = `agentproof:auto-open-report-preference:${root.dataset.runId}`;
       const redirectKey = `agentproof:auto-open-report-ready:${root.dataset.runId}`;
+      const openedKey = `agentproof:auto-open-report-opened:${root.dataset.runId}`;
       let progressViewByState = {};
       try {
         progressViewByState = JSON.parse(progressRoot?.dataset.stateMap || "{}");
@@ -274,9 +276,22 @@
         const savedPreference = window.sessionStorage.getItem(preferenceKey);
         if (autoOpen && savedPreference !== null) autoOpen.checked = savedPreference === "1";
         const shouldOpenValidatedReport = window.sessionStorage.getItem(redirectKey) === "1";
+        const autoOpenEnabled = savedPreference !== "0";
+        const completedGuidedRun = root.dataset.guidedRun === "true"
+          && root.dataset.watchRun !== "true";
+        const alreadyAutoOpened = validatedReportLink
+          && window.sessionStorage.getItem(openedKey) === validatedReportLink.href;
         window.sessionStorage.removeItem(redirectKey);
-        if (shouldOpenValidatedReport && validatedReportLink) {
-          window.location.assign(validatedReportLink.href);
+        if (
+          validatedReportLink
+          && autoOpenEnabled
+          && !alreadyAutoOpened
+          && (shouldOpenValidatedReport || completedGuidedRun)
+        ) {
+          // Mark before navigating and replace the transient Run entry. A
+          // refresh or browser Back must not bounce back into the report.
+          window.sessionStorage.setItem(openedKey, validatedReportLink.href);
+          window.location.replace(validatedReportLink.href);
           return;
         }
       } catch (_) {

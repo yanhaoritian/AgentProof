@@ -20,6 +20,7 @@ from agentproof.application.report_access import (
     load_report_document_by_run,
 )
 from agentproof.config import get_settings
+from agentproof.security.identifiers import new_opaque_machine_identifier
 
 
 router = APIRouter(tags=["ui-quick-demo"])
@@ -62,8 +63,10 @@ def _review_context(
         "publication_manifest_sha256": (
             recipe.publication_manifest_sha256 if recipe is not None else ""
         ),
-        "generation_id": generation_id or uuid.uuid4().hex,
-        "idempotency_key": idempotency_key or f"quick-demo-ui-{uuid.uuid4().hex}",
+        "generation_id": generation_id
+        or new_opaque_machine_identifier("quick-demo-generation"),
+        "idempotency_key": idempotency_key
+        or new_opaque_machine_identifier("quick-demo-ui"),
         "start_url": "/ui/quick-demo/start",
         "form_errors": errors or [],
         "nav_items": [

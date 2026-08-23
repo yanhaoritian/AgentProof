@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,14 +22,20 @@ from agentproof.application import runner_processor
 from agentproof.application.day2_processors import process_one_control_job
 from agentproof.application.day4_processors import process_one_evaluation_job
 from agentproof.application.day5_processors import process_one_day5_job
+from agentproof.application.guided_http_run import (
+    GUIDED_HTTP_RUN_INTENT_KEY,
+    GuidedHttpRunIntent,
+)
 from agentproof.application.report_access import load_report_document_by_run
 from agentproof.config import Settings
 from agentproof.domain.enums import DeliveryStatus
 from agentproof.infrastructure.db.models import (
+    AuditLog,
     CaseExecution,
     EvaluationRun,
     Job,
     JudgeResult,
+    Target,
     TargetVersion,
 )
 from agentproof.infrastructure.db.session import SessionLocal
@@ -308,6 +315,14 @@ def test_one_page_http_setup_continues_from_dry_run_to_validated_report(
     progress_url = started.headers["location"]
     target_version_id = uuid.UUID(progress_url.rsplit("/", 1)[-1])
 
+    # Closing the progress page must not lose the durable continuation.  The
+    # project index resumes the exact guided TargetVersion instead of sending
+    # the user to the generic Target/Run pages or an older completed report.
+    validating_project_index = client.get("/ui/projects")
+    assert validating_project_index.status_code == 200
+    assert f'href="{progress_url}"' in validating_project_index.text
+    assert "继续：查看自动测试进度" in validating_project_index.text
+
     # First lease invokes only the selected Dry Run case.  Its commit transitions
     # the Target state machine and durably enqueues the independent launch action.
     assert asyncio.run(
@@ -329,6 +344,11 @@ def test_one_page_http_setup_continues_from_dry_run_to_validated_report(
         assert launch_job is not None
         assert launch_job.kind == "execute_case"
         assert launch_job.payload_json["operation"] == "launch_guided_run"
+
+    queued_project_index = client.get("/ui/projects")
+    assert queued_project_index.status_code == 200
+    assert f'href="{progress_url}"' in queued_project_index.text
+    assert "继续：查看自动测试进度" in queued_project_index.text
 
     # Second lease creates the formal Run through the ordinary typed service; it
     # must not invoke the tested Agent and must not mutate the READY TargetVersion.
@@ -599,3 +619,357 @@ def test_one_page_http_setup_continues_from_dry_run_to_validated_report(
     # The immutable Judge cache key is identical, so the second Run persists a
     # typed JudgeResult without paying for a duplicate external Judge call.
     assert judge_calls == 1
+
+
+def test_failed_guided_http_retry_creates_one_immutable_version_with_frozen_plan(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A terminal failure can be retried without browser-controlled plan drift."""
+
+    settings = _settings(tmp_path)
+    monkeypatch.setattr("agentproof.api.routes.specs.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "agentproof.api.routes.ui_guided_http.get_settings",
+        lambda: settings,
+    )
+
+    async def validate_url(url, _policy):
+        return SimpleNamespace(
+            normalized_url=url,
+            host="allowlisted.example",
+            port=443,
+            resolved_addresses=("203.0.113.10",),
+        )
+
+    monkeypatch.setattr(
+        "agentproof.api.routes.ui_guided_http.validate_target_url",
+        validate_url,
+    )
+    invocation_count = 0
+
+    async def invoke_without_usage(_bundle, _settings):
+        nonlocal invocation_count
+        invocation_count += 1
+        result = _synthetic_success().result.model_copy(update={"usage": Usage()})
+        return runner_processor.AdapterOutcome(result)
+
+    monkeypatch.setattr(runner_processor, "_invoke_adapter", invoke_without_usage)
+
+    project_response = client.post(
+        "/v1/projects",
+        headers={"Idempotency-Key": "guided-http-retry-project-v1"},
+        json={
+            "name": "Guided HTTP retry synthetic project",
+            "description": "Only fully synthetic retry acceptance data",
+            "application_purpose": "Validate safe immutable retry behavior",
+            "target_users": ["synthetic operator"],
+            "core_tasks": ["retry an allowlisted read-only endpoint"],
+        },
+    )
+    assert project_response.status_code == 201, project_response.text
+    project_id = project_response.json()["id"]
+
+    spec_response = client.post(
+        f"/v1/projects/{project_id}/spec-versions",
+        headers={"Idempotency-Key": "guided-http-retry-spec-v1"},
+        json={
+            "content": (
+                "虚构只读文本 Agent 重试验收：依据冻结资料回答；无证据时拒答；"
+                "只允许已授权测试环境；保留请求、响应和预算证据。"
+            ),
+            "source_name": "fully-synthetic-guided-http-retry-prd.txt",
+            "input_metadata": {
+                "quality_dimensions": [
+                    "task_understanding",
+                    "rag_faithfulness",
+                    "refusal_boundary",
+                    "tool_execution",
+                    "state_isolation",
+                    "approval_security",
+                    "recovery",
+                    "efficiency",
+                ],
+                "target_source": "http_allowlisted",
+            },
+        },
+    )
+    assert spec_response.status_code == 201, spec_response.text
+    spec_id = spec_response.json()["id"]
+    normalized = client.post(
+        f"/v1/spec-versions/{spec_id}/normalize",
+        headers={"Idempotency-Key": "guided-http-retry-normalize-v1"},
+    )
+    assert normalized.status_code == 202, normalized.text
+    asyncio.run(_drain_control(settings, owner="guided-http-retry-normalizer"))
+    spec = client.get(f"/v1/spec-versions/{spec_id}").json()
+    assert spec["status"] == "REVIEW_REQUIRED"
+    confirmed = client.post(
+        f"/v1/spec-versions/{spec_id}/confirm",
+        headers={"Idempotency-Key": "guided-http-retry-confirm-v1"},
+        json={"checksum": spec["checksum"]},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    generation = client.post(
+        f"/v1/spec-versions/{spec_id}/case-generation",
+        headers={"Idempotency-Key": "guided-http-retry-casegen-v1"},
+        json={"count": 30},
+    )
+    assert generation.status_code == 202, generation.text
+    golden_id = generation.json()["resource_id"]
+    asyncio.run(_drain_control(settings, owner="guided-http-retry-casegen"))
+    golden = client.get(f"/v1/golden-set-versions/{golden_id}").json()
+    assert golden["state"] == "REVIEW_REQUIRED"
+    assert len(golden["cases"]) == 30
+    reviewed = client.post(
+        f"/ui/golden-set-versions/{golden_id}/continuous-review/bulk-review",
+        data={
+            "reviewer_id": "guided-http-retry-reviewer-01",
+            "displayed_checksum": golden["checksum"],
+            "acknowledged_all_cases": "true",
+        },
+        follow_redirects=False,
+    )
+    assert reviewed.status_code == 303, reviewed.text
+    approved = client.post(
+        f"/ui/golden-set-versions/{golden_id}/continuous-review/approve",
+        data={
+            "reviewer_id": "guided-http-retry-reviewer-01",
+            "displayed_checksum": golden["checksum"],
+            "confirmed_immutable": "true",
+        },
+        follow_redirects=False,
+    )
+    assert approved.status_code == 303, approved.text
+
+    source_secret_ref = "env:AGENTPROOF_TARGET_SECRET_RETRY_SOURCE"
+    source_secret_header = "X-Synthetic-Credential"
+    source_header_name = "X-Retry-Source"
+    source_header_value = "source-header-sentinel"
+    source_operation_id = str(uuid.uuid4())
+    started = client.post(
+        "/ui/test-my-agent",
+        data={
+            "golden_set_version_id": golden_id,
+            "operation_id": source_operation_id,
+            "target_name": "my-retry-synthetic-agent",
+            "version_name": "v1-failed",
+            "endpoint_url": "https://allowlisted.example/v1/invoke",
+            "preset": "agentproof_canonical",
+            "description": "Authorized synthetic retry source",
+            "secret_ref": source_secret_ref,
+            "secret_header": source_secret_header,
+            "headers_json": json.dumps({source_header_name: source_header_value}),
+            "request_mapping_json": "",
+            "response_mapping_json": "",
+            "supports_idempotency": "true",
+            "declared_read_only": "true",
+            "test_environment": "true",
+            "auto_run_authorized": "true",
+            "evaluation_scope": "smoke",
+            "max_cases": "1",
+            "max_concurrency": "1",
+            "case_timeout_ms": "17000",
+            "budget_units": "54321",
+            "judge_mode": "disabled",
+            "critical_case_pass_rate": "1.0",
+            "overall_pass_rate": "0.87",
+            "max_critical_regressions": "0",
+            "max_infra_error_rate": "0.03",
+        },
+        follow_redirects=False,
+    )
+    assert started.status_code == 303, started.text
+    source_progress_url = started.headers["location"]
+    source_version_id = uuid.UUID(source_progress_url.rsplit("/", 1)[-1])
+
+    # The target call itself succeeds, but the follow-up launch is rejected
+    # because the frozen total-token budget has no corresponding telemetry.
+    assert asyncio.run(
+        runner_processor.process_one_runner_job(
+            owner="guided-http-retry-dry-runner",
+            settings=settings,
+        )
+    )
+    assert asyncio.run(
+        runner_processor.process_one_runner_job(
+            owner="guided-http-retry-launcher",
+            settings=settings,
+        )
+    )
+    assert invocation_count == 1
+    failed_progress = client.get(source_progress_url)
+    assert failed_progress.status_code == 200, failed_progress.text
+    assert "GUIDED_RUN_TOKEN_TELEMETRY_REQUIRED" in failed_progress.text
+    retry_url = f"{source_progress_url}/retry"
+    assert f'href="{retry_url}"' in failed_progress.text
+
+    with SessionLocal() as session:
+        source_version = session.get(TargetVersion, source_version_id)
+        assert source_version is not None
+        target_id = source_version.target_id
+        source_snapshot = {
+            "version_no": source_version.version_no,
+            "name": source_version.name,
+            "state": source_version.state,
+            "config": json.loads(json.dumps(source_version.config)),
+            "build_sha": source_version.build_sha,
+            "secret_ref": source_version.secret_ref,
+            "endpoint_fingerprint": source_version.endpoint_fingerprint,
+            "last_validation": json.loads(json.dumps(source_version.last_validation)),
+            "validated_at": source_version.validated_at,
+            "updated_at": source_version.updated_at,
+        }
+        launch_job_id = uuid.UUID(
+            source_version.last_validation["guided_run"]["launch_job_id"]
+        )
+        launch_job = session.get(Job, launch_job_id)
+        assert launch_job is not None
+        source_intent = GuidedHttpRunIntent.model_validate(
+            launch_job.payload_json[GUIDED_HTTP_RUN_INTENT_KEY]
+        )
+        assert len(source_intent.selected_case_ids) == 1
+        source_dry_case_id = source_intent.selected_case_ids[0]
+
+    retry_page = client.get(retry_url)
+    assert retry_page.status_code == 200, retry_page.text
+    assert source_header_name not in retry_page.text
+    assert source_header_value not in retry_page.text
+    assert source_secret_ref not in retry_page.text
+    assert source_secret_header not in retry_page.text
+    assert 'name="headers_json" rows="3" maxlength="20000">{}</textarea>' in (
+        retry_page.text
+    )
+    for field in (
+        "supports_idempotency",
+        "declared_read_only",
+        "test_environment",
+        "auto_run_authorized",
+    ):
+        checkbox = re.search(rf'<input[^>]+name="{field}"[^>]*>', retry_page.text)
+        assert checkbox is not None
+        assert "checked" not in checkbox.group(0)
+
+    retry_operation_id = str(uuid.uuid4())
+    retry_data = {
+        "operation_id": retry_operation_id,
+        "version_name": "v2-retry",
+        "endpoint_url": "https://allowlisted.example/v2/invoke",
+        "preset": "agentproof_canonical",
+        "description": "Corrected synthetic endpoint",
+        "headers_json": '{"X-Retry-New":"new-header-only"}',
+        "request_mapping_json": "",
+        "response_mapping_json": "",
+        "declared_read_only": "true",
+        "test_environment": "true",
+        "auto_run_authorized": "true",
+        # These unrecognized browser fields deliberately contradict the source.
+        # The route must reconstruct the plan exclusively from PostgreSQL.
+        "golden_set_version_id": str(uuid.uuid4()),
+        "baseline_run_id": str(uuid.uuid4()),
+        "evaluation_scope": "full",
+        "max_cases": "30",
+        "max_concurrency": "5",
+        "case_timeout_ms": "9999",
+        "budget_units": "1",
+        "judge_mode": "enabled",
+        "critical_case_pass_rate": "0.1",
+        "overall_pass_rate": "0.1",
+        "max_critical_regressions": "9",
+        "max_infra_error_rate": "0.9",
+    }
+    retried = client.post(retry_url, data=retry_data, follow_redirects=False)
+    assert retried.status_code == 303, retried.text
+    retried_progress_url = retried.headers["location"]
+    retry_version_id = uuid.UUID(retried_progress_url.rsplit("/", 1)[-1])
+    assert retry_version_id != source_version_id
+
+    duplicate = client.post(retry_url, data=retry_data, follow_redirects=False)
+    assert duplicate.status_code == 303, duplicate.text
+    assert duplicate.headers["location"] == retried_progress_url
+
+    with SessionLocal() as session:
+        target = session.get(Target, target_id)
+        assert target is not None and target.project_id == uuid.UUID(project_id)
+        project_targets = list(
+            session.scalars(select(Target).where(Target.project_id == target.project_id))
+        )
+        assert [item.id for item in project_targets] == [target_id]
+        versions = list(
+            session.scalars(
+                select(TargetVersion)
+                .where(TargetVersion.target_id == target_id)
+                .order_by(TargetVersion.version_no)
+            )
+        )
+        assert [version.id for version in versions] == [
+            source_version_id,
+            retry_version_id,
+        ]
+        persisted_source = versions[0]
+        assert {
+            "version_no": persisted_source.version_no,
+            "name": persisted_source.name,
+            "state": persisted_source.state,
+            "config": persisted_source.config,
+            "build_sha": persisted_source.build_sha,
+            "secret_ref": persisted_source.secret_ref,
+            "endpoint_fingerprint": persisted_source.endpoint_fingerprint,
+            "last_validation": persisted_source.last_validation,
+            "validated_at": persisted_source.validated_at,
+            "updated_at": persisted_source.updated_at,
+        } == source_snapshot
+
+        retry_version = versions[1]
+        assert retry_version.state == "VALIDATING"
+        assert retry_version.secret_ref is None
+        assert retry_version.config["headers"] == {"X-Retry-New": "new-header-only"}
+        assert source_header_name not in json.dumps(retry_version.config)
+        assert source_header_value not in json.dumps(retry_version.config)
+        retry_jobs = [
+            job
+            for job in session.scalars(select(Job))
+            if job.payload_json.get("operation") == "validate_target"
+            and job.payload_json.get("target_version_id") == str(retry_version_id)
+        ]
+        assert len(retry_jobs) == 1
+        retry_job = retry_jobs[0]
+        retry_intent = GuidedHttpRunIntent.model_validate(
+            retry_job.payload_json[GUIDED_HTTP_RUN_INTENT_KEY]
+        )
+        assert retry_job.payload_json["test_case_id"] == str(source_dry_case_id)
+        assert retry_intent.operation_id == uuid.UUID(retry_operation_id)
+        assert retry_intent.target_version_id == retry_version_id
+        assert retry_intent.target_endpoint_fingerprint == (
+            retry_version.endpoint_fingerprint
+        )
+        assert retry_intent.project_id == source_intent.project_id
+        assert retry_intent.golden_set_version_id == source_intent.golden_set_version_id
+        assert retry_intent.golden_set_checksum == source_intent.golden_set_checksum
+        assert retry_intent.baseline_run_id == source_intent.baseline_run_id
+        assert retry_intent.baseline_run_id is None
+        assert retry_intent.evaluation_scope == source_intent.evaluation_scope == "SMOKE"
+        assert retry_intent.selected_case_ids == source_intent.selected_case_ids
+        assert retry_intent.limits == source_intent.limits
+        assert retry_intent.gate_policy == source_intent.gate_policy
+        assert retry_intent.enable_judge == source_intent.enable_judge
+        assert retry_intent.enable_judge is False
+        retry_audits = list(
+            session.scalars(
+                select(AuditLog).where(
+                    AuditLog.action == "guided_http.retry_authorized",
+                    AuditLog.entity_id == retry_version_id,
+                )
+            )
+        )
+        assert len(retry_audits) == 1
+        audit_details = retry_audits[0].details
+        assert {"endpoint_url", "headers", "secret_ref", "secret_header"}.isdisjoint(
+            audit_details
+        )
+        rendered_audit = json.dumps(audit_details)
+        assert source_header_name not in rendered_audit
+        assert source_header_value not in rendered_audit
+        assert source_secret_ref not in rendered_audit
+        assert source_secret_header not in rendered_audit

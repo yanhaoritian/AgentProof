@@ -71,6 +71,7 @@ from agentproof.application.target_workflow import (
     finish_target_validation,
 )
 from agentproof.config import Settings
+from agentproof.domain.checksums import canonical_sha256, case_contract_checksum
 from agentproof.domain.enums import (
     CaseExecutionState,
     CaseOutcome,
@@ -121,6 +122,10 @@ class RunnerContractError(RuntimeError):
     """Persisted runner inputs violate the frozen execution contract."""
 
 
+class FrozenRunInputMismatch(RunnerContractError):
+    """A persisted formal Run input no longer matches its frozen checksum."""
+
+
 @dataclass(frozen=True)
 class InvocationBundle:
     job_id: uuid.UUID
@@ -155,6 +160,8 @@ class AdapterOutcome:
 
 
 def _safe_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, FrozenRunInputMismatch):
+        return "FROZEN_RUN_INPUT_MISMATCH", str(exc)[:1_000]
     code = re.sub(r"[^A-Z0-9_]+", "_", type(exc).__name__.upper())[:100]
     if isinstance(exc, RunnerContractError):
         return code or "RUNNER_CONTRACT_ERROR", str(exc)[:1_000]
@@ -372,6 +379,137 @@ def _validate_guided_dry_run_binding(
         )
 
 
+def _validate_frozen_secret_ref_identity(
+    *,
+    snapshot: Mapping[str, Any],
+    current_secret_ref: str | None,
+) -> None:
+    """Bind a formal Run to the opaque Target secret reference identity.
+
+    Historical Run snapshots predate this field.  They are safe to continue
+    only when the current TargetVersion also has no secret reference; otherwise
+    the database cannot prove which credential identity was originally frozen.
+    Neither the reference nor its hash is included in the failure detail.
+    """
+
+    configured_key = "target_secret_ref_configured"
+    hash_key = "target_secret_ref_sha256"
+    has_configured = configured_key in snapshot
+    has_hash = hash_key in snapshot
+    current_configured = current_secret_ref is not None
+
+    if not has_configured and not has_hash:
+        if not current_configured:
+            return
+        raise FrozenRunInputMismatch(
+            "frozen Run input mismatch: TARGET_SECRET_REF"
+        )
+    if not has_configured or not has_hash:
+        raise FrozenRunInputMismatch(
+            "frozen Run input mismatch: TARGET_SECRET_REF"
+        )
+
+    frozen_configured = snapshot.get(configured_key)
+    frozen_hash = snapshot.get(hash_key)
+    if frozen_configured is False:
+        if frozen_hash is None and not current_configured:
+            return
+    elif frozen_configured is True:
+        if (
+            isinstance(frozen_hash, str)
+            and current_secret_ref is not None
+            and compare_digest(
+                frozen_hash,
+                canonical_sha256(current_secret_ref),
+            )
+        ):
+            return
+    raise FrozenRunInputMismatch(
+        "frozen Run input mismatch: TARGET_SECRET_REF"
+    )
+
+
+def _validate_formal_frozen_inputs(
+    *,
+    job: Job,
+    run: EvaluationRun,
+    execution: CaseExecution,
+    target: Target,
+    target_version: TargetVersion,
+    golden: GoldenSetVersion,
+    case: TestCase,
+) -> None:
+    """Reject persisted input drift before any Target or Artifact I/O."""
+
+    snapshot = dict(run.frozen_snapshot)
+    case_hashes = snapshot.get("case_contract_sha256")
+    selected_keys = snapshot.get("selected_case_stable_keys")
+    harness = snapshot.get("harness_comparability")
+    expected_adapter = {
+        "DEMO": "DEMO",
+        "LIVE_HTTP": "GENERIC_HTTP",
+        "JSONL_REPLAY": "JSONL_REPLAY",
+    }.get(run.mode)
+    expected_target_hash = canonical_sha256(target_version.config)
+    expected_case_hash = case_contract_checksum(case)
+    frozen_target_hash = snapshot.get("target_config_sha256")
+    frozen_case_hash = (
+        case_hashes.get(case.stable_key) if isinstance(case_hashes, dict) else None
+    )
+    frozen_golden_checksum = snapshot.get("golden_set_checksum")
+
+    resource_binding_mismatch = (
+        job.run_id != run.id
+        or execution.run_id != run.id
+        or execution.test_case_id != case.id
+        or run.target_version_id != target_version.id
+        or run.golden_set_version_id != golden.id
+        or target_version.target_id != target.id
+        or target.project_id != run.project_id
+        or golden.project_id != run.project_id
+        or case.golden_set_version_id != golden.id
+        or snapshot.get("schema_version") != "agentproof.run-snapshot.v1"
+        or snapshot.get("target_version_id") != str(target_version.id)
+        or snapshot.get("golden_set_version_id") != str(golden.id)
+        or not isinstance(selected_keys, list)
+        or case.stable_key not in selected_keys
+        or not isinstance(harness, dict)
+        or harness.get("mode") != run.mode
+        or expected_adapter is None
+        or target.adapter_type != expected_adapter
+        or target_version.config.get("adapter_type") != target.adapter_type
+    )
+    if resource_binding_mismatch:
+        raise FrozenRunInputMismatch(
+            "frozen Run input mismatch: RESOURCE_BINDING"
+        )
+    if (
+        not isinstance(frozen_target_hash, str)
+        or not compare_digest(frozen_target_hash, expected_target_hash)
+    ):
+        raise FrozenRunInputMismatch(
+            "frozen Run input mismatch: TARGET_CONFIG"
+        )
+    _validate_frozen_secret_ref_identity(
+        snapshot=snapshot,
+        current_secret_ref=target_version.secret_ref,
+    )
+    if (
+        not isinstance(frozen_golden_checksum, str)
+        or not compare_digest(frozen_golden_checksum, golden.checksum)
+    ):
+        raise FrozenRunInputMismatch(
+            "frozen Run input mismatch: GOLDEN_CONTRACT"
+        )
+    if (
+        not isinstance(frozen_case_hash, str)
+        or not compare_digest(frozen_case_hash, expected_case_hash)
+    ):
+        raise FrozenRunInputMismatch(
+            "frozen Run input mismatch: CASE_CONTRACT"
+        )
+
+
 def _load_bundle(job_id: uuid.UUID, settings: Settings) -> InvocationBundle:
     with SessionLocal() as session:
         job = session.get(Job, job_id)
@@ -404,6 +542,20 @@ def _load_bundle(job_id: uuid.UUID, settings: Settings) -> InvocationBundle:
         golden = session.get(GoldenSetVersion, case.golden_set_version_id)
         if golden is None or golden.project_id != target.project_id:
             raise RunnerContractError("target and test case belong to different projects")
+        if (
+            run is not None
+            and execution is not None
+            and run.state != EvaluationRunState.CANCEL_REQUESTED.value
+        ):
+            _validate_formal_frozen_inputs(
+                job=job,
+                run=run,
+                execution=execution,
+                target=target,
+                target_version=version,
+                golden=golden,
+                case=case,
+            )
         guided_intent = _parse_guided_dry_run_intent(payload)
         if guided_intent is not None:
             _validate_guided_dry_run_binding(
@@ -510,6 +662,56 @@ def _audit_execution_state(
         after_state=execution.processing_state,
         details={"run_id": str(execution.run_id)},
     )
+
+
+def _close_unfinished_attempts_as_ambiguous(
+    session: Any,
+    *,
+    attempts: list[ExecutionAttempt],
+    workspace_id: uuid.UUID,
+    actor_type: str,
+    actor_id: str,
+    job_id: uuid.UUID,
+    reason_code: str,
+) -> int:
+    """Close invocation ledgers when delivery can no longer be proven.
+
+    A worker interruption after dispatch leaves the database unable to prove
+    whether an HTTP request reached the Target.  Closing the physical attempts
+    as AMBIGUOUS preserves that uncertainty without inventing response data.
+    """
+
+    timestamp = datetime.now(UTC)
+    closed = 0
+    for attempt in attempts:
+        if attempt.finished_at is not None:
+            continue
+        before = attempt.delivery_status
+        attempt.finished_at = timestamp
+        attempt.delivery_status = DeliveryStatus.AMBIGUOUS.value
+        attempt.error_code = CaseOutcome.AMBIGUOUS_DELIVERY.value
+        attempt.error_detail = (
+            "worker ended before target delivery could be confirmed"
+        )
+        append_audit(
+            session,
+            workspace_id=workspace_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            action="execution_attempt.ambiguous_delivery",
+            entity_type="execution_attempt",
+            entity_id=attempt.id,
+            before_state=before,
+            after_state=attempt.delivery_status,
+            details={
+                "attempt_no": attempt.attempt_no,
+                "case_execution_id": str(attempt.case_execution_id),
+                "job_id": str(job_id),
+                "reason_code": reason_code,
+            },
+        )
+        closed += 1
+    return closed
 
 
 def _advance_run_to_running(
@@ -878,15 +1080,18 @@ def _prepare_formal(
                 previous=previous,
             )
 
-        unfinished = session.scalar(
-            select(ExecutionAttempt)
-            .where(
-                ExecutionAttempt.case_execution_id == execution.id,
-                ExecutionAttempt.finished_at.is_(None),
+        unfinished_attempts = list(
+            session.scalars(
+                select(ExecutionAttempt)
+                .where(
+                    ExecutionAttempt.case_execution_id == execution.id,
+                    ExecutionAttempt.finished_at.is_(None),
+                )
+                .order_by(ExecutionAttempt.attempt_no.desc())
+                .with_for_update()
             )
-            .order_by(ExecutionAttempt.attempt_no.desc())
-            .limit(1)
         )
+        unfinished = unfinished_attempts[0] if unfinished_attempts else None
         non_idempotent_http = (
             bundle.adapter_type == "GENERIC_HTTP"
             and not bool(bundle.target_config.get("supports_idempotency", False))
@@ -894,6 +1099,22 @@ def _prepare_formal(
         ambiguous = bool(was_running and unfinished is not None and non_idempotent_http)
         if ambiguous:
             return PreparedExecution(attempt_id=unfinished.id, ambiguous_without_retry=True)
+
+        if (
+            was_running
+            and unfinished_attempts
+            and bundle.adapter_type == "GENERIC_HTTP"
+            and not non_idempotent_http
+        ):
+            _close_unfinished_attempts_as_ambiguous(
+                session,
+                attempts=unfinished_attempts,
+                workspace_id=job.workspace_id,
+                actor_type="WORKER",
+                actor_id=owner,
+                job_id=job.id,
+                reason_code="IDEMPOTENT_RETRY_AFTER_WORKER_INTERRUPTION",
+            )
 
         attempt_no = int(
             session.scalar(
@@ -2214,43 +2435,93 @@ def mark_dead_runner_resource(session: Any, job: Job, actor_id: str) -> None:
                 )
         return
     execution_id = payload.get("case_execution_id")
-    if execution_id is None:
+    if execution_id is None or job.run_id is None:
         return
+    run = session.scalar(
+        select(EvaluationRun)
+        .where(EvaluationRun.id == job.run_id)
+        .with_for_update()
+    )
     execution = session.scalar(
         select(CaseExecution)
         .where(CaseExecution.id == uuid.UUID(str(execution_id)))
         .with_for_update()
     )
-    if execution is None or execution.processing_state == CaseExecutionState.TERMINAL.value:
+    if (
+        run is None
+        or execution is None
+        or execution.run_id != run.id
+        or execution.processing_state == CaseExecutionState.TERMINAL.value
+    ):
         return
+    target_version = session.get(TargetVersion, run.target_version_id)
+    target = session.get(Target, target_version.target_id) if target_version else None
+    unfinished_attempts = list(
+        session.scalars(
+            select(ExecutionAttempt)
+            .where(
+                ExecutionAttempt.case_execution_id == execution.id,
+                ExecutionAttempt.finished_at.is_(None),
+            )
+            .order_by(ExecutionAttempt.attempt_no)
+            .with_for_update()
+        )
+    )
+    actor_type = "WORKER" if actor_id.startswith("runner") else "SCHEDULER"
+    ambiguous_delivery = bool(
+        execution.processing_state == CaseExecutionState.RUNNING.value
+        and target is not None
+        and target.adapter_type == "GENERIC_HTTP"
+        and unfinished_attempts
+    )
+    unresolved_attempt_count = 0
+    outcome = CaseOutcome.EVALUATOR_ERROR
+    error_code = "RUNNER_JOB_DEAD"
+    error_detail = "runner exhausted its bounded attempts"
+    if job.last_error_code == "FROZEN_RUN_INPUT_MISMATCH":
+        error_code = "FROZEN_RUN_INPUT_MISMATCH"
+        error_detail = "formal Run inputs no longer match the frozen contract"
+    if ambiguous_delivery:
+        unresolved_attempt_count = _close_unfinished_attempts_as_ambiguous(
+            session,
+            attempts=unfinished_attempts,
+            workspace_id=job.workspace_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            job_id=job.id,
+            reason_code="FINAL_WORKER_INTERRUPTION",
+        )
+        outcome = CaseOutcome.AMBIGUOUS_DELIVERY
+        error_code = CaseOutcome.AMBIGUOUS_DELIVERY.value
+        error_detail = "target delivery remained ambiguous after worker interruption"
+
     current = CaseExecutionState(execution.processing_state)
     execution.processing_state = transition_case_execution(
         current,
         CaseExecutionState.TERMINAL,
-        outcome=CaseOutcome.EVALUATOR_ERROR,
+        outcome=outcome,
     ).value
-    execution.outcome = CaseOutcome.EVALUATOR_ERROR.value
-    execution.error_code = "RUNNER_JOB_DEAD"
-    execution.error_detail = "runner exhausted its bounded attempts"
+    execution.outcome = outcome.value
+    execution.error_code = error_code
+    execution.error_detail = error_detail
+    if ambiguous_delivery:
+        execution.delivery_status = DeliveryStatus.AMBIGUOUS.value
     execution.captured_at = datetime.now(UTC)
     append_audit(
         session,
         workspace_id=job.workspace_id,
-        actor_type="WORKER" if actor_id.startswith("runner") else "SCHEDULER",
+        actor_type=actor_type,
         actor_id=actor_id,
         action="case_execution.runner_failed",
         entity_type="case_execution",
         entity_id=execution.id,
         after_state=execution.processing_state,
-        details={"outcome": execution.outcome},
+        details={
+            "outcome": execution.outcome,
+            "delivery_status": execution.delivery_status,
+            "unresolved_attempt_count": unresolved_attempt_count,
+        },
     )
-    run = session.scalar(
-        select(EvaluationRun)
-        .where(EvaluationRun.id == execution.run_id)
-        .with_for_update()
-    )
-    if run is None:
-        return
     if run.state in {
         EvaluationRunState.QUEUED.value,
         EvaluationRunState.PREPARING.value,
@@ -2273,6 +2544,8 @@ def mark_dead_runner_resource(session: Any, job: Job, actor_id: str) -> None:
         data={
             "case_execution_id": str(execution.id),
             "outcome": execution.outcome,
+            "delivery_status": execution.delivery_status,
+            "unresolved_attempt_count": unresolved_attempt_count,
             **summary,
         },
     )
@@ -2285,7 +2558,7 @@ def mark_dead_runner_resource(session: Any, job: Job, actor_id: str) -> None:
             session,
             run=run,
             workspace_id=job.workspace_id,
-            actor_type="WORKER" if actor_id.startswith("runner") else "SCHEDULER",
+            actor_type=actor_type,
             actor_id=actor_id,
             capture_summary=summary,
         )
@@ -2300,6 +2573,7 @@ def _record_failure(*, job_id: uuid.UUID, owner: str, exc: Exception) -> None:
             owner=owner,
             error_code=error_code,
             error_detail=error_detail,
+            retryable=not isinstance(exc, FrozenRunInputMismatch),
         )
         if job.state == JobState.DEAD.value:
             mark_dead_runner_resource(session, job, owner)

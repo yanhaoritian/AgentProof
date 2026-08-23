@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import uuid
 import asyncio
+import hashlib
+import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -23,6 +24,9 @@ from agentproof.application.guided_http_run import (
     GUIDED_HTTP_RUN_JOB_KIND,
     GUIDED_HTTP_RUN_OPERATION,
     GUIDED_HTTP_RUN_RESULT_KEY,
+    GuidedHttpBaseline,
+    GuidedHttpRetryContext,
+    GuidedHttpRetrySafeTargetFields,
     GuidedHttpRunError,
     GuidedHttpRunIntent,
     GuidedHttpRunLaunchResult,
@@ -31,6 +35,7 @@ from agentproof.application.guided_http_run import (
     completed_guided_http_run_result,
     enqueue_guided_http_run_launch,
     load_guided_http_run_progress,
+    load_guided_http_retry_context,
     load_guided_http_baseline,
     launch_guided_http_run,
     queued_guided_http_run_result,
@@ -1551,3 +1556,486 @@ def test_guided_launch_reuses_existing_job_kind_without_migration() -> None:
     assert GUIDED_HTTP_RUN_JOB_KIND == "execute_case"
     assert "'execute_case'" in constraints
     assert "launch_guided_run" not in constraints
+
+
+def _retry_contract(
+    *,
+    state: str,
+    baseline_run_id: uuid.UUID | None = None,
+) -> tuple[
+    _Session,
+    SimpleNamespace,
+    SimpleNamespace,
+    SimpleNamespace,
+    GuidedHttpRunIntent,
+    uuid.UUID,
+]:
+    session, target_version, intent, project = _contract(
+        state=state,
+        max_cases=1,
+        evaluation_scope="SMOKE",
+    )
+    if baseline_run_id is not None:
+        intent = intent.model_copy(update={"baseline_run_id": baseline_run_id})
+    target = session.get(Target, target_version.target_id)
+    target.name = "synthetic-agent"
+    target_version.name = "v1"
+    target_version.build_sha = "abcdef1"
+    target_version.secret_ref = "env:AGENTPROOF_TARGET_SECRET_MUST_NOT_COPY"
+    target_version.config = {
+        "adapter_type": "GENERIC_HTTP",
+        "url": "https://allowlisted.example/invoke",
+        "method": "POST",
+        "preset": "generic_answer",
+        "headers": {
+            "X-Retry-Sentinel": "header-value-must-not-copy",
+            "X-Build-Sentinel": "abcdef1",
+        },
+        "request_mapping": {"/input": "case.last_user_message"},
+        "response_mapping": {"answer": "/result/text"},
+        "supports_idempotency": True,
+        "declared_read_only": True,
+        "test_environment": True,
+        "secret_header": "Authorization",
+        "description": "synthetic read-only target",
+        "model_name": "synthetic-model-v1",
+        "prompt_version": "prompt-v1",
+        "data_version": "data-v1",
+        "release_notes": "synthetic release",
+    }
+    case_id = intent.selected_case_ids[0]
+    case = SimpleNamespace(
+        id=case_id,
+        golden_set_version_id=intent.golden_set_version_id,
+    )
+    session.rows[(CaseRow, case_id)] = case
+    return session, project, target, target_version, intent, case_id
+
+
+def _retry_validation_job(
+    *,
+    project: SimpleNamespace,
+    target_version: SimpleNamespace,
+    intent: GuidedHttpRunIntent,
+    case_id: uuid.UUID,
+    state: str,
+) -> SimpleNamespace:
+    dedupe_key = hashlib.sha256(
+        (
+            f"{target_version.id}:{case_id}:execute_case:dry_run:"
+            "target-dry-run-day3-v1:1"
+        ).encode("utf-8")
+    ).hexdigest()
+    return SimpleNamespace(
+        id=uuid.uuid4(),
+        workspace_id=project.workspace_id,
+        run_id=None,
+        kind=GUIDED_HTTP_RUN_JOB_KIND,
+        state=state,
+        dedupe_key=dedupe_key,
+        payload_json={
+            "operation": "validate_target",
+            "target_version_id": str(target_version.id),
+            "test_case_id": str(case_id),
+            "stage_version": "target-dry-run-day3-v1",
+            "validation_no": 1,
+            GUIDED_HTTP_RUN_INTENT_KEY: intent.model_dump(mode="json"),
+        },
+    )
+
+
+def test_failed_dry_run_retry_recovers_exact_legacy_intent_without_sensitive_fields(
+) -> None:
+    session, project, target, target_version, intent, case_id = _retry_contract(
+        state=TargetVersionState.VALIDATION_FAILED.value,
+    )
+    target_version.config["description"] = "header-value-must-not-copy"
+    target_version.config["model_name"] = target_version.secret_ref
+    receipt = guided_http_run.failed_guided_http_run_receipt(
+        intent,
+        error_code="GUIDED_RUN_DRY_RUN_FAILED",
+    )
+    target_version.last_validation = {
+        "schema_version": "agentproof.target-validation.v1",
+        "validation_no": 1,
+        "status": "FAILED",
+        "guided_run": receipt.model_dump(mode="json"),
+    }
+    job = _retry_validation_job(
+        project=project,
+        target_version=target_version,
+        intent=intent,
+        case_id=case_id,
+        state=JobState.SUCCEEDED.value,
+    )
+    session.scalar_result = job
+
+    context = load_guided_http_retry_context(session, target_version.id)
+
+    assert context.failure_stage == "DRY_RUN"
+    assert context.error_code == "GUIDED_RUN_DRY_RUN_FAILED"
+    assert context.source_target_id == target.id
+    assert context.source_target_version_id == target_version.id
+    assert context.source_job_id == job.id
+    assert context.dry_run_case_id == case_id
+    assert context.intent == intent
+    assert context.intent_sha256 == guided_http_run.guided_http_run_intent_sha256(
+        intent
+    )
+    assert context.harness_binding == "LEGACY_UNBOUND"
+    assert context.safe_target_fields.endpoint_url == (
+        "https://allowlisted.example/invoke"
+    )
+    assert context.safe_target_fields.request_mapping == {
+        "/input": "case.last_user_message"
+    }
+    assert context.safe_target_fields.response_mapping == {
+        "answer": "/result/text"
+    }
+    assert context.safe_target_fields.description is None
+    assert context.safe_target_fields.model_name is None
+    assert context.safe_target_fields.build_sha is None
+    serialized = context.safe_target_fields.model_dump(mode="json")
+    forbidden = {
+        "headers",
+        "secret_ref",
+        "secret_header",
+        "supports_idempotency",
+        "declared_read_only",
+        "test_environment",
+        "auto_run_authorized",
+    }
+    assert forbidden.isdisjoint(serialized)
+    assert "header-value-must-not-copy" not in repr(serialized)
+    assert "AGENTPROOF_TARGET_SECRET_MUST_NOT_COPY" not in repr(serialized)
+    assert "Authorization" not in repr(serialized)
+
+
+def test_retry_context_rejects_dry_run_case_outside_frozen_scope() -> None:
+    _, target_version, intent, _ = _contract(
+        max_cases=1,
+        evaluation_scope="SMOKE",
+    )
+
+    with pytest.raises(ValidationError, match="outside the frozen intent scope"):
+        GuidedHttpRetryContext(
+            source_target_id=target_version.target_id,
+            source_target_version_id=target_version.id,
+            source_job_id=uuid.uuid4(),
+            dry_run_case_id=uuid.uuid4(),
+            failure_stage="DRY_RUN",
+            error_code="GUIDED_RUN_DRY_RUN_FAILED",
+            intent=intent,
+            intent_sha256=guided_http_run.guided_http_run_intent_sha256(intent),
+            harness_binding="LEGACY_UNBOUND",
+            safe_target_fields=GuidedHttpRetrySafeTargetFields(
+                preset="generic_answer"
+            ),
+        )
+
+
+def test_retry_context_lock_mode_locks_source_target_job_and_golden() -> None:
+    source_session, project, target, target_version, intent, case_id = (
+        _retry_contract(state=TargetVersionState.VALIDATION_FAILED.value)
+    )
+    receipt = guided_http_run.failed_guided_http_run_receipt(
+        intent,
+        error_code="GUIDED_RUN_DRY_RUN_FAILED",
+    )
+    target_version.last_validation = {
+        "schema_version": "agentproof.target-validation.v1",
+        "validation_no": 1,
+        "status": "FAILED",
+        "test_case_id": str(case_id),
+        "guided_run": receipt.model_dump(mode="json"),
+    }
+    validation_job = _retry_validation_job(
+        project=project,
+        target_version=target_version,
+        intent=intent,
+        case_id=case_id,
+        state=JobState.SUCCEEDED.value,
+    )
+    golden = source_session.get(GoldenSetVersion, intent.golden_set_version_id)
+    spec = source_session.get(SpecVersion, golden.spec_version_id)
+    case = source_session.get(CaseRow, case_id)
+    locked_session = MagicMock()
+    locked_statements: list[object] = []
+    scalar_rows = iter([target_version, target, validation_job, golden])
+
+    def scalar(statement):
+        locked_statements.append(statement)
+        return next(scalar_rows)
+
+    def get(model, entity_id):
+        return {
+            (Project, project.id): project,
+            (Target, target.id): target,
+            (SpecVersion, spec.id): spec,
+            (CaseRow, case_id): case,
+        }.get((model, entity_id))
+
+    locked_session.scalar.side_effect = scalar
+    locked_session.get.side_effect = get
+    locked_session.scalars.return_value = [case_id]
+
+    context = load_guided_http_retry_context(
+        locked_session,
+        target_version.id,
+        lock=True,
+    )
+
+    assert context.dry_run_case_id == case_id
+    assert len(locked_statements) == 4
+    assert all("FOR UPDATE" in str(statement) for statement in locked_statements)
+
+
+@pytest.mark.parametrize(
+    "forbidden_field",
+    [
+        "headers",
+        "secret_ref",
+        "secret_header",
+        "supports_idempotency",
+        "declared_read_only",
+        "test_environment",
+        "auto_run_authorized",
+    ],
+)
+def test_retry_safe_target_fields_schema_forbids_sensitive_or_confirmation_fields(
+    forbidden_field: str,
+) -> None:
+    with pytest.raises(ValidationError):
+        GuidedHttpRetrySafeTargetFields.model_validate(
+            {
+                "preset": "generic_answer",
+                forbidden_field: "must-not-be-accepted",
+            }
+        )
+
+
+def test_failed_dry_run_retry_rejects_receipt_intent_hash_tamper() -> None:
+    session, project, _target, target_version, intent, case_id = _retry_contract(
+        state=TargetVersionState.VALIDATION_FAILED.value,
+    )
+    receipt = guided_http_run.failed_guided_http_run_receipt(
+        intent,
+        error_code="GUIDED_RUN_DRY_RUN_FAILED",
+    ).model_dump(mode="json")
+    receipt["intent_sha256"] = "f" * 64
+    target_version.last_validation = {
+        "schema_version": "agentproof.target-validation.v1",
+        "validation_no": 1,
+        "status": "FAILED",
+        "test_case_id": str(case_id),
+        "guided_run": receipt,
+    }
+    session.scalar_result = _retry_validation_job(
+        project=project,
+        target_version=target_version,
+        intent=intent,
+        case_id=case_id,
+        state=JobState.SUCCEEDED.value,
+    )
+
+    with pytest.raises(GuidedHttpRunError) as exc_info:
+        load_guided_http_retry_context(session, target_version.id)
+
+    assert exc_info.value.code == "GUIDED_RETRY_INTENT_MISMATCH"
+
+
+def test_failed_dry_run_retry_rechecks_golden_human_gate() -> None:
+    session, project, _target, target_version, intent, case_id = _retry_contract(
+        state=TargetVersionState.VALIDATION_FAILED.value,
+    )
+    receipt = guided_http_run.failed_guided_http_run_receipt(
+        intent,
+        error_code="GUIDED_RUN_DRY_RUN_FAILED",
+    )
+    target_version.last_validation = {
+        "schema_version": "agentproof.target-validation.v1",
+        "validation_no": 1,
+        "status": "FAILED",
+        "test_case_id": str(case_id),
+        "guided_run": receipt.model_dump(mode="json"),
+    }
+    session.scalar_result = _retry_validation_job(
+        project=project,
+        target_version=target_version,
+        intent=intent,
+        case_id=case_id,
+        state=JobState.DEAD.value,
+    )
+    golden = session.get(GoldenSetVersion, intent.golden_set_version_id)
+    golden.state = GoldenSetState.REVIEW_REQUIRED.value
+
+    with pytest.raises(GuidedHttpRunError) as exc_info:
+        load_guided_http_retry_context(session, target_version.id)
+
+    assert exc_info.value.code == "GUIDED_RUN_GOLDEN_NOT_APPROVED"
+
+
+def test_failed_launch_retry_is_bound_to_strict_baseline_report(
+    monkeypatch,
+) -> None:
+    baseline_run_id = uuid.uuid4()
+    session, project, target, target_version, intent, case_id = _retry_contract(
+        state=TargetVersionState.READY.value,
+        baseline_run_id=baseline_run_id,
+    )
+    launch_job_id = uuid.uuid4()
+    receipt = guided_http_run.queued_guided_http_run_receipt(
+        intent,
+        launch_job_id=launch_job_id,
+    )
+    target_version.last_validation = {
+        "schema_version": "agentproof.target-validation.v1",
+        "validation_no": 1,
+        "status": "SUCCEEDED",
+        "response_contract": True,
+        "read_only_or_mock": True,
+        "delivery_status": "DELIVERED",
+        "capabilities": ["usage.tokens"],
+        "guided_run": receipt.model_dump(mode="json"),
+    }
+    intent_sha256 = guided_http_run.guided_http_run_intent_sha256(intent)
+    dedupe_key = guided_http_run.hashlib.sha256(
+        (
+            f"{GUIDED_HTTP_RUN_OPERATION}:{intent.operation_id}:"
+            f"{intent_sha256}:v1"
+        ).encode("utf-8")
+    ).hexdigest()
+    failed_result = guided_http_run.failed_guided_http_run_result(
+        intent,
+        error_code="GUIDED_RUN_CREATE_PRECONDITION_FAILED",
+    )
+    job = SimpleNamespace(
+        id=launch_job_id,
+        workspace_id=project.workspace_id,
+        run_id=None,
+        kind=GUIDED_HTTP_RUN_JOB_KIND,
+        state=JobState.SUCCEEDED.value,
+        dedupe_key=dedupe_key,
+        payload_json={
+            "operation": GUIDED_HTTP_RUN_OPERATION,
+            "operation_id": str(intent.operation_id),
+            "intent_sha256": intent_sha256,
+            "target_version_id": str(target_version.id),
+            "baseline_run_id": str(baseline_run_id),
+            GUIDED_HTTP_RUN_INTENT_KEY: intent.model_dump(mode="json"),
+            GUIDED_HTTP_RUN_RESULT_KEY: failed_result.model_dump(mode="json"),
+        },
+    )
+    session.rows[(Job, job.id)] = job
+    session.scalar_result = _retry_validation_job(
+        project=project,
+        target_version=target_version,
+        intent=intent,
+        case_id=case_id,
+        state=JobState.SUCCEEDED.value,
+    )
+    observed: dict[str, object] = {}
+    baseline = GuidedHttpBaseline(
+        run=SimpleNamespace(
+            id=baseline_run_id,
+            golden_set_version_id=intent.golden_set_version_id,
+        ),
+        report_checksum="c" * 64,
+        evaluation_scope=intent.evaluation_scope,
+        selected_case_ids=intent.selected_case_ids,
+        selected_case_stable_keys=("case-001",),
+        golden_case_count=1,
+        limits=intent.limits,
+        gate_policy=intent.gate_policy,
+        enable_judge=intent.enable_judge,
+    )
+
+    def load_baseline(_session, **kwargs):
+        observed.update(kwargs)
+        return baseline
+
+    monkeypatch.setattr(
+        guided_http_run,
+        "load_guided_http_baseline",
+        load_baseline,
+    )
+
+    context = load_guided_http_retry_context(session, target_version.id)
+
+    assert context.failure_stage == "LAUNCH"
+    assert context.error_code == "GUIDED_RUN_CREATE_PRECONDITION_FAILED"
+    assert context.source_target_id == target.id
+    assert context.source_job_id == launch_job_id
+    assert context.dry_run_case_id == case_id
+    assert context.intent == intent
+    assert context.harness_binding == "BASELINE_REPORT_BOUND"
+    assert observed == {
+        "project_id": project.id,
+        "baseline_run_id": baseline_run_id,
+        "expected_golden_set_version_id": intent.golden_set_version_id,
+    }
+
+
+def test_failed_launch_retry_rejects_top_level_intent_hash_tamper() -> None:
+    session, project, _target, target_version, intent, case_id = _retry_contract(
+        state=TargetVersionState.READY.value,
+    )
+    launch_job_id = uuid.uuid4()
+    receipt = guided_http_run.queued_guided_http_run_receipt(
+        intent,
+        launch_job_id=launch_job_id,
+    )
+    target_version.last_validation = {
+        "schema_version": "agentproof.target-validation.v1",
+        "validation_no": 1,
+        "status": "SUCCEEDED",
+        "test_case_id": str(case_id),
+        "response_contract": True,
+        "read_only_or_mock": True,
+        "delivery_status": "DELIVERED",
+        "capabilities": ["usage.tokens"],
+        "guided_run": receipt.model_dump(mode="json"),
+    }
+    intent_sha256 = guided_http_run.guided_http_run_intent_sha256(intent)
+    dedupe_key = guided_http_run.hashlib.sha256(
+        (
+            f"{GUIDED_HTTP_RUN_OPERATION}:{intent.operation_id}:"
+            f"{intent_sha256}:v1"
+        ).encode("utf-8")
+    ).hexdigest()
+    failed_result = guided_http_run.failed_guided_http_run_result(
+        intent,
+        error_code="GUIDED_RUN_LAUNCH_DEAD",
+    )
+    job = SimpleNamespace(
+        id=launch_job_id,
+        workspace_id=project.workspace_id,
+        run_id=None,
+        kind=GUIDED_HTTP_RUN_JOB_KIND,
+        state=JobState.DEAD.value,
+        dedupe_key=dedupe_key,
+        payload_json={
+            "operation": GUIDED_HTTP_RUN_OPERATION,
+            "operation_id": str(intent.operation_id),
+            "intent_sha256": "e" * 64,
+            "target_version_id": str(target_version.id),
+            "baseline_run_id": None,
+            GUIDED_HTTP_RUN_INTENT_KEY: intent.model_dump(mode="json"),
+            GUIDED_HTTP_RUN_RESULT_KEY: failed_result.model_dump(mode="json"),
+        },
+    )
+    session.rows[(Job, job.id)] = job
+    session.scalar_result = _retry_validation_job(
+        project=project,
+        target_version=target_version,
+        intent=intent,
+        case_id=case_id,
+        state=JobState.SUCCEEDED.value,
+    )
+
+    with pytest.raises(GuidedHttpRunError) as exc_info:
+        load_guided_http_retry_context(session, target_version.id)
+
+    # The shared progress resolver rejects the split-brain Job before the retry
+    # context can be returned.
+    assert exc_info.value.code == "GUIDED_RUN_LAUNCH_JOB_MISMATCH"

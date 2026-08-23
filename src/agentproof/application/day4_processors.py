@@ -18,6 +18,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hmac import compare_digest
 from typing import Any
 
 from pydantic import ValidationError
@@ -43,7 +44,7 @@ from agentproof.adapters.judges import (
     validate_decision_for_request,
 )
 from agentproof.application.run_events import append_run_event
-from agentproof.domain.checksums import canonical_sha256
+from agentproof.domain.checksums import canonical_sha256, case_contract_checksum
 from agentproof.domain.enums import (
     CaseExecutionState,
     CaseOutcome,
@@ -78,6 +79,10 @@ JUDGE_JOB_KIND = "run_judge"
 EVALUATION_JOB_KINDS = (CHECKER_JOB_KIND, JUDGE_JOB_KIND)
 CHECKER_STAGE_VERSION = "run_checkers-day4-v1"
 JUDGE_STAGE_VERSION = "run_judge-day4-v1"
+DAY4_DATA_CONTRACT_ERROR_CODE = "DATA_CONTRACT"
+_DAY4_DATA_CONTRACT_ERROR_DETAIL = (
+    "frozen TestCase contract does not match the Evaluation Run"
+)
 
 _EVALUATION_EVENT_NAMESPACE = uuid.UUID("563ccf68-9b0f-47ed-9b3e-1afc07a5ac51")
 _PROVISIONAL_OUTCOMES = {
@@ -100,6 +105,14 @@ _DEFAULT_SEMANTIC_LEVELS = (
 
 class Day4ContractError(RuntimeError):
     """A frozen Job, Run, Case or provider result violates the P0 contract."""
+
+
+class Day4DataContractError(Day4ContractError):
+    """A current TestCase no longer matches its frozen Run contract."""
+
+
+class JudgeRuntimeUnavailableError(Day4ContractError):
+    """No safe Judge runtime is available for a semantic evaluation Job."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +173,13 @@ class JudgeValue:
 
 
 def _safe_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, Day4DataContractError):
+        return DAY4_DATA_CONTRACT_ERROR_CODE, _DAY4_DATA_CONTRACT_ERROR_DETAIL
+    if isinstance(exc, JudgeRuntimeUnavailableError):
+        return (
+            "JUDGE_PROVIDER_UNAVAILABLE",
+            "configured Judge provider is unavailable",
+        )
     code = re.sub(r"[^A-Z0-9_]+", "_", type(exc).__name__.upper())[:100]
     if isinstance(exc, Day4ContractError):
         return code or "DAY4_CONTRACT_ERROR", str(exc)[:1_000]
@@ -210,6 +230,73 @@ def _case_mapping(case: TestCase) -> dict[str, Any]:
         "checker_plan": list(case.checker_plan),
         "rubric": list(case.rubric),
     }
+
+
+def _validate_frozen_case_binding(
+    *,
+    job: Job,
+    payload: Mapping[str, Any],
+    run: EvaluationRun,
+    execution: CaseExecution,
+    case: TestCase,
+) -> None:
+    """Fail closed when a Day 4 Job no longer names its frozen Case.
+
+    Day 4 evaluates current database rows, so immutable-version enforcement
+    must be verified before either deterministic Checker code or a Judge
+    provider sees those rows.  The error intentionally carries neither Case
+    content nor expected/actual hashes.
+    """
+
+    snapshot = dict(run.frozen_snapshot)
+    selected = snapshot.get("selected_case_stable_keys")
+    contracts = snapshot.get("case_contract_sha256")
+    expected_stage = (
+        CHECKER_STAGE_VERSION
+        if job.kind == CHECKER_JOB_KIND
+        else JUDGE_STAGE_VERSION
+        if job.kind == JUDGE_JOB_KIND
+        else None
+    )
+    selected_valid = (
+        isinstance(selected, list)
+        and bool(selected)
+        and all(isinstance(value, str) and bool(value) for value in selected)
+        and len(selected) == len(set(selected))
+    )
+    contracts_valid = (
+        isinstance(contracts, Mapping)
+        and selected_valid
+        and set(contracts) == set(selected)
+    )
+    expected_hash = (
+        contracts.get(case.stable_key) if contracts_valid else None
+    )
+    binding_valid = (
+        expected_stage is not None
+        and job.run_id == run.id
+        and str(payload.get("operation")) == job.kind
+        and str(payload.get("run_id")) == str(run.id)
+        and str(payload.get("case_execution_id")) == str(execution.id)
+        and str(payload.get("test_case_id")) == str(case.id)
+        and payload.get("stage_version") == expected_stage
+        and execution.run_id == run.id
+        and execution.test_case_id == case.id
+        and case.golden_set_version_id == run.golden_set_version_id
+        and snapshot.get("schema_version") == "agentproof.run-snapshot.v1"
+        and snapshot.get("golden_set_version_id")
+        == str(run.golden_set_version_id)
+        and selected_valid
+        and case.stable_key in selected
+        and contracts_valid
+        and isinstance(expected_hash, str)
+        and re.fullmatch(r"[0-9a-f]{64}", expected_hash) is not None
+    )
+    if not binding_valid or not compare_digest(
+        expected_hash,
+        case_contract_checksum(case),
+    ):
+        raise Day4DataContractError(_DAY4_DATA_CONTRACT_ERROR_DETAIL)
 
 
 def _trace_mapping(event: TraceEventRecord) -> dict[str, Any]:
@@ -274,6 +361,13 @@ def _load_checker_bundle(
             or execution.processing_state != CaseExecutionState.CAPTURED.value
         ):
             raise Day4ContractError("run_checkers Job is outside the CHECKING/CAPTURED stage")
+        _validate_frozen_case_binding(
+            job=job,
+            payload=payload,
+            run=run,
+            execution=execution,
+            case=case,
+        )
         events = tuple(
             _trace_mapping(event)
             for event in session.scalars(
@@ -393,7 +487,10 @@ def _transition_execution(
         entity_id=execution.id,
         before_state=previous.value,
         after_state=execution.processing_state,
-        details={"outcome": outcome.value if outcome is not None else None},
+        details={
+            "outcome": outcome.value if outcome is not None else None,
+            "error_code": error_code,
+        },
     )
 
 
@@ -1124,6 +1221,13 @@ def _load_judge_bundle(
             or execution.processing_state != CaseExecutionState.EVALUATING.value
         ):
             raise Day4ContractError("run_judge Job is outside JUDGING/EVALUATING")
+        _validate_frozen_case_binding(
+            job=job,
+            payload=payload,
+            run=run,
+            execution=execution,
+            case=case,
+        )
         model_parameters = _validate_runtime_snapshot(run, runtime)
         case_input = _case_mapping(case)
         rubrics = _semantic_rubrics(case_input)
@@ -1550,6 +1654,17 @@ def mark_dead_evaluation_resource(session: Any, job: Job, actor_id: str) -> None
             }
             else CaseOutcome.EVALUATOR_ERROR
         )
+        terminal_error_code = (
+            job.last_error_code
+            if job.last_error_code
+            in {
+                DAY4_DATA_CONTRACT_ERROR_CODE,
+                "JUDGE_PROVIDER_UNAVAILABLE",
+            }
+            else "CHECKER_JOB_DEAD"
+            if job.kind == CHECKER_JOB_KIND
+            else "JUDGE_JOB_DEAD"
+        )
         _transition_execution(
             session,
             execution=execution,
@@ -1557,9 +1672,7 @@ def mark_dead_evaluation_resource(session: Any, job: Job, actor_id: str) -> None
             actor_id=actor_id,
             target=CaseExecutionState.TERMINAL,
             outcome=outcome,
-            error_code=(
-                "CHECKER_JOB_DEAD" if job.kind == CHECKER_JOB_KIND else "JUDGE_JOB_DEAD"
-            ),
+            error_code=terminal_error_code,
             action="case_execution.evaluator_failed",
         )
     append_run_event(
@@ -1570,6 +1683,7 @@ def mark_dead_evaluation_resource(session: Any, job: Job, actor_id: str) -> None
             "case_execution_id": str(execution.id),
             "job_kind": job.kind,
             "outcome": execution.outcome,
+            "error_code": execution.error_code,
         },
     )
     if run.state == EvaluationRunState.CANCEL_REQUESTED.value:
@@ -1604,13 +1718,14 @@ def _record_failure(*, job_id: uuid.UUID, owner: str, exc: Exception) -> None:
             owner=owner,
             error_code=error_code,
             error_detail=error_detail,
+            retryable=not isinstance(exc, JudgeRuntimeUnavailableError),
         )
         if job.state == JobState.DEAD.value:
             mark_dead_evaluation_resource(session, job, owner)
 
 
 async def process_one_evaluation_job(
-    *, owner: str, judge_runtime: JudgeRuntime
+    *, owner: str, judge_runtime: JudgeRuntime | None
 ) -> bool:
     leased = await asyncio.to_thread(_lease, owner)
     if leased is None:
@@ -1643,6 +1758,10 @@ async def process_one_evaluation_job(
                 owner=owner,
             )
         elif kind == JUDGE_JOB_KIND:
+            if judge_runtime is None:
+                raise JudgeRuntimeUnavailableError(
+                    "configured Judge provider is unavailable"
+                )
             bundle = await asyncio.to_thread(
                 _load_judge_bundle,
                 job_id=job_id,

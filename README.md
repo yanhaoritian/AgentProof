@@ -19,16 +19,35 @@ AgentProof 是面向文本型 RAG / 工具调用 Agent 的验收与回归系统�
 
 需要 Docker Desktop / Docker Compose v2。默认配置使用离线 `template` provider，不需要 API key。
 
-### 日常体验：一个按钮
+### 本地启动：一条命令
 
-如果当前数据库已经有一次通过正式 Human Gate 的内置 Demo 收据，只需启动服务：
+日常本地使用不再需要先复制 `.env` 或手工组合 Compose 参数：
 
 ```powershell
-if (!(Test-Path .env)) { Copy-Item .env.example .env }
-docker compose -p agentproof -f docker-compose.yml up --build -d --wait
+.\scripts\local-up.ps1
 ```
 
-打开 <http://127.0.0.1:8000/>，点击“**一键运行内置 Demo**”。系统会自动：
+脚本只生成一个被 Git 忽略、且不含 Secret 的本地 Target policy；应用镜像只构建一次，然后迁移数据库、重建各角色并核对同一镜像 provenance。已有 `agentproof` PostgreSQL 与 Artifact 命名卷会保留。脚本会拒绝继承测试数据库、E2E、Compose、provider、Target Secret 等进程级覆盖，也不会接收、使用、写入或打印 API key/Target Secret。成功后直接打开提示中的 <http://127.0.0.1:8000/ui/test-my-agent> 即可。
+
+启动成功不再只表示 API 端口可访问。`/health/ready` 会同时确认数据库以及 `worker-control`、`worker-runner`、`scheduler` 三个后台角色仍在线，并与当前代码、镜像和非密钥兼容配置一致。启动脚本最多等待 120 秒；若角色缺失、过期或不兼容，会停止并只显示脱敏的角色状态，不会无限等待或输出密钥、Endpoint、PID、主机名和内部指纹。
+
+如果已经知道自己的测试 Endpoint，可让启动脚本同时生成明确的 Host 与 Port 白名单集合：
+
+```powershell
+# 经授权的远程 HTTPS 测试环境
+.\scripts\local-up.ps1 -TargetEndpoint https://agent-test.example/invoke
+
+# 宿主机上的只读/Mock Agent；HTTP 或命名私网必须显式确认
+.\scripts\local-up.ps1 `
+  -TargetEndpoint http://host.docker.internal:8080/invoke `
+  -AllowPrivateHttp
+```
+
+`-TargetEndpoint` 拒绝 userinfo、query、fragment、loopback、Metadata、私网 IP literal、混合 DNS 与非法 Host/Port；保存和每次实际调用前仍会由应用的统一 SSRF Validator 再校验。这个参数只配置连通策略，不会启动、导入或执行你的 Agent 代码。
+
+### 日常体验：一个按钮
+
+如果当前数据库已经有一次通过正式 Human Gate 的内置 Demo 收据，本地启动后打开 <http://127.0.0.1:8000/>，点击“**一键运行内置 Demo**”。系统会自动：
 
 1. 严格复核历史 publication、Fixture/Golden checksum、HUMAN approval audit、Good/Faulty Target 身份和报告 Artifact；
 2. 通过既有 PostgreSQL 租约队列运行 Faulty baseline；
@@ -69,19 +88,9 @@ Runner 在 Docker 容器中发请求，因此 Endpoint 取决于 Agent 所在位
 | Windows / macOS 宿主机 | `http://host.docker.internal:8080/invoke` | 使用 Docker Desktop 的宿主机命名地址；不要写 `localhost` |
 | 远程测试环境 | `https://agent-test.example/invoke` | 使用经授权的公网 HTTPS 测试域名，不要填写生产接口 |
 
-这三种 URL 都只是格式示例，不能绕过白名单。远程 HTTPS 通常只需把精确 Host 与 Port 加到 `.env` 的 `ALLOWED_TARGET_HOSTS`、`ALLOWED_TARGET_PORTS`。命名的本地 HTTP / 私网服务还必须同时进入仅开发环境有效的 `ALLOWED_HTTP_TARGET_HOSTS`、`ALLOWED_PRIVATE_TARGET_HOSTS`。修改 `.env` 后重新启动 Compose。`ALLOW_HTTP_TARGETS=true` 是更宽的开发开关，日常接入优先使用前述窄白名单。
+这三种 URL 都只是格式示例，不能绕过白名单。远程 HTTPS 或宿主机服务优先使用上方 `scripts/local-up.ps1 -TargetEndpoint ...`，让脚本生成并应用被 Git 忽略的非敏感窄策略；不要用 `docker compose restart`，因为它不会重新读取环境配置。命名的本地 HTTP / 私网服务还必须显式传入 `-AllowPrivateHttp`。`ALLOW_HTTP_TARGETS=true` 是更宽的开发开关，日常接入不需要开启。
 
-例如，Agent 在宿主机 `8080` 端口时，可在保留现有 Demo 项的基础上追加：
-
-```dotenv
-ALLOWED_TARGET_HOSTS=demo-agent,paperpilot-test,demo-http-target,host.docker.internal
-ALLOWED_TARGET_PORTS=443,8080,8081
-ALLOWED_HTTP_TARGET_HOSTS=demo-http-target,host.docker.internal
-ALLOWED_PRIVATE_TARGET_HOSTS=demo-http-target,host.docker.internal
-ALLOW_HTTP_TARGETS=false
-```
-
-同一 Docker 网络的 `my-agent` 也按相同方式加入四个窄白名单字段；公网 HTTPS Host 不要加入 HTTP/private 例外。
+若 Agent 在另一个 Docker 网络，除生成 Host/Port 策略外，还需由维护者把**已经运行的测试服务**与 AgentProof 的 API/Runner 接入同一个明确网络；AgentProof 不会构建或执行该服务的代码。公网 HTTPS Host 不应进入 HTTP/private 例外。
 
 保存时和每次调用前都会重新执行统一 SSRF 校验；loopback、Metadata、特殊用途地址、混合/重绑定 DNS、未授权私网、redirect、URL userinfo、query 和 fragment 都会被拒绝。首版只发送 `POST` JSON，不执行 SDK、脚本、模板或任意代码。认证只能选择 `env:AGENTPROOF_TARGET_SECRET_*` 引用，表单不接收或回显明文密钥。Endpoint 必须是已授权、只读或 Mock 的测试环境，不得包含真实用户数据或生产 Trace。
 
@@ -122,9 +131,11 @@ Endpoint、Header、Secret Ref 和 Secret 值不会从 baseline 复制或回显�
 #### 失败后怎么继续
 
 - 表单校验失败时，只保留通过结构校验且不含 credential-like 内容的名称、Endpoint 和 Mapping；Header、Secret Ref、Secret Header 与确认勾选会清空。
-- Dry Run 失败时不会创建正式 Run。根据页面显示的合同、证据或安全错误修正配置，并创建新的不可变 TargetVersion。
+- Dry Run 或正式 Run 启动失败时，进度页提供“保留原测试口径，创建修正版本”。服务器从失败 Job 精确恢复并复核原 Golden/checksum、Dry Run Case、SMOKE/FULL、Case IDs、预算、Gate、Judge 开关和 baseline；浏览器不能改写这些字段。只需修正 Endpoint、Mapping、版本元数据和新的认证引用。
+- 旧 TargetVersion 始终保持不变；修正会在同一 Target 下创建新版本。Header、Secret Ref、Secret Header、幂等声明及三个安全确认不会从失败版本复制或回显，必须重新填写/确认。
 - Dry Run 成功但后续启动失败时，成功的 Dry Run 证据仍保留；失败页不会为了掩盖启动问题而重复调用 Agent。
 - 关闭进度页不会取消任务。进度页自动刷新；Run 页使用持久化 SSE 游标，断线后可重连，并会继续显示 Checker、Judge、归因和报告阶段，不用把“输出已捕获”误认为报告已完成。
+- 若必需的后台角色缺失、过期或配置不一致，进度页会停止自动轮询并给出具体角色提示；任务仍保存在 PostgreSQL，恢复服务后手工点击“重新检查”即可，不要重复提交同一个测试。
 - 已完成 Run 的可安全重试失败项会创建一个新的子 Run；源 Run、原始自动结果和已冻结报告不会被原位修改。
 
 Advanced 区域可调整超时、总 Token 预算、Judge 和确定性 Gate；一页接入当前并发固定为已实现的 1。界面不会显示未测量的百分比进度，而是显示持久化状态机阶段和已捕获 Case 数。
@@ -141,7 +152,7 @@ $env:OPENAI_API_KEY = "<runtime-only-secret>"
 docker compose -p agentproof -f docker-compose.yml up --build -d --wait
 ```
 
-Compose 会把 provider、model 和非密钥 Base URL 作为 control 配置提供给 API 与 Runner，使它们能计算同一个 keyless descriptor；Run 只冻结 endpoint hash，不保存原始 URL。实际 Judge 外呼和 `OPENAI_API_KEY` 只存在于 `worker-control`。Control Worker 启动和每次 Judge 外呼前都会校验运行时 descriptor 与 Run 快照，配置不一致时在网络调用前失败关闭。原始 Base URL、密钥和 Authorization 不写入 Run、Job、Audit 或报告。
+Compose 会把 provider、model 和非密钥 Base URL 作为 control 配置提供给 API 与 Runner，使它们能计算同一个 keyless descriptor；Run 只冻结 endpoint hash，不保存原始 URL。实际 Judge 外呼和 `OPENAI_API_KEY` 只存在于 `worker-control`。Control Worker 启动和每次 Judge 外呼前都会校验运行时 descriptor 与 Run 快照，配置不一致时在网络调用前失败关闭。原始 Base URL、密钥和 Authorization 不写入 Run、Job、Audit 或报告。外部 Judge 密钥缺失时，Control Worker 仍会继续处理规则、归因和报告；需要 Judge 的 Job 会以固定、脱敏的 provider-unavailable 错误收敛，而关闭 Judge 的 Run 仍可完成。
 
 Judge 只处理带语义 Rubric 且证据足够的 Case，输出必须通过 Schema 并引用冻结 Evidence IDs；Critical Gate 仍由确定性代码计算。新的外部 evaluator fingerprint 在没有真实人工校准时保持 `NOT_MEASURED`，因此报告会降级为 `NEEDS_REVIEW`，不会把一次模型打分包装成自动发布结论。
 

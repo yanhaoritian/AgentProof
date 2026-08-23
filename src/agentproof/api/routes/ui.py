@@ -64,6 +64,7 @@ from agentproof.infrastructure.db.models import (
     Target,
     TargetVersion,
 )
+from agentproof.security.identifiers import new_opaque_machine_identifier
 
 
 router = APIRouter(tags=["ui"])
@@ -71,6 +72,12 @@ template_root = Path(__file__).resolve().parents[4] / "web" / "templates"
 static_root = Path(__file__).resolve().parents[4] / "web" / "static"
 templates = Jinja2Templates(directory=template_root)
 templates.env.autoescape = select_autoescape(enabled_extensions=("html", "xml"), default=True)
+templates.env.policies["json.dumps_kwargs"] = {
+    **templates.env.policies.get("json.dumps_kwargs", {}),
+    # Human Gate reviewers must be able to read Chinese case content directly.
+    # Jinja's tojson filter still escapes HTML-significant characters.
+    "ensure_ascii": False,
+}
 _static_hasher = hashlib.sha256()
 for _static_name in ("app.css", "app.js"):
     _static_hasher.update(_static_name.encode("utf-8"))
@@ -145,7 +152,7 @@ def _idempotency_key(request: Request, form_value: str | None = None) -> str:
     return (
         request.headers.get("Idempotency-Key")
         or form_value
-        or f"ui-{uuid.uuid4()}"
+        or new_opaque_machine_identifier("ui")
     )
 
 
@@ -159,6 +166,8 @@ def _split_lines(value: str) -> list[str]:
 
 _HTTP_ONBOARDING_FLOW = "http"
 _QUICK_CONNECT_RETURN_TO = "quick-connect"
+_GUIDED_HTTP_RUN_RECEIPT_SCHEMA = "agentproof.guided-http-run-receipt.v1"
+_GUIDED_HTTP_RESUMABLE_STATUSES = frozenset({"VALIDATING", "QUEUED", "FAILED"})
 
 
 def _http_onboarding_context(
@@ -189,6 +198,105 @@ def _target_setup_url(project_id: uuid.UUID | str, spec: object | None) -> str:
     return f"/ui/projects/{project_id}/targets"
 
 
+def _entity_activity_at(entity: object | None) -> object | None:
+    if entity is None:
+        return None
+    return getattr(entity, "updated_at", None) or getattr(entity, "created_at", None)
+
+
+def _resumable_guided_http_version(
+    target_versions: list[TargetVersion],
+    run: EvaluationRun | None,
+) -> tuple[TargetVersion, str] | None:
+    """Resolve only the newest persisted guided attempt for project recovery.
+
+    A completed older Run must not hide a newer Dry Run or launch failure.  In
+    the opposite direction, the immutable guided receipt remains on the Target
+    after launch, so a newer formal Run must take precedence over that receipt.
+    """
+
+    candidates: list[tuple[TargetVersion, str]] = []
+    for version in target_versions:
+        validation = getattr(version, "last_validation", None)
+        if not isinstance(validation, dict):
+            continue
+        receipt = validation.get("guided_run")
+        if not isinstance(receipt, dict):
+            continue
+        status_code = receipt.get("status")
+        if (
+            receipt.get("schema_version") == _GUIDED_HTTP_RUN_RECEIPT_SCHEMA
+            and status_code in _GUIDED_HTTP_RESUMABLE_STATUSES
+            and receipt.get("target_version_id") == str(version.id)
+        ):
+            candidates.append((version, str(status_code)))
+    if not candidates:
+        return None
+    newest_version, status_code = max(
+        candidates,
+        key=lambda item: (
+            _entity_activity_at(item[0]),
+            str(item[0].id),
+        ),
+    )
+    run_target_version_id = getattr(run, "target_version_id", None)
+    if run_target_version_id == newest_version.id:
+        return None
+    if status_code in {"VALIDATING", "QUEUED"}:
+        return newest_version, status_code
+
+    run_activity_at = _entity_activity_at(run)
+    version_activity_at = _entity_activity_at(newest_version)
+    newer_target_activity = max(
+        (
+            activity
+            for version in target_versions
+            if version.id != newest_version.id
+            for activity in (_entity_activity_at(version),)
+            if activity is not None
+        ),
+        default=None,
+    )
+    if (
+        version_activity_at is not None
+        and (
+            (run_activity_at is not None and run_activity_at >= version_activity_at)
+            or (
+                newer_target_activity is not None
+                and newer_target_activity >= version_activity_at
+            )
+        )
+    ):
+        return None
+    return newest_version, str(status_code)
+
+
+def _guided_resume_has_priority(
+    guided_resume: tuple[TargetVersion, str] | None,
+    *,
+    spec: SpecVersion | None,
+    golden_set: GoldenSetVersion | None,
+) -> bool:
+    if guided_resume is None:
+        return False
+    version, status_code = guided_resume
+    if status_code in {"VALIDATING", "QUEUED"}:
+        return True
+    guided_activity = _entity_activity_at(version)
+    later_configuration = max(
+        (
+            activity
+            for activity in (
+                _entity_activity_at(spec),
+                _entity_activity_at(golden_set),
+            )
+            if activity is not None
+        ),
+        default=None,
+    )
+    return later_configuration is None or guided_activity >= later_configuration
+
+
 def _project_progress(
     project: Project,
     *,
@@ -206,11 +314,34 @@ def _project_progress(
     explicit state machines.
     """
 
+    guided_resume = _resumable_guided_http_version(target_versions, run)
+    guided_has_priority = _guided_resume_has_priority(
+        guided_resume,
+        spec=spec,
+        golden_set=golden_set,
+    )
+
     if spec is None:
         stage = "定义验收标准"
         stage_detail = "尚未录入 Spec"
         continue_label = "录入 Spec"
         continue_url = f"/ui/projects/{project.id}/spec-versions/new"
+    elif guided_has_priority:
+        assert guided_resume is not None
+        guided_version, guided_status = guided_resume
+        if guided_status == "VALIDATING":
+            stage = "验证待测 Agent"
+            stage_detail = "单例 Dry Run 正在后台执行"
+            continue_label = "查看自动测试进度"
+        elif guided_status == "QUEUED":
+            stage = "启动评测"
+            stage_detail = "Dry Run 已收敛，正式 Run 正在幂等创建"
+            continue_label = "查看自动测试进度"
+        else:
+            stage = "修正接入配置"
+            stage_detail = "自动测试已安全停止，等待修正后创建新版本"
+            continue_label = "查看失败原因并重试"
+        continue_url = f"/ui/guided-http/{guided_version.id}"
     elif spec.status != "CONFIRMED":
         stage = "定义验收标准"
         stage_detail = f"Spec v{spec.version_no} · {spec.status}"
@@ -450,7 +581,7 @@ def _spec_context(
         "generate_cases_url": f"/ui/spec-versions/{spec.id}/case-generation",
         "add_capability_url": f"/ui/spec-versions/{spec.id}/capabilities",
         "spec_edit_url": f"/ui/spec-versions/{spec.id}",
-        "idempotency_key": f"ui-spec-{uuid.uuid4()}",
+        "idempotency_key": new_opaque_machine_identifier("ui-spec"),
         "form_errors": errors or [],
         **onboarding,
     }
@@ -616,8 +747,12 @@ def landing_page(request: Request) -> HTMLResponse:
         request,
         "home.html",
         {
-            "quick_demo_generation_id": uuid.uuid4().hex,
-            "quick_demo_idempotency_key": f"quick-demo-ui-{uuid.uuid4().hex}",
+            "quick_demo_generation_id": new_opaque_machine_identifier(
+                "quick-demo-generation"
+            ),
+            "quick_demo_idempotency_key": new_opaque_machine_identifier(
+                "quick-demo-ui"
+            ),
             "nav_items": [
                 {"label": "首页", "url": "/", "current": True},
                 {"label": "快速体验", "url": "/ui/quick-demo", "current": False},
@@ -681,7 +816,7 @@ def project_form(
         "projects/new.html",
         {
             "create_project_url": "/ui/projects",
-            "idempotency_key": f"ui-project-{uuid.uuid4()}",
+            "idempotency_key": new_opaque_machine_identifier("ui-project"),
             **onboarding,
             "nav_items": [
                 {"label": "项目", "url": "/ui/projects", "current": False},
@@ -726,7 +861,7 @@ def new_spec_page(
             "project_url": "/ui/projects",
             "values": {"target_source": target_source, "quality_dimensions": []},
             "save_spec_url": f"/ui/projects/{project.id}/spec-versions",
-            "idempotency_key": f"ui-spec-{uuid.uuid4()}",
+            "idempotency_key": new_opaque_machine_identifier("ui-spec"),
             **onboarding,
         },
     )
@@ -782,7 +917,7 @@ def create_project_from_form(
                     "quality_dimensions": [],
                 },
                 "save_spec_url": f"/ui/projects/{project_id}/spec-versions",
-                "idempotency_key": f"ui-spec-{uuid.uuid4()}",
+                "idempotency_key": new_opaque_machine_identifier("ui-spec"),
                 **onboarding,
             },
         )
@@ -792,7 +927,8 @@ def create_project_from_form(
             "projects/new.html",
             {
                 "create_project_url": "/ui/projects",
-                "idempotency_key": idempotency_key or f"ui-project-{uuid.uuid4()}",
+                "idempotency_key": idempotency_key
+                or new_opaque_machine_identifier("ui-project"),
                 "values": values,
                 "form_errors": [str(exc)],
                 **onboarding,
@@ -851,7 +987,8 @@ def create_spec_from_form(
                 "project_id": str(project_id),
                 "project_name": project.name if project else "当前项目",
                 "save_spec_url": f"/ui/projects/{project_id}/spec-versions",
-                "idempotency_key": idempotency_key or f"ui-spec-{uuid.uuid4()}",
+                "idempotency_key": idempotency_key
+                or new_opaque_machine_identifier("ui-spec"),
                 "values": {
                     "prd_text": prd_text,
                     "quality_dimensions": quality_dimensions or [],

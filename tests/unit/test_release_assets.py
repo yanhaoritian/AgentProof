@@ -140,6 +140,9 @@ def test_compose_secrets_and_egress_are_role_scoped() -> None:
     assert "control:\n    internal: true" in base
     assert "data:\n    internal: true" in base
     assert "demo-target:\n    internal: true" in base
+    api_healthcheck = _service_block(base, "api")
+    assert "http://localhost:8000/health/ready" in api_healthcheck
+    assert "http://localhost:8000/health/live" not in api_healthcheck
 
     public_control_service = _service_block(public, "worker-control")
     public_runner_service = _service_block(public, "worker-runner")
@@ -321,6 +324,110 @@ def test_compose_entrypoints_pin_project_and_files() -> None:
     ]
     assert public_calls
     assert all("docker compose @composeArgs" in line for line in public_calls)
+    assert "--wait-timeout 180" in public_up
+
+
+def test_local_up_is_one_build_secret_free_and_fail_closed() -> None:
+    script = _read("scripts/local-up.ps1")
+    overlay = _read("ops/local-up.override.yml")
+
+    parameter_block = script[: script.index(")\n\n$ErrorActionPreference")]
+    assert "[string]$TargetEndpoint" in parameter_block
+    assert "[switch]$AllowPrivateHttp" in parameter_block
+    for forbidden_parameter in ("Secret", "Credential", "ApiKey", "Token"):
+        assert forbidden_parameter not in parameter_block
+
+    assert '".env.agentproof-local-policy"' in script
+    assert "git check-ignore --quiet -- $policyEnv" in script
+    assert '"--env-file", $policyEnv' in script
+    assert '"-p", "agentproof"' in script
+    assert '"-f", $baseCompose' in script
+    assert '"-f", $localOverlay' in script
+    assert "build: !reset null" in overlay
+    assert "image: ${AGENTPROOF_APP_IMAGE:-agentproof-app:local}" in overlay
+    assert overlay.count('"host.docker.internal:host-gateway"') == 2
+
+    for ambient_conflict in (
+        "DATABASE_URL",
+        "ARTIFACT_ROOT",
+        "AGENTPROOF_E2E",
+        "AGENTPROOF_E2E_BASE_URL",
+        "COMPOSE_PROJECT_NAME",
+        "COMPOSE_FILE",
+        "COMPOSE_PROFILES",
+        "COMPOSE_ENV_FILES",
+    ):
+        assert f'"{ambient_conflict}"' in script
+    assert "^AGENTPROOF_TARGET_SECRET_[A-Z0-9_]+$" in script
+    assert "no value was used or printed" in script
+
+    endpoint_validation = script.index("function Get-TargetEndpointPolicy")
+    policy_write = script.index("Set-LocalPolicyEnv $policyEnv $endpointPolicy")
+    docker_build = script.index("docker compose @composeArgs build api")
+    migration = script.index("docker compose @composeArgs run --rm --no-deps migrate")
+    app_start = script.index(
+        "docker compose @composeArgs up --no-build --detach --wait --wait-timeout 120 "
+        "--force-recreate --no-deps api"
+    )
+    readiness = script.index('Uri "http://127.0.0.1:8000/health/ready"')
+    final_link = script.index(
+        "http://127.0.0.1:8000/ui/test-my-agent", readiness
+    )
+    assert endpoint_validation < policy_write < docker_build < migration < app_start
+    assert app_start < readiness < final_link
+    assert script.count("--wait-timeout 120") == 2
+    assert script.count("docker compose @composeArgs build api") == 1
+    assert "build api demo-http-target" not in script
+
+    for rejected_component in (
+        "TargetEndpoint cannot contain whitespace, a backslash, query, or fragment",
+        "TargetEndpoint cannot contain user info",
+        "TargetEndpoint port must be an integer from 1 through 65535",
+        "Private Target endpoints must use a named service identity",
+        "TargetEndpoint DNS mixes private and non-private addresses",
+        "HTTP or named private Targets require the explicit -AllowPrivateHttp",
+    ):
+        assert rejected_component in script
+    assert '"ALLOW_HTTP_TARGETS=false"' in script
+    assert '$canonicalHost -ceq "host.docker.internal"' in script
+    assert "runtime SSRF validator" in script
+    assert "API and Runner resolved different Target policies" in script
+    assert "API and Runner must not receive provider credentials" in script
+    assert '"CASEGEN_PROVIDER=template"' in script
+    assert '"JUDGE_PROVIDER=template"' in script
+    assert "OPENAI_API_KEY=" not in script
+    assert "Read-Host" not in script
+    assert "Start-Process" not in script
+
+
+def test_startup_readiness_waits_are_bounded_and_diagnostics_are_allowlisted() -> None:
+    local = _read("scripts/local-up.ps1")
+    public = _read("scripts/public-up.ps1")
+
+    assert local.count("--wait-timeout 120") == 2
+    assert "--wait-timeout 180" in public
+    for script in (local, public):
+        start = script.index("function Write-SafeRuntimeRoleDiagnostics")
+        end = script.index("\nfunction ", start + 1)
+        diagnostic = script[start:end]
+        assert 'exec -T api python -c $probe' in diagnostic
+        assert "ConvertFrom-Json -ErrorAction Stop" in diagnostic
+        assert '@("worker-control", "worker-runner", "scheduler")' in diagnostic
+        assert "casegen_provider" in diagnostic
+        assert "judge_provider" in diagnostic
+        assert "Write-Warning $payloadText" not in diagnostic
+        assert "expected_fingerprint" not in diagnostic
+        assert "observed_fingerprints" not in diagnostic
+        assert "capability_masks" not in diagnostic
+        for sensitive_name in (
+            "TargetEndpoint",
+            "PUBLIC_BASE_URL",
+            "OPENAI_API_KEY",
+            "SHARE_SIGNING_KEY",
+            "application_name",
+            ".pid",
+        ):
+            assert sensitive_name not in diagnostic
 
 
 def test_demo_requires_available_sample_marker_and_restrictive_csp() -> None:
@@ -428,9 +535,14 @@ def test_backup_rejects_runtime_sources_that_do_not_match_dump_and_archive() -> 
 
 def test_browser_e2e_uses_one_pinned_application_image() -> None:
     script = _read("scripts/test-e2e.ps1")
+    overlay = _read("tests/e2e/docker-compose.e2e.yml")
+    fixture = _read("tests/e2e/seed_guided_fixture.py")
 
     assert '"agentproof-e2e-$PID-$runSuffix"' in script
     assert '"--project-name", $e2eProjectName' in script
+    assert '"--file", $e2eComposeFile' in script
+    assert "agentproof_test_e2e" in overlay
+    assert "agentproof_test_e2e" in script
     assert '"AGENTPROOF_GATEWAY_PORT" = [string]$gatewayPort' in script
     assert '"AGENTPROOF_APP_IMAGE" = "agentproof-app:$e2eProjectName"' in script
     assert '@("build", "api", "demo-http-target")' in script
@@ -444,6 +556,12 @@ def test_browser_e2e_uses_one_pinned_application_image() -> None:
     assert '@("migrate", "api", "worker-control", "worker-runner", "scheduler")' in script
     assert "configuredImage -cne $expectedAppImage" in script
     assert "runningImageId -cne $actualImageId" in script
+    assert '"--acknowledge", "TEST-ONLY-NON-HUMAN-NON-PUBLIC"' in script
+    assert 'actor_type="SYSTEM"' in fixture
+    assert 'actor_type="HUMAN"' not in fixture
+    assert 'action="golden_set.approved"' not in fixture
+    assert '"human_attested": False' in fixture
+    assert '"publication_eligible": False' in fixture
 
 
 def test_backup_requires_explicit_verified_public_compose_context() -> None:

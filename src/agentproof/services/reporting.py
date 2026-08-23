@@ -631,7 +631,13 @@ def _redacted_report_payload(report: ReportDocumentLike) -> dict[str, Any]:
 def _canonical_report_json_bytes(report: ReportDocumentLike) -> bytes:
     """Return canonical, UTF-8 JSON after recursively redacting credentials."""
 
-    safe = _redacted_report_payload(report)
+    # v0.1 predates machine-token shielding and remains byte-for-byte frozen.
+    # Current v0.2 reports retain the committed shielding contract.
+    safe = (
+        redact_value(report.model_dump(mode="json"))
+        if isinstance(report, ReportDocumentV01)
+        else _redacted_report_payload(report)
+    )
     return json.dumps(
         safe,
         ensure_ascii=False,

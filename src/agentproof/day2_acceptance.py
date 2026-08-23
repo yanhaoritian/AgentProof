@@ -28,6 +28,7 @@ from agentproof.domain.enums import JobState, TestCaseReviewState
 from agentproof.infrastructure.artifacts import LocalArtifactStore
 from agentproof.infrastructure.db.models import GoldenSetVersion, Job, SpecVersion, TestCase
 from agentproof.infrastructure.db.session import SessionLocal
+from agentproof.security.identifiers import new_opaque_machine_identifier
 from agentproof.services.case_generator import TemplateCaseGenProvider
 
 
@@ -77,7 +78,7 @@ async def _await_job(job_id: uuid.UUID) -> None:
                     f"job {job_id} failed with {job.last_error_code or 'unknown error'}"
                 )
         await process_one_control_job(
-            owner=f"day2-acceptance-{uuid.uuid4()}",
+            owner=new_opaque_machine_identifier("day2-acceptance"),
             settings=settings,
             provider=provider,
         )

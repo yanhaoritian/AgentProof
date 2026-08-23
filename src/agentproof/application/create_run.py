@@ -691,6 +691,12 @@ def create_run(
         "rubric_checksum": rubric.checksum if rubric else None,
         "target_version_id": str(target_version.id),
         "target_config_sha256": canonical_sha256(target_version.config),
+        "target_secret_ref_configured": target_version.secret_ref is not None,
+        "target_secret_ref_sha256": (
+            canonical_sha256(target_version.secret_ref)
+            if target_version.secret_ref is not None
+            else None
+        ),
         "target_build_sha": target_version.build_sha,
         "target_image_digest": target_version.config.get("image_digest"),
         "target_model_name": target_version.config.get("model_name"),
