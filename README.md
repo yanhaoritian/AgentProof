@@ -35,6 +35,13 @@ AgentProof 是面向文本型 RAG / 工具调用 Agent 的验收与回归系统�
 
 需要 Docker Desktop / Docker Compose v2。默认配置使用离线 `template` provider，不需要 API key。
 
+公开源码仓库：[yanhaoritian/AgentProof](https://github.com/yanhaoritian/AgentProof)。首次使用先下载项目并进入目录：
+
+```powershell
+git clone https://github.com/yanhaoritian/AgentProof.git
+cd AgentProof
+```
+
 ### 本地启动：一条命令
 
 日常本地使用不再需要先复制 `.env` 或手工组合 Compose 参数：

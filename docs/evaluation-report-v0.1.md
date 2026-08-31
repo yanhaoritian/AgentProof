@@ -8,6 +8,24 @@ No production trace, real user record, or fabricated human label was used. Autho
 provider credentials remain in the existing local configuration and are not included
 in source artifacts, test evidence, logs, or this report.
 
+## Public repository preparation (2026-08-31)
+
+- The maintainer explicitly requested a public repository. GitHub confirmed
+  [yanhaoritian/AgentProof](https://github.com/yanhaoritian/AgentProof) was created
+  with `PUBLIC` visibility. This is source publication, not a hosted application.
+- Application code checkpoint: `cb9468ab2b725f420a19307b751bba5ec0900b2e`.
+  The pre-publication Windows unit rerun passed `1557 passed, 5 skipped` in 17.54
+  seconds; all skips require Windows symlink privileges. These counts overlap
+  the verification below and must not be added. Only repository documentation
+  was changed after that code checkpoint.
+- Local `.env`, virtual environments, caches, database backups, and runtime
+  artifacts are excluded from Git. The publication does not upload those local
+  files, reconfigure a model provider, or make a live model call.
+- Public hosting, external user validation, demonstration video, and actual
+  Judge-human calibration remain separately unmeasured or unrecorded. Publishing
+  the repository does not satisfy those product-validation requirements or
+  change the provenance of the already-running local development image.
+
 ## Uploaded-source audit verification (2026-08-31)
 
 This is the explicitly approved ADR 0001 A extension, not arbitrary uploaded-code
