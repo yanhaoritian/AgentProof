@@ -20,6 +20,7 @@ from agentproof.domain.enums import (
     JobState,
     ReportShareState,
     RunFailureKind,
+    SourceAuditState,
     SpecVersionState,
     TargetVersionState,
     TestCaseReviewState,
@@ -27,6 +28,31 @@ from agentproof.domain.enums import (
 from agentproof.domain.errors import InvalidStateTransition
 
 StateT = TypeVar("StateT", bound=StrEnum)
+
+
+_SOURCE_AUDIT_TRANSITIONS = {
+    SourceAuditState.QUEUED: frozenset({SourceAuditState.READING, SourceAuditState.REPORTING, SourceAuditState.CANCELLED, SourceAuditState.FAILED}),
+    SourceAuditState.READING: frozenset({SourceAuditState.REVIEWING, SourceAuditState.REPORTING, SourceAuditState.CANCELLED, SourceAuditState.FAILED}),
+    SourceAuditState.REVIEWING: frozenset({SourceAuditState.REPORTING, SourceAuditState.CANCELLED, SourceAuditState.FAILED}),
+    SourceAuditState.REPORTING: frozenset({SourceAuditState.COMPLETED, SourceAuditState.CANCELLED, SourceAuditState.FAILED}),
+    SourceAuditState.COMPLETED: frozenset(),
+    SourceAuditState.CANCELLED: frozenset(),
+    SourceAuditState.FAILED: frozenset(),
+}
+
+
+def transition_source_audit(
+    current_state: SourceAuditState | str,
+    target_state: SourceAuditState | str,
+    *,
+    report_artifact_persisted: bool = False,
+) -> SourceAuditState:
+    current = _coerce_state(current_state, SourceAuditState, machine="source_audit", other_state=target_state, is_current=True)
+    target = _coerce_state(target_state, SourceAuditState, machine="source_audit", other_state=current, is_current=False)
+    _validated_edge("source_audit", current, target, _SOURCE_AUDIT_TRANSITIONS)
+    if target is SourceAuditState.COMPLETED and not report_artifact_persisted:
+        raise InvalidStateTransition("source_audit", current, target, reason="report artifact and SHA-256 must be persisted before completion")
+    return target
 
 
 _GOLDEN_SET_TRANSITIONS: Mapping[GoldenSetState, frozenset[GoldenSetState]] = {

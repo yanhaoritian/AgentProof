@@ -13,6 +13,8 @@ from agentproof.application.day2_processors import process_one_control_job
 from agentproof.application.day4_processors import process_one_evaluation_job
 from agentproof.application.day5_processors import process_one_day5_job
 from agentproof.application.runner_processor import process_one_runner_job
+from agentproof.application.source_audit_processor import process_one_source_audit_job
+from agentproof.adapters.llm.source_review import build_source_review_provider
 from agentproof.config import Settings, get_settings
 from agentproof.infrastructure.runtime_presence import (
     RuntimePresenceLease,
@@ -106,6 +108,7 @@ async def run(role: str) -> None:
     worker_id = new_opaque_machine_identifier(role)
     settings = get_settings()
     provider = build_casegen_provider() if role == "control" else None
+    source_provider = build_source_review_provider(settings) if role == "control" else None
     judge_runtime: JudgeRuntime | None = (
         build_control_judge_runtime_or_unavailable(settings)
         if role == "control"
@@ -137,6 +140,10 @@ async def run(role: str) -> None:
                     processed = await process_one_day5_job(
                         owner=worker_id,
                         settings=settings,
+                    )
+                if not processed:
+                    processed = await process_one_source_audit_job(
+                        owner=worker_id, settings=settings, provider=source_provider,
                     )
             elif role == "runner":
                 processed = await process_one_runner_job(

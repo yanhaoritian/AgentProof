@@ -51,6 +51,7 @@ $environmentOverrides = [ordered]@{
     "SHARE_SIGNING_KEY" = "agentproof-local-e2e-share-signing-key-public-not-secret-v1"
     "CASEGEN_PROVIDER" = "template"
     "JUDGE_PROVIDER" = "template"
+    "SOURCE_AUDIT_ENABLED" = "true"
     "OPENAI_API_KEY" = ""
     "ALLOWED_TARGET_HOSTS" = "demo-agent,paperpilot-test,demo-http-target"
     "ALLOWED_TARGET_PORTS" = "443,8081"

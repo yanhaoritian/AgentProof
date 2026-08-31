@@ -137,6 +137,16 @@ class RunFailureKind(StrEnum):
     DATA_CONTRACT = "DATA_CONTRACT"
 
 
+class SourceAuditState(StrEnum):
+    QUEUED = "QUEUED"
+    READING = "READING"
+    REVIEWING = "REVIEWING"
+    REPORTING = "REPORTING"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
+    FAILED = "FAILED"
+
+
 class JobState(StrEnum):
     READY = "READY"
     LEASED = "LEASED"

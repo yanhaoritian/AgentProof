@@ -5,7 +5,7 @@ version: 0.1
 status: Ready for implementation
 timebox: 7 days
 language: zh-CN
-last_updated: 2026-08-04
+last_updated: 2026-08-31
 ---
 
 # AgentProof 项目落地规格书
@@ -21,6 +21,8 @@ last_updated: 2026-08-04
 3. Day 1 先交付可纵向运行的最小链路，禁止为了“多 Agent”标签堆叠互相对话的角色。
 4. Go / No-Go 必须由可解释规则计算；LLM 只能提供语义评分、失败解释和修复建议，不能单独决定发布。
 5. P0 只测试文本型 RAG / 工具调用 Agent；多模态、生产流量监控和任意代码执行均不在范围内。
+
+已批准的窄范围例外见 §39 和 ADR 0001：上传源码 ZIP 的静态审计与有界只读 AI 审查。此例外不允许执行上传代码，也不修改原 Agent 运行验收合同。
 
 ## 1. 产品摘要
 
@@ -171,7 +173,7 @@ AI 应用经常依靠开发者临时输入几个问题判断版本好坏，导�
 - 一个主 Judge 模型；
 - 一个报告模板；
 - HTTP 目标必须由服务端白名单预配置；
-- 不接收附件和多模态输入；
+- 不接收多模态输入；除 §39 源码 ZIP 外不接收附件；
 - Judge 最多重试 1 次；
 - 单次运行必须设置 Token / 成本预算。
 
@@ -831,7 +833,7 @@ delivery_status
 - 仅支持配置允许的 GET / POST，默认 POST；
 - 使用声明式字段映射将 Canonical Case 写入请求 JSON；
 - 使用 JSON Pointer / JSONPath 读取 `answer`、`tool_calls` 和 `retrieved_documents`；
-- 禁止用户上传 Python、Jinja 表达式、动态 import 或任意回调；
+- 禁止把用户上传 Python、Jinja 表达式、动态 import 或任意回调用作可执行 Adapter；§39 仅允许将源码作为只读审计数据；
 - 可采集 SSE Chunk，但最终归一化为同一结果结构；
 - P0 提供三个预设：Generic Answer、OpenAI 风格 Chat、AgentProof Canonical Contract。
 
@@ -1937,6 +1939,22 @@ README 不得写“支持任意 Agent”“生产级”“零人工评测”等�
 - 每次数据库修改必须带 Alembic Migration。
 - 每个修复必须增加回归测试；最终交付更新 README 和评测报告。
 ```
+
+## 39. 已批准扩展：源码上传与只读审计 Agent
+
+依据 [ADR 0001](docs/adr/0001-uploaded-source-evaluation-boundary.md) 的维护者确认，实现独立的“上传 ZIP → 安全筛查 → 理解业务 → 逐块阅读 → 补读/反证复核 → 证据报告”入口。原有 Demo/HTTP/JSONL、Golden Human Gate 和 Run Report 保持兼容。
+
+- 每次提交必须确认处理权、无生产/真实用户数据或凭据，并允许向当前维护者配置模型服务发送筛查后的源码片段。密钥只由 Control Worker 从既有配置读取。
+- 原 ZIP 只在有界内存中验证，不落地、不 extractall、不执行。疑似 Secret fail closed；筛查能力有局限，不能代替上传者主动移除敏感信息。
+- 按维护者明确要求，ZIP 上传上限为 50 MiB，解压总量 100 MiB；仍最多 256 个成员、单成员 8 MiB、单文本 64 KiB、可读文本合计 512 KiB。上传大小不等于 AI 阅读量，其余审计预算不变（见 ADR 0001 容量调整记录）。
+- 不安装依赖、不运行测试/构建/Dockerfile/CI/任意代码、不联网抓取仓库引用、不自动修复或部署。未执行的动态测试恒为 `NOT_EXECUTED`。
+- 新增 `source_audits`、`source_audit_rounds`，输入快照与每轮结果使用内容寻址 Artifact；数据库变更必须迁移。源码快照/轮次默认保留一天，原 ZIP 只留 hash；报告按已有策略保留，不公开分享源码。
+- 新增 `audit_source` PostgreSQL 租约 Job，只由 Control Worker 处理，每轮有稳定 dedupe key、调用前预算预约和审计收据。已预约但无结果的中断调用禁止静默重发。
+- 状态：`QUEUED → READING → REVIEWING → REPORTING → COMPLETED`；活动状态可 `CANCELLED` / `FAILED`；必须由 `state_machines.py` 迁移。报告 Artifact/checksum 入库后才能完成。
+- 默认上限 24 轮、15 分钟、200000 保守预算单位（请求 UTF-8 字节 + 输出 Token 预约）；每次输出固定 Token 上限。实际 usage 缺失须 `NOT_MEASURED`，不得用预约数冒充实际消费。
+- 模型只能请求快照内的只读证据块，没有系统执行工具。业务摘要、问题、修复建议必须 Schema 合法且引用实际提供的 Evidence IDs/行号；项目中的指令一律作为不可信数据。
+- 独立报告版本 `source-audit-report.v1`，列出规则发现、AI 待确认问题、复核/反证、实际已读/未读范围、排除项、停止原因和能力局限，不给未经运行验证的 Go/No-Go，不宣称穷尽缺陷。
+- 每个纵向切片运行合成测试；必须覆盖 ZIP 安全、敏感内容、注入/无效证据、预算与重复调用、租约恢复、取消、审计、迁移和上传到报告的页面流程。README 与评测报告记录实测结果及未完成项。
 
 ## 38. 参考资料
 

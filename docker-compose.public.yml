@@ -14,6 +14,7 @@ x-public-common-environment: &public-common-environment
   MAX_RESPONSE_BYTES: "2097152"
   MAX_JSONL_BYTES: "52428800"
   RUN_BUDGET_UNITS: "200000"
+  SOURCE_AUDIT_ENABLED: "false"
   CONTENT_RETENTION_DAYS: "30"
   SHARE_LINK_TTL_HOURS: "168"
   CONTROL_EVALUATOR_MODE: template

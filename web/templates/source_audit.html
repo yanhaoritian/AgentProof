@@ -1,0 +1,81 @@
+{% extends "layout.html" %}
+
+{% block title %}上传源码 · AgentProof{% endblock %}
+
+{% block content %}
+<div id="source-audit" data-enabled="{{ 'true' if source_audit_enabled else 'false' }}" data-max-zip-bytes="{{ source_max_zip_bytes }}">
+  <header class="page-heading">
+    <p class="landing-eyebrow">源码审计 · 不执行上传代码</p>
+    <h1>上传项目，得到一份有证据的代码审计报告</h1>
+    <p class="muted">选择 ZIP、确认授权、开始审计。无需填写接口地址、密钥或建立测试项目。</p>
+  </header>
+
+  <section class="card" aria-labelledby="source-upload-title">
+    <h2 id="source-upload-title">1. 选择项目源码</h2>
+    <p>AI 会阅读筛查后的源码、理解业务、补读并复核问题，自动整理报告。较大项目可能因时间、轮次或预算上限而只完成部分审阅。</p>
+    {% if not source_audit_enabled %}
+    <div class="notice notice--warning" role="status">当前环境尚未开启本地源码审计。请联系维护者开启并配置模型服务；关闭功能不会删除历史记录，查询历史报告也需要功能处于开启状态。</div>
+    {% endif %}
+    <form id="source-audit-form" action="/source-audit" method="post">
+      <div class="field">
+        <label for="source-zip">项目 ZIP 压缩包</label>
+        <input id="source-zip" type="file" accept=".zip,application/zip" required aria-describedby="source-zip-hint source-zip-scope source-zip-safety" {% if not source_audit_enabled %}disabled{% endif %}>
+        <p id="source-zip-hint" class="field-hint">ZIP 最大 {{ source_max_zip_mib }} MiB，最多 {{ source_max_members }} 个文件/目录；单个文件解压后最多 {{ source_max_member_mib }} MiB（包括不审阅的二进制文件）。可读文本另限单个最多 {{ source_max_text_kib }} KiB，合计最多 {{ source_max_readable_kib }} KiB。</p>
+        <p id="source-zip-scope" class="field-hint">上传容量不等于 AI 可读文本容量：即使 ZIP 不超过 {{ source_max_zip_mib }} MiB，可读源码仍需控制在 {{ source_max_readable_kib }} KiB 以内；不支持的二进制文件会列入排除清单，不会发送给模型。MiB / KiB 是按 1024 换算的文件大小单位。</p>
+        <p id="source-zip-safety" class="field-hint">请只保留必要源码与说明，移除依赖目录、构建产物、.env、数据集、凭据和嵌套压缩包后重新打包。疑似敏感内容会拒绝接收；自动筛查不能保证识别所有敏感信息。</p>
+      </div>
+      <p>
+        <label class="check-line" for="source-consent">
+          <input id="source-consent" type="checkbox" required {% if not source_audit_enabled %}disabled{% endif %}>
+          <span>我拥有处理此源码的权利，已移除生产数据、真实用户数据与凭据，并允许向维护者配置的模型服务发送筛查后的源码片段用于审计。</span>
+        </label>
+      </p>
+      <div class="button-row">
+        <button id="source-start" class="button" type="submit" {% if not source_audit_enabled %}disabled{% endif %}>开始审计并生成报告</button>
+      </div>
+    </form>
+    <noscript><p class="notice notice--warning">此页面需要启用浏览器 JavaScript 才能上传和查看进度。未启用时不会上传源码。</p></noscript>
+    <p id="source-message" role="status" aria-live="polite" aria-atomic="true"></p>
+  </section>
+
+  <section id="source-progress" class="card" aria-labelledby="source-progress-title" hidden>
+    <h2 id="source-progress-title">2. 审阅进度</h2>
+    <p id="source-status" role="status" aria-live="polite" aria-atomic="true"></p>
+    <dl class="form-grid">
+      <div><dt>实际审阅范围</dt><dd id="source-read-count">等待开始</dd></div>
+      <div><dt>完成轮次</dt><dd id="source-round-count">等待开始</dd></div>
+      <div><dt>本次上限</dt><dd id="source-limits">等待读取</dd></div>
+      <div><dt>预算预约</dt><dd id="source-budget">等待读取</dd></div>
+    </dl>
+    <p class="field-hint">已审阅指源码片段已发送且模型响应通过结构验证，不代表其中的缺陷已全部找到。预算预约不是实际 Token 用量或费用。</p>
+    <p id="source-stop-reason"></p>
+    <p>刷新本页可以恢复进度。关闭页面不会取消后台任务。</p>
+    <div class="button-row">
+      <button id="source-refresh" class="button button--secondary" type="button">刷新进度</button>
+      <span id="source-cancel-container"><button id="source-cancel" class="button button--secondary" type="button">停止后续审阅</button></span>
+      <span id="source-new" hidden><a class="button button--secondary" href="/source-audit">审计另一个项目</a></span>
+    </div>
+  </section>
+
+  <section id="source-report" class="card report-panel" aria-labelledby="source-report-title" hidden>
+    <h2 id="source-report-title">3. 代码审计报告</h2>
+    <div class="notice notice--warning">待人工复核。AI 问题是待确认的判断，不是已验证故障，也不是上线许可。动态测试：未执行（NOT_EXECUTED）。</div>
+    <div id="source-report-body"></div>
+    <div class="button-row">
+      <span id="source-download-container" hidden><a id="source-download" class="button" download="agentproof-source-audit.json">下载完整报告</a></span>
+    </div>
+  </section>
+
+  <aside class="card" aria-labelledby="source-boundary-title">
+    <h2 id="source-boundary-title">这份报告能说明什么？</h2>
+    <ul class="plain-list">
+      <li>列出代码中的静态事实、疑似实现缺口、AI 问题与复核结果，并定位到文件和行号。</li>
+      <li>列明已读与未读范围、排除文件及停止原因；报告结构完整不等于穷尽全部缺陷。</li>
+      <li>不会安装依赖、执行代码、运行测试或构建，也不会自动修复、提交或部署项目。</li>
+      <li>不能证明项目可运行、测试通过、业务功能完整或生产环境安全。</li>
+      <li>原 ZIP 不保存；筛查后的源码快照和逐轮记录默认保留一天，报告及其中可能的简短代码引用按报告保留策略保存，无公开分享入口。</li>
+    </ul>
+  </aside>
+</div>
+<script src="/static/source-audit.js?v={{ source_audit_asset_version|e }}" defer></script>
+{% endblock %}

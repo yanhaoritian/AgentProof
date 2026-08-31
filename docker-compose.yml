@@ -18,6 +18,7 @@ x-common-app-environment: &common-app-environment
   MAX_RESPONSE_BYTES: ${MAX_RESPONSE_BYTES:-2097152}
   MAX_JSONL_BYTES: ${MAX_JSONL_BYTES:-52428800}
   RUN_BUDGET_UNITS: ${RUN_BUDGET_UNITS:-200000}
+  SOURCE_AUDIT_ENABLED: ${SOURCE_AUDIT_ENABLED:-true}
   CONTENT_RETENTION_DAYS: ${CONTENT_RETENTION_DAYS:-30}
   SHARE_LINK_TTL_HOURS: ${SHARE_LINK_TTL_HOURS:-168}
   # Non-secret evaluator identity is shared so every Run freezes the exact

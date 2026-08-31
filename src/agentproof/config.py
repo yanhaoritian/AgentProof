@@ -78,6 +78,7 @@ class Settings(BaseSettings):
     max_response_bytes: int = Field(default=2_097_152, ge=1, le=2_097_152)
     max_jsonl_bytes: int = Field(default=52_428_800, ge=1, le=52_428_800)
     run_budget_units: int = Field(default=200_000, ge=1)
+    source_audit_enabled: bool = False
 
     allowed_target_hosts: str = "demo-agent,paperpilot-test"
     allowed_target_ports: str = "443"

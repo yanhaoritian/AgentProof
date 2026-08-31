@@ -1,11 +1,206 @@
 # AgentProof evaluation report v0.1
 
 Date: 2026-08-05
-Last updated: 2026-08-23
+Last updated: 2026-08-31
 
 This report separates implementation verification from product-effectiveness metrics.
-No production trace, real user record, plaintext secret, or fabricated human label was
-used.
+No production trace, real user record, or fabricated human label was used. Authorized
+provider credentials remain in the existing local configuration and are not included
+in source artifacts, test evidence, logs, or this report.
+
+## Uploaded-source audit verification (2026-08-31)
+
+This is the explicitly approved ADR 0001 A extension, not arbitrary uploaded-code
+execution or a claim of complete functional testing. It adds a local ZIP upload page,
+bounded read-only iterative model review, and an independent evidence-linked report.
+The original Agent/Golden/Run evaluation chain remains separate.
+
+Implementation verified in this working tree:
+
+- Upload processing is bounded and in-memory. It does not extract the ZIP to disk,
+  import modules, install dependencies, run tests, build containers, or execute any
+  command supplied by an uploaded project. Source text, including README/AGENTS
+  instructions, is untrusted data. Paths, archive structure, size, CRC, nested
+  archives, links, and finite sensitive-content patterns are checked before accepting
+  a frozen snapshot. This screening is not a complete PII/DLP guarantee.
+- Every upload requires the versioned source-processing consent. Only the existing
+  Control Worker can call the configured model with the existing credential. The API
+  and other roles receive a keyless provider descriptor. No new credential was created,
+  printed, committed, or written to a source artifact during this work.
+- Each read/review round uses the PostgreSQL lease queue and explicit domain state
+  machine. Durable reserved/completed receipts, immutable inputs, evidence validation,
+  bounded budgets, checkpoint recovery, and partial reports cover unavailable models,
+  cancellation, unknown external-call outcomes, and final lease expiry. Unknown calls
+  are not automatically sent again.
+- Request planning fits the complete serialized provider body, not just source text.
+  Optional context can shrink without truncating evidence or discarding the durable
+  checkpoint. Model-local finding IDs are converted to stable system IDs, so two
+  batches both using `ai-001` cannot overwrite a prior finding or abort review.
+- Model conclusions must satisfy the output schema and cite supplied source evidence.
+  Later rounds may request additional screened fragments and reconsider earlier
+  hypotheses. Short business summaries are retained; private reasoning is not.
+  Final decisions are deterministic `NEEDS_REVIEW`. Same-model corroboration is not
+  independent verification, and supplied/read fragments are not proof of comprehension.
+- The browser supports upload, consent, background progress, refresh without a second
+  upload, cancellation, evidence-linked findings, unread/excluded scope, and a JSON
+  report download. Source snapshots and round artifacts expire after one day; reports
+  use normal retention. Crash-orphan and temporary-file cleanup is bounded and records
+  committed maintenance receipts before removing bytes.
+- Alembic completed `base -> head -> base -> head` against a dedicated empty PostgreSQL
+  database, and `alembic check` found no model drift at `c7f2a9d4e601`. No downgrade or
+  reset was applied to the user's existing database.
+
+Verification checkpoints (overlapping test counts must not be added):
+
+- Final full Windows unit suite: `1515 passed, 5 skipped` in 15.62 seconds. All five
+  skips require Windows symlink privileges. A separate offline Linux-container run of
+  those affected security suites passed `72` tests with no skips.
+- The isolated Compose/Playwright suite passed all `4` browser journeys in 16.62 seconds,
+  including raw ZIP upload, required consent, refresh without reupload, a real queued
+  static report, and honest AI-unavailable/NOT_EXECUTED/NOT_MEASURED output. Its dedicated
+  containers, volumes, networks, and image tags were automatically removed. A subsequent
+  empty-summary wording correction was covered by the final full unit rerun.
+- A full database run initially recorded `151 passed, 1 skipped, 1 failed`: the test
+  command incorrectly supplied `AGENTPROOF_IMAGE_DIGEST=unversioned-development`, conflicting
+  with the existing evaluator self-test's explicit synthetic image identity. Removing
+  that process override made the same test pass independently; the application identity
+  check was not weakened.
+- The corrected final full PostgreSQL integration run passed `153 passed, 1 skipped`
+  in 342.29 seconds. The only skip requires the bundled HTTP Target on its Compose
+  network. Passing tests include multi-batch model-local ID reuse, legal later review,
+  immutable receipts, budget/timeout/cancel paths, lost-call recovery, and six source
+  orphan/staging cleanup integration checks.
+
+Two explicitly authorized live-provider connectivity checks each sent only a hardcoded
+two-line synthetic addition function, never repository source or user data. Both
+responses passed schema and evidence validation. The first host-side check returned
+`1246 input_tokens` and `805 output_tokens`; the final updated Control Worker container
+returned `1240 input_tokens` and `192 output_tokens`. These calls prove only compatibility
+of those configured service responses; they do not measure defect detection, business
+understanding, or full end-to-end live audit quality. Automated regression and browser
+tests use synthetic fixtures, offline providers, or mocked transports.
+
+The local development stack was updated without resetting its volumes or changing
+the existing `.env`/provider credential. The API, Control Worker, Runner, Scheduler,
+and migration role all run inspected image
+`sha256:59f3996f90611d7aeda607d1f8f45caa030403857d2c8117da79695426461ab9`, tagged
+`agentproof-app:source-audit-development-20260831`. Code provenance is explicitly
+`unversioned-development`, not an old release Git SHA. Readiness and `/source-audit`
+returned HTTP 200, the upload feature was enabled, and the existing database reached
+`c7f2a9d4e601` with no Alembic model drift. A pre-migration backup is retained at
+`backups/pre-source-audit-20260831.dump` (Git ignored). Other applications and the
+existing auxiliary target container were not removed. Recent application log checks
+found no error/traceback markers. The separately labelled integration-test PostgreSQL
+container and its synthetic test volume were removed after verification.
+
+Runtime tests for uploaded projects are always `NOT_EXECUTED`. JUnit/Coverage/SARIF
+structured import, general multi-language static analysis, independent review accuracy,
+defect recall, usability outcomes, production safety, and genuine Judge-human calibration
+remain unimplemented or `NOT_MEASURED`, as applicable. Existing release-image evidence
+elsewhere in this report must not be attributed to this uncommitted development change.
+
+## 50 MiB upload-capacity follow-up (2026-08-31)
+
+The maintainer requested a 50 MB ZIP limit. The transport, archive validator, and
+browser now share a server-owned `52,428,800` byte (50 MiB) limit. Total expansion
+is capped at 100 MiB; each member remains capped at 8 MiB, preserving the old
+effective per-member ceiling. The 256-member, 64 KiB text-file, 512 KiB readable-text,
+compression-ratio, and model-review budgets are unchanged. A 50 MiB upload is not
+a promise to review 50 MiB of source. Oversized readable source is still rejected.
+
+The API rejects a declared oversize before reading its body, while counting actual
+streamed bytes independently of the header. Before `ZipFile` constructs member
+objects, a bounded central-directory walk verifies actual member count, offsets,
+and expansion declarations; a forged low EOCD count cannot bypass this check.
+Members still receive full CRC and sensitive-pattern checks before format/vendor
+exclusion. Limits are per upload, not a global concurrent-upload memory guarantee.
+
+Independent review found two quadratic sensitive-screen cases: repeated JWT-alphabet
+prefixes and long blank-line runs. Both were corrected without removing whole-member
+screening. Regression tests cover complete JWT token boundaries, LF/CRLF runs,
+cross-line bare assignments, long credentials, and CRC corruption. These checks
+remain finite-pattern screening, not complete secret or PII detection.
+
+The current Agent is a bounded, read-only single-agent loop with task-local memory,
+additional-fragment requests, and reconsideration of earlier findings. Code controls
+evidence validity, the PostgreSQL lease queue, state transitions, and stop conditions.
+Static observations are merged when producing the report, not provided as an initial
+model task list. This is not multi-agent independent review or uploaded-code execution.
+
+Verification checkpoints (counts overlap with the earlier baseline):
+
+- Final full Windows unit suite: `1557 passed, 5 skipped` in 16.28 seconds. The skips
+  are the same Windows symlink-privilege checks, not missing upload-capacity tests.
+- The archive and affected symlink-hardening suites passed `220` tests with no skips
+  in 3.43 seconds inside the final offline Linux development image.
+- The final focused PostgreSQL source-audit and artifact-cleanup suites passed
+  `27` tests in 27.30 seconds using an isolated synthetic database. This is a focused
+  rerun, not a new full integration-suite count.
+- The first browser run returned HTTP 202 for the exact-50-MiB upload, but recorded
+  `4 passed, 1 failed` because Chromium evicted its DevTools response-body cache.
+  The test now obtains the audit ID from the application's URL and checks the
+  persisted receipt through a real GET. It retains exact-byte SHA-256, single-upload,
+  refresh, report, two-source-chunk, and seven-excluded-binary assertions.
+- The corrected full isolated Compose/Playwright suite passed `5` browser journeys
+  in 36.16 seconds, including the exact-50-MiB ZIP from upload to downloaded report.
+  Its dedicated containers, volumes, networks, and image tags were automatically
+  removed. The separately labelled integration PostgreSQL container and its synthetic
+  volume were also removed; existing application data and unrelated services remain.
+- `alembic check` found no model drift in both the isolated database and updated
+  local stack at unchanged head `c7f2a9d4e601`. No new schema change was needed.
+  Python compilation and `git diff --check` passed.
+
+The local API, Control Worker, Runner, Scheduler, and migration role were updated to
+`sha256:bebf0b68c7c948fac10112d143f4683fc533e762fc967b0b517f77a445a1753e`, tagged
+`agentproof-app:source-audit-50mib-development-20260831`. The identity remains
+`unversioned-development`. Readiness and `/source-audit` returned HTTP 200; the page
+advertises `52428800` bytes and the live API has the same 50 MiB limit, below its
+64 MiB whole-request ceiling. Existing volumes and provider configuration were not
+replaced. This development image supersedes the earlier source-audit image above,
+not the separately recorded formal release evidence.
+
+No real provider call was made for this capacity change. Automated fixtures are
+synthetic and contain no repository source, real-user data, or provider credential.
+Model quality, defect recall, large-project completeness, and production throughput
+were not measured by these upload tests.
+
+## Workspace housekeeping audit (2026-08-31)
+
+The requested filesystem cleanup was audited separately from product verification.
+Source, templates, tests, scripts, migrations, and operations files included 322
+nonempty tracked/untracked files; content-hash comparison found no exact duplicates.
+All eight maintenance/test scripts have references, and no non-cache empty source
+directories or zero-byte source placeholders were found. The untracked source-audit
+implementation and complete Alembic history are required files, not cleanup targets.
+
+The confirmed removable set is 27 cache directories: the root `.pytest_cache` and
+26 `__pycache__` directories under `apps`, `src`, `tests`, and `migrations`. They contain
+456 regenerable files with a total logical size of 11,669,097 bytes (about 11.13 MiB).
+This is an inventory, not measured space reclaimed. No business file was selected
+for deletion. `web/templates/capabilities/review.html` appears unreferenced in the
+current tree, but remains a review candidate rather than an approved deletion; the
+associated `_editor.html` is still used.
+
+**Deletion status: NOT_EXECUTED.** The execution environment rejected the explicit,
+path-checked cache-deletion command before it ran. No alternate deletion mechanism
+was attempted. All identified cache directories remain. The virtual environment,
+configuration, Git history, local artifacts, backups, container volumes, and existing
+uncommitted work were retained. Optional packaging metadata was also retained.
+
+After the maintainer explicitly asked to proceed again, a second normal PowerShell
+deletion attempt against the same revalidated, explicitly named 27 cache directories
+was also rejected before execution. The subsequent inventory still contained all
+456 cache files and 11,669,097 bytes. No alternate tool, privilege escalation, or
+indirect deletion mechanism was used to bypass that restriction.
+
+Post-audit SHA-256 manifest comparison confirmed unchanged tracked/untracked source
+content apart from the two intentionally updated maintenance documents, and unchanged
+`.env`, all 780 local artifact files, and all eight backup files. The file count and
+logical size of the complete removable-cache set also remained unchanged.
+
+The running service remained available: `/health/ready` and `/source-audit` returned
+HTTP 200. No model call, database write, migration, container restart, or new product
+quality measurement was performed for this housekeeping audit.
 
 ## Product-level measurements
 

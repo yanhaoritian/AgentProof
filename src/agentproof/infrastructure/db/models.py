@@ -1111,6 +1111,56 @@ class ReportShare(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
+class SourceAudit(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "source_audits"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="RESTRICT"), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"), nullable=False, index=True)
+    snapshot_artifact_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False)
+    archive_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="QUEUED")
+    consent_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    consent_actor: Mapped[str] = mapped_column(String(200), nullable=False)
+    evaluator_descriptor: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    limits: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    completed_rounds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    budget_reserved_units: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reviewed_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_chunks: Mapped[int] = mapped_column(Integer, nullable=False)
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    checkpoint_artifact_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("artifacts.id", ondelete="RESTRICT"))
+    report_artifact_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("artifacts.id", ondelete="RESTRICT"))
+    stop_reason: Mapped[str | None] = mapped_column(String(80))
+
+    __table_args__ = (
+        CheckConstraint("status IN ('QUEUED','READING','REVIEWING','REPORTING','COMPLETED','CANCELLED','FAILED')", name="status_allowed"),
+        CheckConstraint("completed_rounds >= 0 AND budget_reserved_units >= 0 AND reviewed_chunks >= 0 AND reviewed_chunks <= total_chunks", name="progress_valid"),
+        CheckConstraint("status <> 'COMPLETED' OR report_artifact_id IS NOT NULL", name="completed_report_required"),
+    )
+
+
+class SourceAuditRound(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Append-only call receipt events: reservation then optional completion."""
+
+    __tablename__ = "source_audit_rounds"
+
+    audit_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("source_audits.id", ondelete="RESTRICT"), nullable=False, index=True)
+    round_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    phase: Mapped[str] = mapped_column(String(16), nullable=False)
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    evidence_ids: Mapped[list[Any]] = mapped_column(JSONB, nullable=False)
+    reserved_units: Mapped[int] = mapped_column(Integer, nullable=False)
+    result_artifact_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("artifacts.id", ondelete="RESTRICT"))
+
+    __table_args__ = (
+        UniqueConstraint("audit_id", "round_no", "event_kind", name="uq_source_audit_round_event"),
+        CheckConstraint("round_no >= 1 AND reserved_units > 0", name="limits_valid"),
+        CheckConstraint("phase IN ('reading','reviewing')", name="phase_allowed"),
+        CheckConstraint("(event_kind = 'reserved' AND result_artifact_id IS NULL) OR (event_kind = 'completed' AND result_artifact_id IS NOT NULL)", name="event_valid"),
+    )
+
+
 class Job(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "jobs"
 
@@ -1138,7 +1188,7 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('normalize_spec','generate_cases','execute_case','run_checkers','run_judge','diagnose_case','aggregate_run','compare_versions','render_report')",
+            "kind IN ('normalize_spec','generate_cases','execute_case','run_checkers','run_judge','diagnose_case','aggregate_run','compare_versions','render_report','audit_source')",
             name="kind_allowed",
         ),
         CheckConstraint(

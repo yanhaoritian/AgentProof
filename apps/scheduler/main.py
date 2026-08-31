@@ -11,6 +11,8 @@ from agentproof.application.day2_processors import mark_dead_control_resource
 from agentproof.application.day4_processors import mark_dead_evaluation_resource
 from agentproof.application.day5_processors import mark_dead_day5_resource
 from agentproof.application.runner_processor import mark_dead_runner_resource
+from agentproof.application.source_audit_processor import mark_dead_source_resource
+from agentproof.application.source_artifact_cleanup import discover_source_orphans, purge_source_staging
 from agentproof.infrastructure.db.models import Job
 from agentproof.infrastructure.db.session import SessionLocal
 from agentproof.infrastructure.artifacts import LocalArtifactStore
@@ -24,7 +26,9 @@ from agentproof.security.identifiers import new_opaque_machine_identifier
 
 
 def _mark_dead_resource(session: object, job: Job, actor_id: str) -> None:
-    if job.kind == "execute_case":
+    if job.kind == "audit_source":
+        mark_dead_source_resource(session, job, actor_id)
+    elif job.kind == "execute_case":
         mark_dead_runner_resource(session, job, actor_id)
     elif job.kind in {"run_checkers", "run_judge"}:
         mark_dead_evaluation_resource(session, job, actor_id)
@@ -47,7 +51,18 @@ def scheduler_tick(scheduler_id: str) -> tuple[int, int]:
 
 def artifact_retention_tick(scheduler_id: str) -> ArtifactRetentionResult:
     settings = get_settings()
+    # Commit orphan maintenance receipts before unlinking any content. A crash
+    # between the two transactions leaves a recoverable normal retention row.
     with SessionLocal.begin() as session:
+        discover_source_orphans(
+            session, artifact_store=LocalArtifactStore(settings.artifact_root),
+            actor_id=scheduler_id,
+        )
+    with SessionLocal.begin() as session:
+        purge_source_staging(
+            session, artifact_store=LocalArtifactStore(settings.artifact_root),
+            actor_id=scheduler_id,
+        )
         return purge_expired_artifacts(
             session,
             artifact_store=LocalArtifactStore(settings.artifact_root),

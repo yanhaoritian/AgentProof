@@ -17,12 +17,14 @@ from agentproof.api.routes import (
     reports,
     runs,
     specs,
+    source_audits,
     targets,
     ui,
     ui_continuous_golden_review,
     ui_day3,
     ui_guided_http,
     ui_quick_demo,
+    ui_source_audit,
 )
 from agentproof.config import get_settings
 from agentproof.api.security import (
@@ -52,6 +54,7 @@ def create_app() -> FastAPI:
     application.include_router(projects.router)
     application.include_router(reports.router)
     application.include_router(specs.router)
+    application.include_router(source_audits.router)
     application.include_router(golden_sets.router)
     application.include_router(jobs.router)
     application.include_router(ops.router)
@@ -62,6 +65,7 @@ def create_app() -> FastAPI:
     application.include_router(ui_day3.router)
     application.include_router(ui_guided_http.router)
     application.include_router(ui_quick_demo.router)
+    application.include_router(ui_source_audit.router)
     static_root = Path(__file__).resolve().parents[2] / "web" / "static"
     application.mount("/static", StaticFiles(directory=static_root), name="static")
     return application
